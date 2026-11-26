@@ -47,7 +47,13 @@ class Sol3WalkFn(torch.autograd.Function):
             WRITE_LSE=True, STORE_SM=True, num_warps=cfg_warps, num_stages=1)
         # the backward consumes the softmax-only output (delta identity);
         # the full output with the additive arm is returned for autograd.
-        ctx.save_for_backward(q, k, v, out_sm, lse)
+        # the route summaries the kernels read are shape-keyed shared
+        # buffers, so this call's copy must outlive the next layer's
+        # route build: save per-call clones (a few MiB each) rather than
+        # paying a full make_route rebuild in every backward.
+        ctx.save_for_backward(q, k, v, out_sm, lse,
+                              route['kc'].clone(), route['vm'].clone(),
+                              route['flags'].clone(), route['bits'].clone())
         ctx.prefix_tokens = prefix_tokens
         ctx.gamma = gamma
         ctx.bk, ctx.warps = bk, warps
@@ -55,10 +61,10 @@ class Sol3WalkFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dO):
-        q, k, v, out_sm, lse = ctx.saved_tensors
+        (q, k, v, out_sm, lse, kc, vm, flags, bits) = ctx.saved_tensors
         prefix = ctx.prefix_tokens
         gamma = ctx.gamma
-        route = make_route(q, k, v, {}, prefix)
+        route = dict(kc=kc, vm=vm, flags=flags, bits=bits)
         covariance = (sol3_kv_covariance.global_covariance(k, v, prefix)
                       if gamma else None)
         dq, dk, dv = bwd_mod.backward(dO, q, k, v, out_sm, route, lse, covariance,
