@@ -29,7 +29,7 @@ from . import fused_attention as compact
 @triton.jit
 def _dq_flush(q, dO_t, lse, delta, K, V, ids, valid, dq, b, h, bh,
               T: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr,
-              KST: tl.constexpr, VST: tl.constexpr):
+              KST: tl.constexpr, VST: tl.constexpr, rowok):
     # dq contribution of one BK-wide exact chunk: mirrors the forward
     # _exact_flush chunk (same gather, same score form), replacing the
     # online-softmax update with the ds machinery.
@@ -39,7 +39,7 @@ def _dq_flush(q, dO_t, lse, delta, K, V, ids, valid, dq, b, h, bh,
     k = tl.load(K + kbase + ds[None, :], valid[:, None], 0.)
     v = tl.load(V + vbase + ds[None, :], valid[:, None], 0.)
     score = tl.dot(q, tl.trans(k)) * SCALE
-    score = tl.where(valid[None, :], score, -float('inf'))
+    score = tl.where(valid[None, :] & rowok[:, None], score, -float('inf'))
     p = tl.exp2(score - lse[:, None])
     dp = tl.dot(dO_t, tl.trans(v))
     dS = p * (dp - delta[:, None])
@@ -58,16 +58,16 @@ def dq_walk(Q, dO, O_SM, K, V, KC, VM, F, BITS, LSE, DELTA, DQ, COV,
             GAMMA: tl.constexpr = 0.,
             QST: tl.constexpr = 0, KST: tl.constexpr = 0, VST: tl.constexpr = 0,
             DST: tl.constexpr = 0):
-    # dL/dq for the video rows; also writes DELTA = rowsum(dO*O_SM) for
-    # the dkdv pass (launched first on the same stream), O_SM being the
-    # softmax-only output: the arm must not enter the delta.
+    # dL/dq for every row (prefix rows attend densely, video rows
+    # through the sparse arms - the forward's split, mirrored); also
+    # writes DELTA = rowsum(dO*O_SM) for the dkdv pass (launched first
+    # on the same stream), O_SM being the softmax-only output: the arm
+    # must not enter the delta.
     qtile, bh = tl.program_id(0), tl.program_id(1)
-    if (qtile + 1) * BQ <= PREFIX:
-        return
     qi = qtile // (64 // BQ)
     b, h = bh // H, bh % H
     rows = qtile * BQ + tl.arange(0, BQ)
-    in_rows = (rows >= PREFIX) & (rows < T)
+    in_rows = rows < T
     ds = tl.arange(0, D)
     q = tl.load(Q + (b * T + rows[:, None]).to(tl.int64) * QST + h * D + ds[None, :],
                 in_rows[:, None], 0)
@@ -80,36 +80,48 @@ def dq_walk(Q, dO, O_SM, K, V, KC, VM, F, BITS, LSE, DELTA, DQ, COV,
     lse = tl.load(LSE + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
 
     dq = tl.zeros((BQ, D), tl.float32)
-    # representative gradients: same score form as the forward rep pass
-    for start in range(0, N, 64):
-        js = start + tl.arange(0, 64)
-        f = tl.load(F + (bh * N + qi) * N + js, js < N, -1)
-        length = tl.minimum(64, tl.maximum(T - js * 64, 0))
-        remaining = tl.where(f == -1, 0, length - tl.maximum(f, 0))
-        kc = tl.load(KC + (bh * N + js[:, None]) * D + ds[None, :], (js < N)[:, None], 0)
-        vm = tl.load(VM + (bh * N + js[:, None]) * D + ds[None, :], (js < N)[:, None], 0)
-        score = tl.dot(q, tl.trans(kc)) * SCALE + tl.log2(tl.maximum(remaining, 1).to(tl.float32))[None, :]
-        score = tl.where(((js < N) & (remaining > 0))[None, :], score, -float('inf'))
-        p = tl.exp2(score - lse[:, None])
-        dp = tl.dot(dO_t, tl.trans(vm))
-        dS = p * (dp - delta[:, None])
-        dq += tl.dot(dS.to(tl.bfloat16), kc) * (SCALE * 0.6931471805599453)
-    # exact gradients over the ids selection: the rows read here are
-    # the same index the forward consumed (re-prepared from the saved
-    # flags/bits), so every chunk's gather and score form matches a
-    # forward chunk exactly.
+    vmask = rows >= PREFIX
+    if (qtile + 1) * BQ > PREFIX:
+      # representative gradients (video rows): same score form as the
+      # forward rep pass
+      for start in range(0, N, 64):
+          js = start + tl.arange(0, 64)
+          f = tl.load(F + (bh * N + qi) * N + js, js < N, -1)
+          length = tl.minimum(64, tl.maximum(T - js * 64, 0))
+          remaining = tl.where(f == -1, 0, length - tl.maximum(f, 0))
+          kc = tl.load(KC + (bh * N + js[:, None]) * D + ds[None, :], (js < N)[:, None], 0)
+          vm = tl.load(VM + (bh * N + js[:, None]) * D + ds[None, :], (js < N)[:, None], 0)
+          score = tl.dot(q, tl.trans(kc)) * SCALE + tl.log2(tl.maximum(remaining, 1).to(tl.float32))[None, :]
+          score = tl.where(((js < N) & (remaining > 0))[None, :] & vmask[:, None],
+                           score, -float('inf'))
+          p = tl.exp2(score - lse[:, None])
+          dp = tl.dot(dO_t, tl.trans(vm))
+          dS = p * (dp - delta[:, None])
+          dq += tl.dot(dS.to(tl.bfloat16), kc) * (SCALE * 0.6931471805599453)
     idx = tl.arange(0, BK)
-    total = tl.load(COUNT + bh * N + qi)
-    for start in range(0, total, BK):
-        pos = start + idx
-        ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
-                      pos < total, 0)
-        dq = _dq_flush(q, dO_t, lse, delta, K, V, ids, pos < total, dq,
-                       b, h, bh, T, D, SCALE, KST, VST)
+    if (qtile + 1) * BQ > PREFIX:
+      # exact gradients over the ids selection (video rows): the rows
+      # read here are the same index the forward consumed
+      # (re-prepared from the saved flags/bits), so every chunk's
+      # gather and score form matches a forward chunk exactly.
+      total = tl.load(COUNT + bh * N + qi)
+      for start in range(0, total, BK):
+          pos = start + idx
+          ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
+                        pos < total, 0)
+          dq = _dq_flush(q, dO_t, lse, delta, K, V, ids, pos < total, dq,
+                         b, h, bh, T, D, SCALE, KST, VST, vmask)
+    if qtile * BQ < PREFIX:
+        # prefix rows: dense gradient against every token
+        pmask = rows < PREFIX
+        for start in range(0, T, BK):
+            pos = start + idx
+            dq = _dq_flush(q, dO_t, lse, delta, K, V, pos, pos < T, dq,
+                           b, h, bh, T, D, SCALE, KST, VST, pmask)
     if GAMMA != 0.:
         cd = tl.arange(0, D)
         cov = tl.load(COV + bh * D * D + ds[:, None] * D + cd[None, :])
-        dq += tl.dot(dO_t, tl.trans(cov)) * (D ** -.5) * GAMMA
+        dq += tl.dot(dO_t, tl.trans(cov)) * (D ** -.5) * GAMMA * vmask[:, None]
     tl.store(DQ + (b * T + rows[:, None]).to(tl.int64) * DST + h * D + ds[None, :],
              dq, (rows < T)[:, None])  # prefix rows accumulate as zeros
 
@@ -141,9 +153,27 @@ def dkdv_keyblock(Q, dO, K, V, F, BITS, LSE, DELTA, DK, DV, DC,
     dv = tl.zeros((64, D), tl.float32)
 
     for qi in range(0, N):
+        rows = qi * 64 + tl.arange(0, 64)
+        in_rows = rows < T
+        if qi * 64 < PREFIX:
+            # prefix query rows attend this key block densely
+            q_t = tl.load(Q + (b * T + rows[:, None]).to(tl.int64) * QST + h * D + ds[None, :],
+                          in_rows[:, None], 0)
+            dO_t = tl.load(dO + (b * T + rows[:, None]).to(tl.int64) * DST + h * D + ds[None, :],
+                           in_rows[:, None], 0)
+            lse = tl.load(LSE + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
+            delta = tl.load(DELTA + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
+            score = tl.dot(q_t, tl.trans(k_t)) * SCALE
+            score = tl.where(live[None, :] & (rows < PREFIX)[:, None], score, -float('inf'))
+            p = tl.exp2(score - lse[:, None])
+            dp = tl.dot(dO_t, tl.trans(v_t))
+            dS = p * (dp - delta[:, None])
+            dk += tl.dot(tl.trans(dS.to(tl.bfloat16)), q_t) * (SCALE * 0.6931471805599453)
+            dv += tl.dot(tl.trans(p.to(tl.bfloat16)), dO_t)
         if (qi + 1) * 64 > PREFIX:
             f = tl.load(F + (bh * N + qi) * N + j)
-            # exact contribution (-1 = whole block; >0 = bits-selected)
+            # exact contribution for video rows (-1 = whole block;
+            # >0 = bits-selected)
             if f != 0:
                 if f == -1:
                     sel = live
@@ -154,8 +184,6 @@ def dkdv_keyblock(Q, dO, K, V, F, BITS, LSE, DELTA, DK, DV, DC,
                 else:
                     sel = tl.zeros((64,), tl.int1)
                 if tl.sum(sel.to(tl.int32), 0) > 0:
-                    rows = qi * 64 + tl.arange(0, 64)
-                    in_rows = (rows >= PREFIX) & (rows < T)
                     q_t = tl.load(Q + (b * T + rows[:, None]).to(tl.int64) * QST + h * D + ds[None, :],
                                   in_rows[:, None], 0)
                     dO_t = tl.load(dO + (b * T + rows[:, None]).to(tl.int64) * DST + h * D + ds[None, :],
@@ -163,7 +191,7 @@ def dkdv_keyblock(Q, dO, K, V, F, BITS, LSE, DELTA, DK, DV, DC,
                     lse = tl.load(LSE + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
                     delta = tl.load(DELTA + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
                     score = tl.dot(q_t, tl.trans(k_t)) * SCALE
-                    score = tl.where(sel[None, :], score, -float('inf'))
+                    score = tl.where(sel[None, :] & (rows >= PREFIX)[:, None], score, -float('inf'))
                     p = tl.exp2(score - lse[:, None])
                     dp = tl.dot(dO_t, tl.trans(v_t))
                     dS = p * (dp - delta[:, None])
@@ -219,8 +247,10 @@ def dkdv_rep(Q, dO, KC, VM, F, LSE, DELTA, DK, DV,
     dvm = tl.zeros((NJT, D), tl.float32)
     for qi in range(0, N):
         if (qi + 1) * 64 > PREFIX:
+            # representative arm: video rows only (prefix rows have no
+            # rep mass; their lse/delta are dense-stream values)
             rows = qi * 64 + tl.arange(0, 64)
-            in_rows = (rows >= PREFIX) & (rows < T)
+            in_rows = rows < T
             q_t = tl.load(Q + (b * T + rows[:, None]).to(tl.int64) * QST + h * D + ds[None, :],
                           in_rows[:, None], 0)
             dO_t = tl.load(dO + (b * T + rows[:, None]).to(tl.int64) * DST + h * D + ds[None, :],
@@ -233,7 +263,8 @@ def dkdv_rep(Q, dO, KC, VM, F, LSE, DELTA, DK, DV,
             if tl.sum(active.to(tl.int32), 0) > 0:
                 score = tl.dot(q_t, tl.trans(kc)) * SCALE \
                     + tl.log2(tl.maximum(remaining, 1).to(tl.float32))[None, :]
-                score = tl.where(active[None, :], score, -float('inf'))
+                score = tl.where(active[None, :] & (rows >= PREFIX)[:, None],
+                                 score, -float('inf'))
                 p = tl.exp2(score - lse[:, None])
                 dp = tl.dot(dO_t, tl.trans(vm))
                 dS = p * (dp - delta[:, None])
@@ -324,11 +355,6 @@ def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
         dO = dO.contiguous()
     delta = torch.empty((b, t, h), device=q.device, dtype=torch.float32)
     dq = torch.empty_like(q)
-    if prefix:
-        # dq_walk returns early on fully-prefix tiles, so those rows would
-        # keep the empty_like initial contents; the prefix query gradients
-        # are the dense SDPA branch's job and must read as zeros here.
-        dq[:, :prefix].zero_()
     dk = torch.empty_like(k)
     dv = torch.empty_like(v)
     # the ids index is rebuilt from the saved flags/bits (deterministic;

@@ -17,7 +17,7 @@ import triton.language as tl
 def _exact_flush(q, q8, K, V, qs, vs, ids, valid, m, l, acc, b, h, bh,
                  T: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr,
                  KST: tl.constexpr, VST: tl.constexpr,
-                 HEAD_MAJOR: tl.constexpr, FP8: tl.constexpr):
+                 HEAD_MAJOR: tl.constexpr, FP8: tl.constexpr, rowok):
     # verbatim body of the ids path's exact-pass chunk (fused_attention
     # upstream): one BK-wide dot pair over the given token indices.
     ds = tl.arange(0, D)
@@ -33,10 +33,14 @@ def _exact_flush(q, q8, K, V, qs, vs, ids, valid, m, l, acc, b, h, bh,
         score = tl.dot(q8, tl.trans(k)) * qs[:, None] * SCALE
     else:
         score = tl.dot(q, tl.trans(k)) * SCALE
-    score = tl.where(valid[None, :], score, -float('inf'))
+    # rowok gates whole query rows out of this stream (the dense prefix
+    # stream and the sparse stream run over disjoint rows in shared
+    # tiles); gated rows merge as p=0, leaving their state untouched.
+    score = tl.where(valid[None, :] & rowok[:, None], score, -float('inf'))
     mm = tl.maximum(m, tl.max(score, 1))
-    alpha = tl.exp2(m - mm)
-    p = tl.exp2(score - mm[:, None])
+    safe = tl.where(mm == -float('inf'), 0., mm)
+    alpha = tl.exp2(m - safe)
+    p = tl.exp2(score - safe[:, None])
     if FP8:
         delta = tl.dot((p * 448.).to(tl.float8e4nv), v) * (vs[None, :] / 448.)
     else:
@@ -57,7 +61,8 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
                           GAMMA: tl.constexpr = 0., QST: tl.constexpr = 0,
                           KST: tl.constexpr = 0, VST: tl.constexpr = 0,
                           OST: tl.constexpr = 0, WRITE_LSE: tl.constexpr = False,
-                          STORE_SM: tl.constexpr = False):
+                          STORE_SM: tl.constexpr = False,
+                          DENSE_PREFIX: tl.constexpr = False):
     # grid (n, b*h): one program per (query-block, batch*head). The exact
     # pass merges each key-block's selected tokens (rank-ascending) after
     # the pending carry; when the carry reaches BK tokens, one dot fires
@@ -65,7 +70,12 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
     # at most 64 tokens and the carry holds fewer than BK, so a block
     # spans at most one flush and the remainder stays under BK.
     qtile, bh = tl.program_id(0), tl.program_id(1)
-    if (qtile + 1) * BQ <= PREFIX:
+    # DENSE_PREFIX (training): prefix rows are computed HERE, each of
+    # them attending every token as a dense generated-id stream, while
+    # the sparse representative+exact arms run gated to the video rows.
+    # Without it (inference) prefix tiles return early and the caller
+    # fills those rows through its own dense callback.
+    if (qtile + 1) * BQ <= PREFIX and not DENSE_PREFIX:
         return
     qi = qtile // (64 // BQ)
     b, h = bh // H, bh % H
@@ -85,43 +95,62 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
     m = tl.full((BQ,), -float('inf'), tl.float32)
     l = tl.zeros((BQ,), tl.float32)
     acc = tl.zeros((BQ, D), tl.float32)
-    # representative pass: fixed original-block value means; residual mass
-    # is the remaining token count.
-    for start in range(0, N, 64):
-        js = start + tl.arange(0, 64)
-        f = tl.load(F + (bh * N + qi) * N + js, js < N, -1)
-        length = tl.minimum(64, tl.maximum(T - js * 64, 0))
-        remaining = tl.where(f == -1, 0, length - tl.maximum(f, 0))
-        kc = tl.load(KC + (bh * N + js[:, None]) * D + ds[None, :], (js < N)[:, None], 0)
-        vm = tl.load(VM + (bh * N + js[:, None]) * D + ds[None, :], (js < N)[:, None], 0)
-        score = tl.dot(q, tl.trans(kc)) * SCALE + tl.log2(tl.maximum(remaining, 1).to(tl.float32))[None, :]
-        score = tl.where(((js < N) & (remaining > 0))[None, :], score, -float('inf'))
-        mm = tl.maximum(m, tl.max(score, 1))
-        safe = tl.where(mm == -float('inf'), 0., mm)
-        alpha = tl.exp2(m - safe)
-        p = tl.exp2(score - safe[:, None])
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), vm)
-        l = l * alpha + tl.sum(p, 1)
-        m = mm
-    # exact pass over the selection: compaction happened in
-    # prepare_ids' two launches, so the hot loop is a strided row read
-    # + one indexed gather + one dot pair per BK tokens - O(1)
-    # bookkeeping per chunk (key-block-major, rank-ascending).
+    if DENSE_PREFIX:
+        vmask = rows >= PREFIX
+    else:
+        vmask = tl.full((BQ,), 1, tl.int1)
     idx = tl.arange(0, BK)
-    total = tl.load(COUNT + bh * N + qi)
-    for start in range(0, total, BK):
-        pos = start + idx
-        ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
-                      pos < total, 0)
-        m, l, acc = _exact_flush(q, q8, K, V, qs_s, vs_s, ids, pos < total,
-                                 m, l, acc, b, h, bh, T, D, SCALE, KST, VST,
-                                 HEAD_MAJOR, FP8)
+    # representative and sparse arms: video rows only (a fully-prefix
+    # tile skips both and runs just the dense stream below).
+    if (qtile + 1) * BQ > PREFIX:
+      for start in range(0, N, 64):
+          js = start + tl.arange(0, 64)
+          f = tl.load(F + (bh * N + qi) * N + js, js < N, -1)
+          length = tl.minimum(64, tl.maximum(T - js * 64, 0))
+          remaining = tl.where(f == -1, 0, length - tl.maximum(f, 0))
+          kc = tl.load(KC + (bh * N + js[:, None]) * D + ds[None, :], (js < N)[:, None], 0)
+          vm = tl.load(VM + (bh * N + js[:, None]) * D + ds[None, :], (js < N)[:, None], 0)
+          score = tl.dot(q, tl.trans(kc)) * SCALE + tl.log2(tl.maximum(remaining, 1).to(tl.float32))[None, :]
+          score = tl.where(((js < N) & (remaining > 0))[None, :] & vmask[:, None],
+                           score, -float('inf'))
+          mm = tl.maximum(m, tl.max(score, 1))
+          safe = tl.where(mm == -float('inf'), 0., mm)
+          alpha = tl.exp2(m - safe)
+          p = tl.exp2(score - safe[:, None])
+          acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), vm)
+          l = l * alpha + tl.sum(p, 1)
+          m = mm
+      # exact pass over the selection: compaction happened in
+      # prepare_ids' two launches, so the hot loop is a strided row read
+      # + one indexed gather + one dot pair per BK tokens - O(1)
+      # bookkeeping per chunk (key-block-major, rank-ascending).
+      total = tl.load(COUNT + bh * N + qi)
+      for start in range(0, total, BK):
+          pos = start + idx
+          ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
+                        pos < total, 0)
+          m, l, acc = _exact_flush(q, q8, K, V, qs_s, vs_s, ids, pos < total,
+                                   m, l, acc, b, h, bh, T, D, SCALE, KST, VST,
+                                   HEAD_MAJOR, FP8, vmask)
+    if DENSE_PREFIX and qtile * BQ < PREFIX:
+        # prefix rows: the full token range as generated ids - the same
+        # gather+dot chunk form the sparse stream uses.
+        pmask = rows < PREFIX
+        for start in range(0, T, BK):
+            pos = start + idx
+            m, l, acc = _exact_flush(q, q8, K, V, qs_s, vs_s, pos, pos < T,
+                                     m, l, acc, b, h, bh, T, D, SCALE, KST,
+                                     VST, HEAD_MAJOR, FP8, pmask)
     # covariance correction: additive on the finished softmax output
     # (out = acc/l + gamma * D^-0.5 * q@C). Upstream applied this between
     # the representative and exact passes, where the exact pass's rescaling
     # weighted it by the representative mass fraction (measured 0.53x at a
     # production route); the correction's defined semantics is additive.
     result_sm = acc / l[:, None]
+    if DENSE_PREFIX:
+        smask = rows < T
+    else:
+        smask = (rows < T) & (rows >= PREFIX)
     if STORE_SM:
         # softmax-only output for the training path: the backward's
         # delta = rowsum(dO * softmax_out) cancellation identity holds
@@ -129,21 +158,20 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
         # Subtracting the arm from the bf16 result later would be pure
         # cancellation noise once the arm dominates.
         tl.store(OSM + (b * T + rows[:, None]).to(tl.int64) * OST + h * D + ds[None, :],
-                 result_sm, ((rows < T) & (rows >= PREFIX))[:, None])
+                 result_sm, smask[:, None])
     if GAMMA != 0.:
         cd = tl.arange(0, D)
         cov = tl.load(COV + bh * D * D + ds[:, None] * D + cd[None, :])
-        acc += l[:, None] * (tl.dot(q, cov) * (D ** -.5) * GAMMA)
+        acc += l[:, None] * (tl.dot(q, cov) * (D ** -.5) * GAMMA) * vmask[:, None]
         result = acc / l[:, None]
     else:
         result = result_sm
     tl.store(O + (b * T + rows[:, None]).to(tl.int64) * OST + h * D + ds[None, :], result,
-             ((rows < T) & (rows >= PREFIX))[:, None])
+             smask[:, None])
     if WRITE_LSE:
         # log2-domain, matching the exp2 softmax above; the backward
         # kernels turn any score s into p = exp2(s - lse).
-        tl.store(LSE + (b * T + rows).to(tl.int64) * H + h, m + tl.log2(l),
-                 (rows < T) & (rows >= PREFIX))
+        tl.store(LSE + (b * T + rows).to(tl.int64) * H + h, m + tl.log2(l), smask)
 
 
 _IDS_CACHE = {}
