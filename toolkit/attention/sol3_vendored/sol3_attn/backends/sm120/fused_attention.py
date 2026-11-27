@@ -1,69 +1,16 @@
-"""Exact-token selection walks and joint representative/exact online softmax.
+"""Joint representative/exact online softmax over the ids selection index.
 
 Vendored from sol3-attn 0.1.0 (Apache-2.0; see LICENSE and
-THIRD_PARTY_NOTICES.md in the vendored root). Two exact-pass
-representations live here: the vendored ids path (USE_IDS, the
-compaction index built by prepare_ids from _providers/sol3_compact's
-offsets_kernel + compact_popc -- O(1) bookkeeping per attended chunk)
-and the fork's bitmap walk (walked straight out of the route's
-flags/bits bitmaps through a BK-wide carry register, no index). Both
-read the same tokens in the same order and the same BK grouping
-(key-block-major, rank-ascending), so the online-softmax chain is
-bit-reproduced between them; ids_supported() dispatches by card class
-and the emitted chunks are identical.
-
-Two Triton hazards found while building this (see
-docs/kernel_opt/sol3/SOL3.md, walk-kernel status): a bare (64,) sel
-tensor in the compaction where() broadcasts on the position axis, not
-the lane axis -- unselected adjacent lanes then sum into the chunk
-(the [192, 0, 391, 0, 399] corruption); and a 0-d-condition tl.where
-feeding a (64,64) broadcast->where->reduce chain scrambles the value
-tensor. The forms below avoid both: sel is indexed per-lane
-(sel[:, None]), producers use a runtime scalar if, and the merge uses
-tl.gather shifts instead of compare-select sums.
+THIRD_PARTY_NOTICES.md in the vendored root). The exact pass reads the
+compaction index built by prepare_ids (offsets_kernel + compact_popc
+from _providers/sol3_compact): a strided ids-row read, one indexed
+K/V gather and one dot pair per BK tokens, O(1) bookkeeping per
+attended chunk (key-block-major, rank-ascending order).
 """
 import math
-import os
 import torch
 import triton
 import triton.language as tl
-
-
-@triton.jit
-def _walk_produce(F, BITS, bh, qi, j, T, N: tl.constexpr):
-    # Per-key-block exact-token scan, shared by the forward walk and the
-    # dq kernel so the sparse pattern is single-sourced. Two Triton
-    # hazards this form avoids (see module docstring): a bare (64,) sel
-    # broadcasts on the position axis (lane-sum corruption), and a
-    # 0-d-condition tl.where feeding a (64,64) where->reduce chain
-    # scrambles values. Returns cnt (route scalar), the per-lane
-    # selection, and the per-lane rank within the selection.
-    ts = tl.arange(0, 64)
-    f = tl.load(F + (bh * N + qi) * N + j)
-    length = tl.minimum(64, tl.maximum(T - j * 64, 0))
-    # cnt from the flag scalar, offsets_kernel's exact formula: no
-    # reduction, and skipped/empty blocks select nothing even though
-    # their bits words are uninitialized
-    cnt = tl.where(f == -1, length, tl.maximum(f, 0))
-    if cnt > 0:
-        in_t = (j * 64 + ts) < T
-        bits_word = tl.load(BITS + (bh * N + qi) * N + j)
-        sel_bit = ((bits_word >> ts.to(tl.uint64)) & 1) != 0
-        lower = (tl.full((64,), 1, tl.uint64) << ts.to(tl.uint64)) - 1
-        rank_popc = tl.inline_asm_elementwise(
-            "popc.b64 $0, $1;", "=r,l", [bits_word & lower], dtype=tl.int32, is_pure=True, pack=1)
-        # scalar-if producer: a 0-d-condition tl.where feeding the
-        # (64,64) broadcast->where->reduce chain scrambles the values
-        if f == -1:
-            sel = in_t
-            rank = ts
-        else:
-            sel = sel_bit & in_t
-            rank = rank_popc
-    else:
-        sel = tl.zeros((64,), tl.int1)
-        rank = tl.zeros((64,), tl.int32)
-    return cnt, sel, rank
 
 
 @triton.jit
@@ -101,58 +48,6 @@ def _exact_flush(q, q8, K, V, qs, vs, ids, valid, m, l, acc, b, h, bh,
 
 
 @triton.jit
-def _bitmap_exact(q, q8, F, BITS, K, V, qs, vs, m, l, acc, b, h, bh,
-                  T: tl.constexpr, N: tl.constexpr, D: tl.constexpr,
-                  SCALE: tl.constexpr, BK: tl.constexpr,
-                  KST: tl.constexpr, VST: tl.constexpr,
-                  HEAD_MAJOR: tl.constexpr, FP8: tl.constexpr,
-                  ts, idx, qi):
-    # the fork's bitmap walk (1eee6e42): per key block, popc the bits,
-    # compact via the named-axis where, merge into the BK carry, flush
-    # when full. Kept as the fallback where the ids index is not built;
-    # the ids path (USE_IDS) does the same tokens, order and grouping
-    # with the compaction hoisted into prepare()'s launches.
-    carry = tl.zeros((BK,), tl.int32)
-    ncarry = 0
-    for j in range(0, N):
-        cnt, sel, rank = _walk_produce(F, BITS, bh, qi, j, T, N)
-        if cnt > 0:
-            tok = j * 64 + ts
-            # named-axis compaction: sel gates LANES (axis 0), the rank
-            # equality gates POSITIONS (axis 1). A bare (64,) sel would
-            # broadcast onto positions and sum unselected neighbors in.
-            cond = sel[:, None] & (rank[:, None] == ts[None, :])
-            val = tl.where(cond, tok[:, None], 0)
-            comp = tl.sum(val, 0)
-            if ncarry + cnt < BK:
-                # merge after the pending carry, no flush yet
-                gidx = tl.minimum(tl.maximum(idx - ncarry, 0), 63)
-                comp_at = tl.gather(comp, gidx, 0)
-                carry = tl.where((idx >= ncarry) & (idx < ncarry + cnt), comp_at, carry)
-                ncarry = ncarry + cnt
-            else:
-                # fill the carry to BK, flush the full chunk, keep the
-                # remainder: the merged stream spans at most BK+63
-                gidx = tl.minimum(tl.maximum(idx - ncarry, 0), 63)
-                comp_at = tl.gather(comp, gidx, 0)
-                carry = tl.where(idx >= ncarry, comp_at, carry)
-                m, l, acc = _exact_flush(q, q8, K, V, qs, vs, carry, idx < BK,
-                                         m, l, acc, b, h, bh, T, D, SCALE, KST, VST,
-                                         HEAD_MAJOR, FP8)
-                first = BK - ncarry
-                gidx2 = tl.minimum(idx + first, 63)
-                comp_at2 = tl.gather(comp, gidx2, 0)
-                carry = tl.where(idx < cnt - first, comp_at2, 0)
-                ncarry = ncarry + cnt - BK
-    if ncarry > 0:
-        # final partial chunk, masked exactly like the ids path's pos<total
-        m, l, acc = _exact_flush(q, q8, K, V, qs, vs, carry, idx < ncarry,
-                                 m, l, acc, b, h, bh, T, D, SCALE, KST, VST,
-                                 HEAD_MAJOR, FP8)
-    return m, l, acc
-
-
-@triton.jit
 def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
                           IDS, COUNT,
                           T: tl.constexpr, N: tl.constexpr, H: tl.constexpr,
@@ -162,8 +57,7 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
                           GAMMA: tl.constexpr = 0., QST: tl.constexpr = 0,
                           KST: tl.constexpr = 0, VST: tl.constexpr = 0,
                           OST: tl.constexpr = 0, WRITE_LSE: tl.constexpr = False,
-                          STORE_SM: tl.constexpr = False,
-                          USE_IDS: tl.constexpr = False):
+                          STORE_SM: tl.constexpr = False):
     # grid (n, b*h): one program per (query-block, batch*head). The exact
     # pass merges each key-block's selected tokens (rank-ascending) after
     # the pending carry; when the carry reaches BK tokens, one dot fires
@@ -209,28 +103,19 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), vm)
         l = l * alpha + tl.sum(p, 1)
         m = mm
-    # exact pass over the selection
-    if USE_IDS:
-        # the vendored ids path: compaction happened in prepare()'s two
-        # launches, so the hot loop is a strided row read + one indexed
-        # gather + one dot pair per BK tokens - O(1) bookkeeping per
-        # chunk. Token order (key-block-major, rank-ascending) and BK
-        # grouping match the bitmap walk below, bitwise.
-        idx = tl.arange(0, BK)
-        total = tl.load(COUNT + bh * N + qi)
-        for start in range(0, total, BK):
-            pos = start + idx
-            ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
-                          pos < total, 0)
-            m, l, acc = _exact_flush(q, q8, K, V, qs_s, vs_s, ids, pos < total,
-                                     m, l, acc, b, h, bh, T, D, SCALE, KST, VST,
-                                     HEAD_MAJOR, FP8)
-    ts = tl.arange(0, 64)
+    # exact pass over the selection: compaction happened in
+    # prepare_ids' two launches, so the hot loop is a strided row read
+    # + one indexed gather + one dot pair per BK tokens - O(1)
+    # bookkeeping per chunk (key-block-major, rank-ascending).
     idx = tl.arange(0, BK)
-    if not USE_IDS:
-        m, l, acc = _bitmap_exact(q, q8, F, BITS, K, V, qs_s, vs_s, m, l, acc,
-                                  b, h, bh, T, N, D, SCALE, BK, KST, VST,
-                                  HEAD_MAJOR, FP8, ts, idx, qi)
+    total = tl.load(COUNT + bh * N + qi)
+    for start in range(0, total, BK):
+        pos = start + idx
+        ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
+                      pos < total, 0)
+        m, l, acc = _exact_flush(q, q8, K, V, qs_s, vs_s, ids, pos < total,
+                                 m, l, acc, b, h, bh, T, D, SCALE, KST, VST,
+                                 HEAD_MAJOR, FP8)
     # covariance correction: additive on the finished softmax output
     # (out = acc/l + gamma * D^-0.5 * q@C). Upstream applied this between
     # the representative and exact passes, where the exact pass's rescaling
@@ -262,22 +147,6 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
 
 
 _IDS_CACHE = {}
-_IDS_CAPABLE = None
-
-
-def ids_supported():
-    """True on cards where the ids index (~b*h*n*t int32, a few hundred
-    MiB at video lengths) is immaterial. Big-card dispatch per the
-    per-GPU tuning doctrine; below the threshold the bitmap walk path
-    runs unchanged (the 5090 route is not cross-built onto ids)."""
-    global _IDS_CAPABLE
-    if _IDS_CAPABLE is None:
-        if os.environ.get('SOL3_IDS', '1') == '0':
-            _IDS_CAPABLE = False
-        else:
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            _IDS_CAPABLE = props.total_memory >= 48 * 1024 ** 3
-    return _IDS_CAPABLE
 
 
 def prepare_ids(q, route):
@@ -318,17 +187,12 @@ def attention(q,k,v,route,*,prefix_tokens=0,dense=None,bk=64,head_major=False,wa
         k,v,ks,vs=quantized_kv(k,v);head_major=True
     elif head_major:
         k=k.permute(0,2,1,3).contiguous();v=v.permute(0,2,1,3).contiguous()
-    use_ids = ids_supported() and not fp8
-    if use_ids:
-        ids, count = prepare_ids(q, route)
-    else:
-        ids, count = route['kc'], route['kc']
+    ids, count = prepare_ids(q, route)
     packed_attention_walk[(n,b*h)](q,k,v,route['kc'],route['vm'],route['flags'],route['bits'],out,ks,vs,covariance if covariance is not None else q,out if lse is None else lse,q,
                               ids,count,
                               t,n,h,d,prefix_tokens,d**-.5*math.log2(math.e),bk,head_major,fp8,GAMMA=float(cov_gamma),
                               QST=q.stride(1),KST=k.stride(1),VST=v.stride(1),OST=out.stride(1),
                               WRITE_LSE=lse is not None,
-                              USE_IDS=use_ids,
                               num_warps=warps,num_stages=stages)
     if prefix_tokens:
         if dense is None:raise RuntimeError('Selected common dense backend required')

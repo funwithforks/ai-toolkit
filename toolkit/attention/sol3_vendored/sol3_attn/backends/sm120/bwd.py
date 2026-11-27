@@ -23,7 +23,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .fused_attention import _walk_produce
+from . import fused_attention as compact
 
 
 @triton.jit
@@ -51,6 +51,7 @@ def _dq_flush(q, dO_t, lse, delta, K, V, ids, valid, dq, b, h, bh,
 
 @triton.jit
 def dq_walk(Q, dO, O_SM, K, V, KC, VM, F, BITS, LSE, DELTA, DQ, COV,
+            IDS, COUNT,
             T: tl.constexpr, N: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
             PREFIX: tl.constexpr, SCALE: tl.constexpr,
             BK: tl.constexpr = 64, BQ: tl.constexpr = 64,
@@ -93,36 +94,17 @@ def dq_walk(Q, dO, O_SM, K, V, KC, VM, F, BITS, LSE, DELTA, DQ, COV,
         dp = tl.dot(dO_t, tl.trans(vm))
         dS = p * (dp - delta[:, None])
         dq += tl.dot(dS.to(tl.bfloat16), kc) * (SCALE * 0.6931471805599453)
-    # exact gradients over the selection bitmaps (same carry packing)
-    ts = tl.arange(0, 64)
+    # exact gradients over the ids selection: the rows read here are
+    # the same index the forward consumed (re-prepared from the saved
+    # flags/bits), so every chunk's gather and score form matches a
+    # forward chunk exactly.
     idx = tl.arange(0, BK)
-    carry = tl.zeros((BK,), tl.int32)
-    ncarry = 0
-    for j in range(0, N):
-        cnt, sel, rank = _walk_produce(F, BITS, bh, qi, j, T, N)
-        if cnt > 0:
-            tok = j * 64 + ts
-            cond = sel[:, None] & (rank[:, None] == ts[None, :])
-            val = tl.where(cond, tok[:, None], 0)
-            comp = tl.sum(val, 0)
-            if ncarry + cnt < BK:
-                gidx = tl.minimum(tl.maximum(idx - ncarry, 0), 63)
-                comp_at = tl.gather(comp, gidx, 0)
-                carry = tl.where((idx >= ncarry) & (idx < ncarry + cnt), comp_at, carry)
-                ncarry = ncarry + cnt
-            else:
-                gidx = tl.minimum(tl.maximum(idx - ncarry, 0), 63)
-                comp_at = tl.gather(comp, gidx, 0)
-                carry = tl.where(idx >= ncarry, comp_at, carry)
-                dq = _dq_flush(q, dO_t, lse, delta, K, V, carry, idx < BK, dq,
-                               b, h, bh, T, D, SCALE, KST, VST)
-                first = BK - ncarry
-                gidx2 = tl.minimum(idx + first, 63)
-                comp_at2 = tl.gather(comp, gidx2, 0)
-                carry = tl.where(idx < cnt - first, comp_at2, 0)
-                ncarry = ncarry + cnt - BK
-    if ncarry > 0:
-        dq = _dq_flush(q, dO_t, lse, delta, K, V, carry, idx < ncarry, dq,
+    total = tl.load(COUNT + bh * N + qi)
+    for start in range(0, total, BK):
+        pos = start + idx
+        ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
+                      pos < total, 0)
+        dq = _dq_flush(q, dO_t, lse, delta, K, V, ids, pos < total, dq,
                        b, h, bh, T, D, SCALE, KST, VST)
     if GAMMA != 0.:
         cd = tl.arange(0, D)
@@ -133,16 +115,16 @@ def dq_walk(Q, dO, O_SM, K, V, KC, VM, F, BITS, LSE, DELTA, DQ, COV,
 
 
 @triton.jit
-def dkdv_keyblock(Q, dO, K, V, KC, VM, F, BITS, LSE, DELTA, DK, DV, DC,
+def dkdv_keyblock(Q, dO, K, V, F, BITS, LSE, DELTA, DK, DV, DC,
                   T: tl.constexpr, N: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
                   PREFIX: tl.constexpr, SINK_BLOCKS: tl.constexpr, SCALE: tl.constexpr,
                   BQ: tl.constexpr = 64, GAMMA: tl.constexpr = 0.,
                   QST: tl.constexpr = 0, KST: tl.constexpr = 0, VST: tl.constexpr = 0,
                   DST: tl.constexpr = 0):
-    # dL/dk, dL/dv for one key block: iterate query blocks; exact tile
-    # contributions plus representative scalar contributions. The
-    # representative gradients accumulate per key block and scatter to
-    # member tokens divided by the live count (kc/vm are block means).
+    # dL/dk, dL/dv for one key block: the exact-token contributions,
+    # iterating query blocks with the route flag checked BEFORE the
+    # q/dO tile loads. The representative gradients moved to dkdv_rep
+    # (dot-tiled); this kernel initializes dk/dv, that one adds.
     j, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     toks = j * 64 + tl.arange(0, 64)
@@ -157,19 +139,9 @@ def dkdv_keyblock(Q, dO, K, V, KC, VM, F, BITS, LSE, DELTA, DK, DV, DC,
 
     dk = tl.zeros((64, D), tl.float32)
     dv = tl.zeros((64, D), tl.float32)
-    dkc = tl.zeros((D,), tl.float32)
-    dvm = tl.zeros((D,), tl.float32)
 
     for qi in range(0, N):
         if (qi + 1) * 64 > PREFIX:
-            rows = qi * 64 + tl.arange(0, 64)
-            in_rows = (rows >= PREFIX) & (rows < T)
-            q_t = tl.load(Q + (b * T + rows[:, None]).to(tl.int64) * QST + h * D + ds[None, :],
-                          in_rows[:, None], 0)
-            dO_t = tl.load(dO + (b * T + rows[:, None]).to(tl.int64) * DST + h * D + ds[None, :],
-                           in_rows[:, None], 0)
-            lse = tl.load(LSE + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
-            delta = tl.load(DELTA + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
             f = tl.load(F + (bh * N + qi) * N + j)
             # exact contribution (-1 = whole block; >0 = bits-selected)
             if f != 0:
@@ -182,6 +154,14 @@ def dkdv_keyblock(Q, dO, K, V, KC, VM, F, BITS, LSE, DELTA, DK, DV, DC,
                 else:
                     sel = tl.zeros((64,), tl.int1)
                 if tl.sum(sel.to(tl.int32), 0) > 0:
+                    rows = qi * 64 + tl.arange(0, 64)
+                    in_rows = (rows >= PREFIX) & (rows < T)
+                    q_t = tl.load(Q + (b * T + rows[:, None]).to(tl.int64) * QST + h * D + ds[None, :],
+                                  in_rows[:, None], 0)
+                    dO_t = tl.load(dO + (b * T + rows[:, None]).to(tl.int64) * DST + h * D + ds[None, :],
+                                   in_rows[:, None], 0)
+                    lse = tl.load(LSE + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
+                    delta = tl.load(DELTA + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
                     score = tl.dot(q_t, tl.trans(k_t)) * SCALE
                     score = tl.where(sel[None, :], score, -float('inf'))
                     p = tl.exp2(score - lse[:, None])
@@ -189,21 +169,7 @@ def dkdv_keyblock(Q, dO, K, V, KC, VM, F, BITS, LSE, DELTA, DK, DV, DC,
                     dS = p * (dp - delta[:, None])
                     dk += tl.dot(tl.trans(dS.to(tl.bfloat16)), q_t) * (SCALE * 0.6931471805599453)
                     dv += tl.dot(tl.trans(p.to(tl.bfloat16)), dO_t)
-            # representative contribution (never for full blocks)
-            remaining = tl.where(f == -1, 0, length - tl.maximum(f, 0))
-            if remaining > 0:
-                kc_j = tl.load(KC + (bh * N + j) * D + ds)
-                vm_j = tl.load(VM + (bh * N + j) * D + ds)
-                s = tl.sum(q_t.to(tl.float32) * kc_j.to(tl.float32)[None, :], 1) * SCALE \
-                    + tl.log2(remaining.to(tl.float32))
-                p_r = tl.exp2(s - lse)
-                dp_r = tl.sum(dO_t.to(tl.float32) * vm_j.to(tl.float32)[None, :], 1)
-                dS_r = p_r * (dp_r - delta)
-                dkc += tl.sum(dS_r[:, None] * q_t.to(tl.float32), 0) * (SCALE * 0.6931471805599453)
-                dvm += tl.sum(p_r[:, None] * dO_t.to(tl.float32), 0)
 
-    dk += dkc[None, :] / n_live
-    dv += dvm[None, :] / n_live
     if GAMMA != 0.:
         # C = (1/T) sum_{j>=sink} (k_j - kbar_j)^T v_j (fp32 partials,
         # bf16 result); dL/dv_t = (k_t-kbar_j)@dC/T, dL/dk_t = (dC@v_t -
@@ -227,6 +193,70 @@ def dkdv_keyblock(Q, dO, K, V, KC, VM, F, BITS, LSE, DELTA, DK, DV, DC,
              dk, live[:, None])
     tl.store(DV + (b * T + toks[:, None]).to(tl.int64) * DST + h * D + ds[None, :],
              dv, live[:, None])
+
+
+@triton.jit
+def dkdv_rep(Q, dO, KC, VM, F, LSE, DELTA, DK, DV,
+             T: tl.constexpr, N: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
+             PREFIX: tl.constexpr, SCALE: tl.constexpr,
+             NJT: tl.constexpr = 64,
+             QST: tl.constexpr = 0, DST: tl.constexpr = 0):
+    # Representative gradients, dot-tiled: the rep arm is dense in
+    # (query block, key block) pairs, so it runs as 64-key-block tiles
+    # (four dots per query-block iteration) instead of per-pair scalar
+    # vector math. dkc/dvm accumulate per key block and scatter to the
+    # member tokens divided by the live count, matching pool_qkv, on
+    # top of the dk/dv the exact kernel wrote (same stream, ordered).
+    jt, bh = tl.program_id(0), tl.program_id(1)
+    b, h = bh // H, bh % H
+    js = jt * NJT + tl.arange(0, NJT)
+    in_j = js < N
+    ds = tl.arange(0, D)
+    kc = tl.load(KC + (bh * N + js[:, None]) * D + ds[None, :], in_j[:, None], 0.)
+    vm = tl.load(VM + (bh * N + js[:, None]) * D + ds[None, :], in_j[:, None], 0.)
+    length = tl.minimum(64, tl.maximum(T - js * 64, 0))
+    dkc = tl.zeros((NJT, D), tl.float32)
+    dvm = tl.zeros((NJT, D), tl.float32)
+    for qi in range(0, N):
+        if (qi + 1) * 64 > PREFIX:
+            rows = qi * 64 + tl.arange(0, 64)
+            in_rows = (rows >= PREFIX) & (rows < T)
+            q_t = tl.load(Q + (b * T + rows[:, None]).to(tl.int64) * QST + h * D + ds[None, :],
+                          in_rows[:, None], 0)
+            dO_t = tl.load(dO + (b * T + rows[:, None]).to(tl.int64) * DST + h * D + ds[None, :],
+                           in_rows[:, None], 0)
+            lse = tl.load(LSE + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
+            delta = tl.load(DELTA + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
+            f = tl.load(F + (bh * N + qi) * N + js, in_j, -1)
+            remaining = tl.where(f == -1, 0, length - tl.maximum(f, 0))
+            active = in_j & (remaining > 0)
+            if tl.sum(active.to(tl.int32), 0) > 0:
+                score = tl.dot(q_t, tl.trans(kc)) * SCALE \
+                    + tl.log2(tl.maximum(remaining, 1).to(tl.float32))[None, :]
+                score = tl.where(active[None, :], score, -float('inf'))
+                p = tl.exp2(score - lse[:, None])
+                dp = tl.dot(dO_t, tl.trans(vm))
+                dS = p * (dp - delta[:, None])
+                dkc += tl.dot(tl.trans(dS.to(tl.bfloat16)), q_t) * (SCALE * 0.6931471805599453)
+                dvm += tl.dot(tl.trans(p.to(tl.bfloat16)), dO_t)
+    # scatter: key block js[jj] receives the constant row dkc[jj]/n_live
+    # on each of its live token rows (kc/vm are block means).
+    ts = tl.arange(0, 64)
+    for jj in range(0, NJT):
+        blk = jt * NJT + jj
+        if blk < N:
+            n_live = tl.minimum(64, tl.maximum(T - blk * 64, 0)).to(tl.float32)
+            toks = blk * 64 + ts
+            live = toks < T
+            row = (b * T + toks[:, None]).to(tl.int64) * DST + h * D
+            dkc_j = tl.sum(tl.where((tl.arange(0, NJT) == jj)[:, None], dkc, 0.), 0)
+            dvm_j = tl.sum(tl.where((tl.arange(0, NJT) == jj)[:, None], dvm, 0.), 0)
+            tl.store(DK + row + ds[None, :],
+                     tl.load(DK + row + ds[None, :], live[:, None], 0.).to(tl.float32)
+                     + dkc_j[None, :] / n_live, live[:, None])
+            tl.store(DV + row + ds[None, :],
+                     tl.load(DV + row + ds[None, :], live[:, None], 0.).to(tl.float32)
+                     + dvm_j[None, :] / n_live, live[:, None])
 
 
 @triton.jit
@@ -301,12 +331,18 @@ def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
         dq[:, :prefix].zero_()
     dk = torch.empty_like(k)
     dv = torch.empty_like(v)
+    # the ids index is rebuilt from the saved flags/bits (deterministic;
+    # the two compaction launches cost well under a millisecond), so the
+    # dq exact pass iterates rows instead of walking key-block bitmaps.
+    ids, count = compact.prepare_ids(q, route)
     dq_walk[(n, b * h)](q, dO, out, k, v, route['kc'], route['vm'],
                         route['flags'], route['bits'], lse, delta, dq,
                         covariance if covariance is not None else q,
+                        ids, count,
                         t, n, h, d, prefix, s, BK=bk, GAMMA=float(gamma),
                         QST=q.stride(1), KST=k.stride(1), VST=v.stride(1),
-                        DST=q.stride(1), num_warps=warps, num_stages=1)
+                        DST=q.stride(1),
+                        num_warps=warps, num_stages=1)
     if gamma:
         splits = triton.cdiv(n, 16)
         parts, dc, dc_bf = _scratch(b * h, splits, d, q.device)
@@ -320,10 +356,17 @@ def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
         dc_bf.copy_(dc)
     else:
         dc_bf = q
-    dkdv_keyblock[(n, b * h)](q, dO, k, v, route['kc'], route['vm'], route['flags'],
+    dkdv_keyblock[(n, b * h)](q, dO, k, v, route['flags'],
                               route['bits'], lse, delta, dk, dv, dc_bf,
                               t, n, h, d, prefix, (prefix + 63) // 64, s,
                               GAMMA=float(gamma) if gamma else 0.,
                               QST=q.stride(1), KST=k.stride(1), VST=v.stride(1),
                               DST=q.stride(1), num_warps=dkdv_warps, num_stages=1)
+    # representative pass adds onto the exact kernel's dk/dv (stream-
+    # ordered, no atomics): dense (query-block, key-block-tile) dots.
+    dkdv_rep[(triton.cdiv(n, 64), b * h)](q, dO, route['kc'], route['vm'],
+                                          route['flags'], lse, delta, dk, dv,
+                                          t, n, h, d, prefix, s,
+                                          QST=q.stride(1), DST=q.stride(1),
+                                          num_warps=8, num_stages=1)
     return dq, dk, dv

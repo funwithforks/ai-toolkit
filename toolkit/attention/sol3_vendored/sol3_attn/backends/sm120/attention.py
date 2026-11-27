@@ -46,14 +46,12 @@ def _report_footprint(q, route, covariance, gamma):
                       if torch.is_tensor(x))
     if covariance is not None:
         nbytes += covariance.numel() * covariance.element_size()
-    path = 'ids' if compact.ids_supported() else 'walk'
-    if compact.ids_supported():
-        # the compaction index is the ids path's resident delta
-        b, t, h, _ = q.shape
-        n = (t + 63) // 64
-        nbytes += b * h * (n * n * 2 + n * t) * 4
+    # the compaction index is part of the resident footprint
+    b, t, h, _ = q.shape
+    n = (t + 63) // 64
+    nbytes += b * h * (n * n * 2 + n * t) * 4
     print(f"  sol3 route footprint: {nbytes / 2**20:.1f} MiB resident "
-          f"(shape {tuple(q.shape)}, cov_gamma={gamma}, path={path})")
+          f"(shape {tuple(q.shape)}, cov_gamma={gamma})")
 
 
 def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None, lse=None):
