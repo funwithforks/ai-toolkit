@@ -38,13 +38,25 @@ class Sol3WalkFn(torch.autograd.Function):
         out_sm = torch.empty_like(q)
         lse = torch.empty((b, t, h), device=q.device, dtype=torch.float32)
         n = (t + 63) // 64
+        # big cards run the vendored ids path (compaction hoisted into
+        # prepare_ids' two launches); smaller cards keep the bitmap walk
+        # unchanged. ids and count are shape-keyed shared buffers written
+        # by launches ordered before this one on the same stream, so the
+        # kernels below never see a stale row.
+        use_ids = compact.ids_supported()
+        if use_ids:
+            ids, count = compact.prepare_ids(q, route)
+        else:
+            ids = count = route['kc']
         compact.packed_attention_walk[(n, b * h)](
             q, k, v, route['kc'], route['vm'], route['flags'], route['bits'],
             out, q, q, covariance if covariance is not None else q, lse, out_sm,
+            ids, count,
             t, n, h, d, prefix_tokens, d ** -0.5 * math.log2(math.e),
             cfg_bk, False, False, GAMMA=float(gamma),
             QST=q.stride(1), KST=k.stride(1), VST=v.stride(1), OST=out.stride(1),
-            WRITE_LSE=True, STORE_SM=True, num_warps=cfg_warps, num_stages=1)
+            WRITE_LSE=True, STORE_SM=True, USE_IDS=use_ids,
+            num_warps=cfg_warps, num_stages=1)
         # the backward consumes the softmax-only output (delta identity);
         # the full output with the additive arm is returned for autograd.
         # the route summaries the kernels read are shape-keyed shared
