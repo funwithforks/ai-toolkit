@@ -164,13 +164,18 @@ def dkdv_keyblock(Q, dO, K, V, F, BITS, LSE, DELTA, DK, DV, DC,
                            in_rows[:, None], 0)
             lse = tl.load(LSE + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
             delta = tl.load(DELTA + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
-            score = tl.dot(q_t, tl.trans(k_t)) * SCALE
-            score = tl.where(live[None, :] & (rows < PREFIX)[:, None], score, -float('inf'))
-            p = tl.exp2(score - lse[:, None])
-            dp = tl.dot(dO_t, tl.trans(v_t))
-            dS = p * (dp - delta[:, None])
-            dk += tl.dot(tl.trans(dS.to(tl.bfloat16)), q_t) * (SCALE * 0.6931471805599453)
-            dv += tl.dot(tl.trans(p.to(tl.bfloat16)), dO_t)
+            # transposed formulation (flash-attention bwd convention):
+            # the score tile is kept key-major so every accumulating dot
+            # consumes loaded operands only - no computed-tile transposes
+            # (each of those costs a shared-memory round-trip).
+            score_t = tl.dot(k_t, tl.trans(q_t)) * SCALE
+            score_t = tl.where(live[:, None] & (rows < PREFIX)[None, :],
+                               score_t, -float('inf'))
+            p_t = tl.exp2(score_t - lse[None, :])
+            dp_t = tl.dot(v_t, tl.trans(dO_t))
+            dS_t = p_t * (dp_t - delta[None, :])
+            dv += tl.dot(p_t.to(tl.bfloat16), dO_t)
+            dk += tl.dot(dS_t.to(tl.bfloat16), q_t) * (SCALE * 0.6931471805599453)
         if (qi + 1) * 64 > PREFIX:
             f = tl.load(F + (bh * N + qi) * N + j)
             # exact contribution for video rows (-1 = whole block;
@@ -191,13 +196,14 @@ def dkdv_keyblock(Q, dO, K, V, F, BITS, LSE, DELTA, DK, DV, DC,
                                    in_rows[:, None], 0)
                     lse = tl.load(LSE + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
                     delta = tl.load(DELTA + (b * T + rows).to(tl.int64) * H + h, in_rows, 0.)
-                    score = tl.dot(q_t, tl.trans(k_t)) * SCALE
-                    score = tl.where(sel[None, :] & (rows >= PREFIX)[:, None], score, -float('inf'))
-                    p = tl.exp2(score - lse[:, None])
-                    dp = tl.dot(dO_t, tl.trans(v_t))
-                    dS = p * (dp - delta[:, None])
-                    dk += tl.dot(tl.trans(dS.to(tl.bfloat16)), q_t) * (SCALE * 0.6931471805599453)
-                    dv += tl.dot(tl.trans(p.to(tl.bfloat16)), dO_t)
+                    score_t = tl.dot(k_t, tl.trans(q_t)) * SCALE
+                    score_t = tl.where(sel[:, None] & (rows >= PREFIX)[None, :],
+                                       score_t, -float('inf'))
+                    p_t = tl.exp2(score_t - lse[None, :])
+                    dp_t = tl.dot(v_t, tl.trans(dO_t))
+                    dS_t = p_t * (dp_t - delta[None, :])
+                    dv += tl.dot(p_t.to(tl.bfloat16), dO_t)
+                    dk += tl.dot(dS_t.to(tl.bfloat16), q_t) * (SCALE * 0.6931471805599453)
 
     if GAMMA != 0.:
         # C = (1/T) sum_{j>=sink} (k_j - kbar_j)^T v_j (fp32 partials,
@@ -262,15 +268,15 @@ def dkdv_rep(Q, dO, KC, VM, F, LSE, DELTA, DK, DV,
             remaining = tl.where(f == -1, 0, length - tl.maximum(f, 0))
             active = in_j & (remaining > 0)
             if tl.sum(active.to(tl.int32), 0) > 0:
-                score = tl.dot(q_t, tl.trans(kc)) * SCALE \
-                    + tl.log2(tl.maximum(remaining, 1).to(tl.float32))[None, :]
-                score = tl.where(active[None, :] & (rows >= PREFIX)[:, None],
-                                 score, -float('inf'))
-                p = tl.exp2(score - lse[:, None])
-                dp = tl.dot(dO_t, tl.trans(vm))
-                dS = p * (dp - delta[:, None])
-                dkc += tl.dot(tl.trans(dS.to(tl.bfloat16)), q_t) * (SCALE * 0.6931471805599453)
-                dvm += tl.dot(tl.trans(p.to(tl.bfloat16)), dO_t)
+                score_t = tl.dot(kc, tl.trans(q_t)) * SCALE \
+                    + tl.log2(tl.maximum(remaining, 1).to(tl.float32))[:, None]
+                score_t = tl.where(active[:, None] & (rows >= PREFIX)[None, :],
+                                   score_t, -float('inf'))
+                p_t = tl.exp2(score_t - lse[None, :])
+                dp_t = tl.dot(vm, tl.trans(dO_t))
+                dS_t = p_t * (dp_t - delta[None, :])
+                dvm += tl.dot(p_t.to(tl.bfloat16), dO_t)
+                dkc += tl.dot(dS_t.to(tl.bfloat16), q_t) * (SCALE * 0.6931471805599453)
     # scatter: key block js[jj] receives the constant row dkc[jj]/n_live
     # on each of its live token rows (kc/vm are block means).
     ts = tl.arange(0, 64)
@@ -329,6 +335,7 @@ def cov_grad_reduce(P, OUT, D: tl.constexpr, SPLITS: tl.constexpr, SS: tl.conste
 # dots; num_stages pipelines them at the cost of one extra tile
 # buffer in shared memory. A/B knob per the kernel-flag convention.
 _STAGES = int(os.environ.get("SOL3_BWD_STAGES", "2"))
+_DKDV_WARPS = int(os.environ.get("SOL3_DKDV_WARPS", "8"))
 
 _CACHE = {}
 
@@ -344,7 +351,7 @@ def _scratch(bh, splits, d, device):
 
 
 def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
-             bk=128, warps=8, dkdv_warps=8):
+             bk=128, warps=8, dkdv_warps=None):
     """Return (dq, dk, dv) bf16 for the walk forward.
 
     route: dict from make_route (flags/bits/kc/vm); lse the forward's
@@ -393,7 +400,8 @@ def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
                               t, n, h, d, prefix, (prefix + 63) // 64, s,
                               GAMMA=float(gamma) if gamma else 0.,
                               QST=q.stride(1), KST=k.stride(1), VST=v.stride(1),
-                              DST=q.stride(1), num_warps=dkdv_warps, num_stages=_STAGES)
+                              DST=q.stride(1), num_warps=dkdv_warps or _DKDV_WARPS,
+                              num_stages=_STAGES)
     # representative pass adds onto the exact kernel's dk/dv (stream-
     # ordered, no atomics): dense (query-block, key-block-tile) dots.
     dkdv_rep[(triton.cdiv(n, 64), b * h)](q, dO, route['kc'], route['vm'],
