@@ -74,6 +74,16 @@ _kit = TrainerKit(
                  "backward kernels (shared-memory load-pipeline depth), "
                  "escape hatch / A-B control",
         ),
+        "sol3_dq_warps": Param(
+            "str", default="8",
+            desc="SOL3_DQ_WARPS env: warps per block for the sol3 dq "
+                 "backward kernel, escape hatch / A-B control",
+        ),
+        "sol3_dkdv_warps": Param(
+            "str", default="8",
+            desc="SOL3_DKDV_WARPS env: warps per block for the sol3 "
+                 "key-block backward kernel, escape hatch / A-B control",
+        ),
     },
     switches={
         "cutlass_bwd": _MK + ".int8_cutlass_bwd",
@@ -110,6 +120,8 @@ _kit = TrainerKit(
         "H3_ADALN_FUSE": "1" if params.get("adaln", True) else "0",
         "H3_LIGER_FUSIONS": "1" if params.get("liger") else "0",
         "SOL3_BWD_STAGES": params.get("sol3_stages", "2"),
+        "SOL3_DKDV_WARPS": params.get("sol3_dkdv_warps", "8"),
+        "SOL3_DQ_WARPS": params.get("sol3_dq_warps", "8"),
     },
 )
 

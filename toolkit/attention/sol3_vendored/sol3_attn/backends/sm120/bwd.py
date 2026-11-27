@@ -336,6 +336,7 @@ def cov_grad_reduce(P, OUT, D: tl.constexpr, SPLITS: tl.constexpr, SS: tl.conste
 # buffer in shared memory. A/B knob per the kernel-flag convention.
 _STAGES = int(os.environ.get("SOL3_BWD_STAGES", "2"))
 _DKDV_WARPS = int(os.environ.get("SOL3_DKDV_WARPS", "8"))
+_DQ_WARPS = int(os.environ.get("SOL3_DQ_WARPS", "8"))
 
 _CACHE = {}
 
@@ -351,7 +352,7 @@ def _scratch(bh, splits, d, device):
 
 
 def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
-             bk=128, warps=8, dkdv_warps=None):
+             bk=128, warps=None, dkdv_warps=None):
     """Return (dq, dk, dv) bf16 for the walk forward.
 
     route: dict from make_route (flags/bits/kc/vm); lse the forward's
@@ -381,7 +382,7 @@ def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
                         t, n, h, d, prefix, s, BK=bk, GAMMA=float(gamma),
                         QST=q.stride(1), KST=k.stride(1), VST=v.stride(1),
                         DST=q.stride(1),
-                        num_warps=warps, num_stages=_STAGES)
+                        num_warps=warps or _DQ_WARPS, num_stages=_STAGES)
     if gamma:
         splits = triton.cdiv(n, 16)
         parts, dc, dc_bf = _scratch(b * h, splits, d, q.device)
