@@ -68,6 +68,12 @@ _kit = TrainerKit(
                  "covariance correction off by default, SOL3_COV_GAMMA "
                  "to A/B)",
         ),
+        "sol3_stages": Param(
+            "str", default="2",
+            desc="SOL3_BWD_STAGES env: Triton num_stages for the sol3 "
+                 "backward kernels (shared-memory load-pipeline depth), "
+                 "escape hatch / A-B control",
+        ),
     },
     switches={
         "cutlass_bwd": _MK + ".int8_cutlass_bwd",
@@ -103,6 +109,7 @@ _kit = TrainerKit(
         "H3_ROPE_FUSE": "1" if params.get("rope", True) else "0",
         "H3_ADALN_FUSE": "1" if params.get("adaln", True) else "0",
         "H3_LIGER_FUSIONS": "1" if params.get("liger") else "0",
+        "SOL3_BWD_STAGES": params.get("sol3_stages", "2"),
     },
 )
 

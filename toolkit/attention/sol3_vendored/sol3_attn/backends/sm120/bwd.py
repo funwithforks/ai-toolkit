@@ -19,6 +19,7 @@ branch outside the autograd Function.
 Grids mirror packed_attention_walk: (n, b*h).
 """
 import math
+import os
 import torch
 import triton
 import triton.language as tl
@@ -324,6 +325,11 @@ def cov_grad_reduce(P, OUT, D: tl.constexpr, SPLITS: tl.constexpr, SS: tl.conste
     tl.store(OUT + bh * D * D + x, tl.sum(val, 0), x < D * D)
 
 
+# backward kernels iterate independent loads followed by dependent
+# dots; num_stages pipelines them at the cost of one extra tile
+# buffer in shared memory. A/B knob per the kernel-flag convention.
+_STAGES = int(os.environ.get("SOL3_BWD_STAGES", "2"))
+
 _CACHE = {}
 
 
@@ -368,7 +374,7 @@ def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
                         t, n, h, d, prefix, s, BK=bk, GAMMA=float(gamma),
                         QST=q.stride(1), KST=k.stride(1), VST=v.stride(1),
                         DST=q.stride(1),
-                        num_warps=warps, num_stages=1)
+                        num_warps=warps, num_stages=_STAGES)
     if gamma:
         splits = triton.cdiv(n, 16)
         parts, dc, dc_bf = _scratch(b * h, splits, d, q.device)
@@ -387,12 +393,12 @@ def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
                               t, n, h, d, prefix, (prefix + 63) // 64, s,
                               GAMMA=float(gamma) if gamma else 0.,
                               QST=q.stride(1), KST=k.stride(1), VST=v.stride(1),
-                              DST=q.stride(1), num_warps=dkdv_warps, num_stages=1)
+                              DST=q.stride(1), num_warps=dkdv_warps, num_stages=_STAGES)
     # representative pass adds onto the exact kernel's dk/dv (stream-
     # ordered, no atomics): dense (query-block, key-block-tile) dots.
     dkdv_rep[(triton.cdiv(n, 64), b * h)](q, dO, route['kc'], route['vm'],
                                           route['flags'], lse, delta, dk, dv,
                                           t, n, h, d, prefix, s,
                                           QST=q.stride(1), DST=q.stride(1),
-                                          num_warps=8, num_stages=1)
+                                          num_warps=8, num_stages=_STAGES)
     return dq, dk, dv
