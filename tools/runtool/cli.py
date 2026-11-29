@@ -5,7 +5,15 @@ forwarded to that machine's web server and its response is printed
 verbatim, with the remote exit code. Without it, everything is local.
 Machines live in <runs_root>/machines.json (hand-edited, gitignored).
 
-  suites                      registry (params, bounds, metrics)
+  suites [--suite S | --full]
+                              the suite vocabulary. Default: compact index
+                              of every suite (desc, variants, params as
+                              kind=default, marker/metric NAMES, patchable
+                              count) -- small enough to always call.
+                              --suite S: full vocabulary for one suite
+                              (param desc/bounds/choices, marker regexes,
+                              patchable allowlist). --full: complete dump
+                              of every suite (large; owner forensics).
   config-schema [--section S] [--key K] [--class C]
                               config vocabulary derived from the real
                               config code (summary | section | one key)
@@ -66,6 +74,80 @@ from . import datasets, inspect, runner, schema
 from .registry import ParamError, RunPaths, get_suite, registry
 
 
+# ------------------------------------------------------------ suites output
+# Three tiers (owner ruling 2026-11-28, after an unfiltered suites call
+# burned ~80 KB of agent context): the index is the always-callable
+# default, one suite's full vocabulary is a named call, and the complete
+# dump is an explicit escape hatch. Nothing truncates silently: which
+# fields you get is decided by the flag you passed, and the index says so.
+
+def _suite_detail(s):
+    """Full vocabulary for one suite (the pre-index suites payload)."""
+    return {
+        "desc": s.desc,
+        "variants": list(s.variants),
+        "timeout_s": s.timeout_s,
+        "metrics": s.metrics,
+        "markers": s.markers,
+        "patchable": list(s.patchable),
+        "retention": s.retention,
+        "params": {
+            k: {
+                "kind": v.kind,
+                "default": v.default,
+                "required": v.required,
+                "min": v.min,
+                "max": v.max,
+                "choices": v.choices,
+                "desc": v.desc,
+            }
+            for k, v in s.params.items()
+        },
+    }
+
+
+def _param_brief(spec):
+    """Index-mode param: 'kind[=default][ in=a|b][,required]'. bounds,
+    full choices and desc belong to the detail tier."""
+    out = spec.kind
+    if spec.default is not None:
+        out += f"={spec.default}"
+    if spec.choices:
+        out += " in=" + "|".join(str(c) for c in spec.choices)
+    if spec.required:
+        out += ",required"
+    return out
+
+
+def _suite_index_entry(sid, s):
+    """One line per fact: lists join to strings so the index stays small
+    at readable indent. marker/metric NAMES only -- a regex body belongs
+    to the suite that declares it, fetched by name."""
+    return {
+        "desc": s.desc,
+        "variants": ",".join(str(v) for v in s.variants),
+        "retention": s.retention,
+        "timeout_s": s.timeout_s,
+        "params": {k: _param_brief(v) for k, v in s.params.items()},
+        "metrics": ",".join(s.metrics),
+        "markers": ",".join(s.markers),
+        "patchable_count": len(s.patchable),
+        "detail": f"runtool suites --suite {sid}",
+    }
+
+
+def suites_payload(suite=None, full=False):
+    reg = registry()
+    if full and suite is not None:
+        raise ParamError("--full dumps every suite; drop --suite (or "
+                         "--suite S for one suite's full vocabulary)")
+    if full:
+        return {sid: _suite_detail(s) for sid, s in reg.items()}
+    if suite is not None:
+        return {suite: _suite_detail(get_suite(suite))}
+    return {sid: _suite_index_entry(sid, s) for sid, s in reg.items()}
+
+
 def main(argv=None):
     raw = list(sys.argv[1:]) if argv is None else list(argv)
     ap = argparse.ArgumentParser(prog="runtool")
@@ -87,7 +169,13 @@ def main(argv=None):
                     help="same as the per-op --machine")
     sub = ap.add_subparsers(dest="op", required=True)
 
-    sub.add_parser("suites", parents=[common])
+    p = sub.add_parser("suites", parents=[common])
+    p.add_argument("--suite", default=None, metavar="S",
+                   help="full vocabulary for one suite (param desc/bounds/"
+                        "choices, marker regexes, patchable allowlist)")
+    p.add_argument("--full", action="store_true",
+                   help="dump every suite's full vocabulary (large; the "
+                        "index or --suite is what you usually want)")
 
     p = sub.add_parser("config-schema", parents=[common])
     p.add_argument("--section", default=None,
@@ -230,32 +318,8 @@ def main(argv=None):
         return transport.delegate(a.machine, a.op, raw, a)
     try:
         if a.op == "suites":
-            reg = registry()
-            out = {
-                sid: {
-                    "desc": s.desc,
-                    "variants": list(s.variants),
-                    "timeout_s": s.timeout_s,
-                    "metrics": s.metrics,
-                    "markers": s.markers,
-                    "patchable": list(s.patchable),
-                    "retention": s.retention,
-                    "params": {
-                        k: {
-                            "kind": v.kind,
-                            "default": v.default,
-                            "required": v.required,
-                            "min": v.min,
-                            "max": v.max,
-                            "choices": v.choices,
-                            "desc": v.desc,
-                        }
-                        for k, v in s.params.items()
-                    },
-                }
-                for sid, s in reg.items()
-            }
-            print(json.dumps(out, indent=1))
+            print(json.dumps(suites_payload(suite=a.suite, full=a.full),
+                             indent=1))
             return 0
         if a.op == "datasets":
             if a.rm:

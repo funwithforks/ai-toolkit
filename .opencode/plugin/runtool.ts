@@ -65,18 +65,45 @@ export default Plugin.define({
       editor.add({
         name: "runtool_suites",
         description:
-          "The single vocabulary source: suite ids, variants, typed params " +
-          "(defaults/bounds), declared metrics, declared markers (the named " +
-          "log facts you can set expectations on), and the config_patch " +
-          "allowlist. Call before submit — never carry params in memory. " +
-          "With machine, this fetches that machine's vocabulary (its " +
-          "suites and params as registered there).",
+          "The single vocabulary source, in three tiers. Default " +
+          "(no args): a compact INDEX of every suite — desc, variants, " +
+          "params as name: kind=default (enums list their choices, " +
+          "required is marked), marker and metric NAMES, patchable count. " +
+          "Call it freely; it is deliberately small. suite=<id>: the FULL " +
+          "vocabulary for that one suite — param desc/bounds/choices, " +
+          "marker regexes, config_patch allowlist — this is what you read " +
+          "before submit or expect. full=true: complete dump of every " +
+          "suite (large; owner forensics, not the normal path). Never " +
+          "carry params in memory — and never full-dump when you know " +
+          "the suite: pass suite=<id>. With machine, this fetches that " +
+          "machine's vocabulary (its suites and params as registered " +
+          "there).",
         input: {
           type: "object",
-          properties: { ...MACHINE_PROP },
+          properties: {
+            suite: {
+              type: "string",
+              description:
+                "suite id: return that suite's full vocabulary (param " +
+                "desc/bounds/choices, marker regexes, patchable allowlist)",
+            },
+            full: {
+              type: "boolean",
+              description:
+                "dump every suite's full vocabulary; large — prefer suite=<id>",
+            },
+            ...MACHINE_PROP,
+          },
           additionalProperties: false,
         },
-        execute: wrap(dir, (a) => ["suites", ...machineArgs(a)]),
+        execute: wrap(dir, (a) => [
+          "suites",
+          ...(typeof a.suite === "string" && a.suite.trim()
+            ? ["--suite", a.suite.trim()]
+            : []),
+          ...(a.full ? ["--full"] : []),
+          ...machineArgs(a),
+        ]),
       })
       editor.add({
         name: "runtool_submit",
