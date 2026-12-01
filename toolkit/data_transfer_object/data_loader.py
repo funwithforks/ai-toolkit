@@ -228,6 +228,17 @@ class FileItemDTO(
         self.cleanup_mask()
         self.cleanup_unconditional()
 
+    @property
+    def is_first_frame_cached(self) -> bool:
+        """Public predicate: this item carries a cached first-frame latent
+        sidecar. The same field collation stacks into
+        ``DataLoaderBatchDTO.first_frame_latents`` and zero-fills the rest
+        (``_cached_first_frame_latent``), set by ``get_latent()`` from the
+        phase-1 cache. Consumers of the i2v cached conditioning route read
+        the per-item conditioned set through this predicate so it is exactly
+        the set the collation wrote."""
+        return self._cached_first_frame_latent is not None
+
 
 class DataLoaderBatchDTO:
     def __init__(self, **kwargs):

@@ -200,6 +200,21 @@ class SDTrainer(BaseSDTrainProcess):
             self.train_config.unload_text_encoder or self.is_caching_text_embeddings
         )
 
+    def post_process_generate_image_config_list(self, generate_image_config_list):
+        # the model gets the last word on the round's configs. A model that
+        # samples conditioned staged rounds from dataset-side cached latents
+        # declares supports_dataset_first_frame_conditioning and owns the
+        # matching (its producer runs on the process's datasets); every other
+        # model's list passes through the base hook untouched.
+        generate_image_config_list = super().post_process_generate_image_config_list(
+            generate_image_config_list
+        )
+        if getattr(self.sd, "supports_dataset_first_frame_conditioning", False):
+            self.sd.attach_dataset_first_frame_latents(
+                generate_image_config_list, self.datasets
+            )
+        return generate_image_config_list
+
     def _sample_ctrl_flags(self, gen_img_config):
         # control identity for one sample's embed cache flags: the resolved
         # ctrl paths, their content signatures, and the target size the refs
@@ -340,8 +355,8 @@ class SDTrainer(BaseSDTrainProcess):
             if not self._fixed_embed_valid(kind, text, flags)
         ]
         if missing:
-            # say why the text encoder is being loaded: a silent True from
-            # this branch reads like a regression
+            # say why the text encoder is being loaded: every branch that
+            # forces the load prints its reason
             print_acc(
                 f" - text encoder needed: fixed prompt embeds not cached: "
                 f"{sorted(set(missing))}"
@@ -2842,9 +2857,9 @@ class SDTrainer(BaseSDTrainProcess):
             start = int(_os.environ.get('AITK_PROF_START', '60'))
             active = int(_os.environ.get('AITK_PROF_ACTIVE', '3'))
             if _os.environ.get('AITK_PROF_STACK'):
-                # HAZARD (measured on this host): per-event python stacks
-                # for a full H3 step (~25k aten events) OOM-kills a 32GB
-                # box even over a 2-step window; it does not degrade like a
+                # HAZARD: per-event python stacks for a full H3 step
+                # (~25k aten events) exhaust host ram even over a 2-step
+                # window; it does not degrade like a
                 # torch CUDA OOM, it takes the machine. One step only.
                 active = 1
             if self._kt_prof == 'done':
@@ -2911,6 +2926,10 @@ class SDTrainer(BaseSDTrainProcess):
                         if self.current_boundary_index in self.sd.trainable_multistage_boundaries:
                             # if this boundary is trainable, we can stop looking
                             break
+                # hand the active expert identity to the model explicitly; the
+                # model never infers the expert from timestep values (the
+                # rotation is the single authority for which boundary is active)
+                self.sd.set_active_boundary_index(self.current_boundary_index)
             loss = self.train_single_accumulation(batch, accum_scale=accum_scale)
             if _st:
                 torch.cuda.synchronize()
