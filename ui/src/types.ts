@@ -228,6 +228,7 @@ export interface ModelConfig {
   model_kwargs: { [key: string]: any };
   layer_offloading?: boolean;
   layer_offloading_transformer_percent?: number;
+  layer_offloading_transformer_gb?: number | null;
   layer_offloading_text_encoder_percent?: number;
   assistant_lora_path?: string;
   unconditional_lora_path?: string;

@@ -32,6 +32,7 @@ type AdditionalSections =
   | 'train.audio_loss_multiplier'
   | 'datasets.num_frames'
   | 'model.multistage'
+  | 'model.expert_swap'
   | 'model.layer_offloading'
   | 'model.low_vram'
   | 'model.qie.match_target_res'

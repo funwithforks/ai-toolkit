@@ -204,6 +204,16 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'model.expert_swap': {
+    title: 'Swap Experts',
+    description: (
+      <>
+        Dual-expert models keep one stage on the gpu while the idle one waits. With this on, the idle stage is parked
+        to its checkpoint file and streamed back at each rotation, so only one stage occupies vram at a time. With it
+        off, both stages stay resident on the gpu and rotation costs nothing, which needs enough vram for both.
+      </>
+    ),
+  },
   'train.force_first_sample': {
     title: 'Force First Sample',
     description: (
@@ -242,6 +252,11 @@ const docs: { [key: string]: ConfigDoc } = {
         <br />
         You can also select the percentage of the layers to offload. It is generally best to offload as few as possible
         (close to 0%) for best performance, but you can offload more if you need the memory.
+        <br />
+        <br />
+        The byte budget (Transformer Offload GB) replaces the percentage for the transformer: give it a size in GB and
+        the largest tail of layers that fits stays managed on the cpu while the head stays on the gpu, rounded down to
+        whole layers. Leave it empty to use the percentage.
       </>
     ),
   },

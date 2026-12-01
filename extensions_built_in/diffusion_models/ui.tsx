@@ -247,23 +247,49 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     isVideoModel: true,
     defaults: {
       // default updates when [selected, unselected] in the UI
+      // the i2v A14B identity for BOTH 14B arches (t2v trains on the i2v
+      // experts): the comfy door keys expert candidates on this exact string,
+      // and only the Wan-AI keys rank the int8-convrot experts first. The
+      // ai-toolkit/*-bf16 repack keys resolve to fp8-only candidates, so
+      // they are not the verified training identity.
       "config.process[0].model.name_or_path": [
-        "ai-toolkit/Wan2.2-T2V-A14B-Diffusers-bf16",
+        "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
         defaultNameOrPath,
       ],
-      "config.process[0].model.quantize": [true, false],
-      "config.process[0].model.quantize_te": [true, false],
+      // quantize stays off: the int8 experts ship in the checkpoint files and
+      // the holder imports them through the comfy-quant rail (quantize:false
+      // == none, config_modules _quantize_setting); quanto-quantizing an
+      // already-int8 repack is not the verified path. low_vram is never
+      // offered: the phased 14B holders raise on it (low_vram is unmaintained).
+      "config.process[0].model.quantize": [false, false],
+      "config.process[0].model.quantize_te": [false, false],
       "config.process[0].sample.sampler": ["flowmatch", "flowmatch"],
       "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
       "config.process[0].sample.num_frames": [41, 1],
       "config.process[0].sample.fps": [16, 1],
-      "config.process[0].model.low_vram": [false, false],
       "config.process[0].train.timestep_type": ["linear", "sigmoid"],
+      // rotation cadence for the dual-expert park/swap; each switch re-streams
+      // an expert file, so raise this toward the dataset size for real runs
+      // (the counter ticks micro-batches).
+      "config.process[0].train.switch_boundary_every": [5, undefined],
+      // cached text embeddings are the desktop config (a warm run then loads
+      // neither VAE nor TE); cache_text_embeddings false is never the right
+      // setting.
+      "config.process[0].train.cache_text_embeddings": [true, undefined],
+      // wan 2.2 A14B 480p class: 512 area bucket ~= 832x480, 33 frames
+      // (4n+1 grid, ~2 s at 16 fps); samples match the class shape.
+      "config.process[0].datasets[x].resolution": [[512], undefined],
+      "config.process[0].datasets[x].num_frames": [33, undefined],
+      "config.process[0].sample.width": [832, 1024],
+      "config.process[0].sample.height": [480, 1024],
+      "config.process[0].sample.guidance_scale": [3.5, undefined],
+      "config.process[0].sample.sample_steps": [25, undefined],
       "config.process[0].datasets[x].fps": [16, undefined],
       "config.process[0].model.model_kwargs": [
         {
           train_high_noise: true,
           train_low_noise: true,
+          expert_swap: true,
         },
         {},
       ],
@@ -271,8 +297,8 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     disableSections: ["network.conv"],
     additionalSections: [
       "datasets.num_frames",
-      "model.low_vram",
       "model.multistage",
+      "model.expert_swap",
       "model.layer_offloading",
       "datasets.auto_frame_count",
     ],
@@ -289,23 +315,51 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     isVideoModel: true,
     defaults: {
       // default updates when [selected, unselected] in the UI
+      // same i2v A14B identity as the t2v card: the comfy door keys expert
+      // candidates on this exact string and only the Wan-AI keys rank the
+      // int8-convrot experts first (the ai-toolkit/*-bf16 repack keys
+      // resolve to fp8-only candidates, not the verified identity).
       "config.process[0].model.name_or_path": [
-        "ai-toolkit/Wan2.2-I2V-A14B-Diffusers-bf16",
+        "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
         defaultNameOrPath,
       ],
-      "config.process[0].model.quantize": [true, false],
-      "config.process[0].model.quantize_te": [true, false],
+      // quantize stays off: the int8 experts ship in the checkpoint files and
+      // the holder imports them through the comfy-quant rail (quantize:false
+      // == none, config_modules _quantize_setting); quanto-quantizing an
+      // already-int8 repack is not the verified path. low_vram is never
+      // offered: the phased 14B holders raise on it (low_vram is unmaintained).
+      "config.process[0].model.quantize": [false, false],
+      "config.process[0].model.quantize_te": [false, false],
       "config.process[0].sample.sampler": ["flowmatch", "flowmatch"],
       "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
       "config.process[0].sample.num_frames": [41, 1],
       "config.process[0].sample.fps": [16, 1],
-      "config.process[0].model.low_vram": [false, false],
       "config.process[0].train.timestep_type": ["linear", "sigmoid"],
+      // rotation cadence for the dual-expert park/swap; each switch re-streams
+      // an expert file, so raise this toward the dataset size for real runs
+      // (the counter ticks micro-batches).
+      "config.process[0].train.switch_boundary_every": [5, undefined],
+      // i2v conditioning must be an explicit, visible toggle: the python
+      // default (false) would train an i2v job null-conditioned in silence.
+      "config.process[0].datasets[x].do_i2v": [true, undefined],
+      // cached text embeddings are the desktop config (a warm run then loads
+      // neither VAE nor TE); cache_text_embeddings false is never the right
+      // setting.
+      "config.process[0].train.cache_text_embeddings": [true, undefined],
+      // wan 2.2 A14B 480p class: 512 area bucket ~= 832x480, 33 frames
+      // (4n+1 grid, ~2 s at 16 fps); samples match the class shape.
+      "config.process[0].datasets[x].resolution": [[512], undefined],
+      "config.process[0].datasets[x].num_frames": [33, undefined],
+      "config.process[0].sample.width": [832, 1024],
+      "config.process[0].sample.height": [480, 1024],
+      "config.process[0].sample.guidance_scale": [3.5, undefined],
+      "config.process[0].sample.sample_steps": [25, undefined],
       "config.process[0].datasets[x].fps": [16, undefined],
       "config.process[0].model.model_kwargs": [
         {
           train_high_noise: true,
           train_low_noise: true,
+          expert_swap: true,
         },
         {},
       ],
@@ -314,9 +368,10 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     additionalSections: [
       "sample.ctrl_img",
       "datasets.num_frames",
-      "model.low_vram",
       "model.multistage",
+      "model.expert_swap",
       "model.layer_offloading",
+      "datasets.do_i2v",
       "datasets.auto_frame_count",
     ],
     accuracyRecoveryAdapters: {

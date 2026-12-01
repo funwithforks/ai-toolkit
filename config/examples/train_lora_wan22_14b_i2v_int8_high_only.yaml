@@ -1,0 +1,82 @@
+# Wan 2.2 A14B i2v int8 convrot -- high-noise-expert-only training.
+#
+# Trains ONLY the high-noise expert (train_low_noise false): the holder loads
+# only the high-noise expert's checkpoint file and never resolves the
+# untrained low-noise file. A single-expert run parks nothing, so expert_swap
+# is moot (kept false). int8 convrot trained identity: quantize none, the loader
+# attaches the pre-quantized file as shipped (no requant). low_vram off. i2v-conditioned (do_i2v on).
+# name_or_path is the i2v A14B identity; the comfy table resolves the int8
+# convrot experts. Placeholder dataset path; no dataset names.
+---
+job: extension
+config:
+  name: "wan22_14b_i2v_int8_high_only_v1"
+  process:
+    - type: 'sd_trainer'
+      training_folder: "output"
+      device: cuda:0
+      network:
+        type: "lora"
+        linear: 32
+        linear_alpha: 32
+      save:
+        dtype: float16
+        save_every: 250
+        max_step_saves_to_keep: 4
+      datasets:
+        - folder_path: "/path/to/example_dataset"
+          caption_ext: "txt"
+          caption_dropout_rate: 0.05
+          num_frames: 1
+          resolution: [ 512, 768, 1024]
+          do_i2v: true
+      train:
+        batch_size: 1
+        steps: 2000
+        gradient_accumulation: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        noise_scheduler: "flowmatch"
+        timestep_type: 'linear'
+        optimizer: "adamw8bit"
+        lr: 1e-4
+        optimizer_params:
+          weight_decay: 1e-4
+        dtype: bf16
+        switch_boundary_every: 10
+        cache_text_embeddings: true
+      model:
+        name_or_path: "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
+        arch: 'wan22_14b_i2v'
+        quantize: none
+        low_vram: false
+        # layer_offloading_transformer_gb accepts a decimal, rounds DOWN to the
+        # nearest layer boundary; unset = normal run. Shown commented:
+        # layer_offloading: true
+        # layer_offloading_transformer_gb: 1.5
+        model_kwargs:
+          expert_swap: false
+          train_high_noise: true
+          train_low_noise: false
+          # boundary_ratio omitted: the i2v arch default (0.9) applies unless
+          # the config overrides it here.
+          # boundary_ratio: 0.9
+      sample:
+        sampler: "flowmatch"
+        sample_every: 250
+        width: 1024
+        height: 1024
+        num_frames: 1
+        fps: 16
+        prompts:
+          - "a subject walking across a sunlit room, camera panning"
+          - "a calm ocean under moving clouds, slow zoom"
+        neg: ""
+        seed: 42
+        walk_seed: true
+        guidance_scale: 3.5
+        sample_steps: 25
+meta:
+  name: "[name]"
+  version: '1.0'

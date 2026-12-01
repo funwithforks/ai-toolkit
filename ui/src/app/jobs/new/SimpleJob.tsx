@@ -483,6 +483,14 @@ export default function SimpleJob({
                       max={100}
                       step={1}
                     />
+                    <NumberInput
+                      label="Transformer Offload GB (overrides %)"
+                      value={jobConfig.config.process[0].model.layer_offloading_transformer_gb ?? null}
+                      onChange={value => setJobConfig(value, 'config.process[0].model.layer_offloading_transformer_gb')}
+                      placeholder="eg. 1.5"
+                      min={0}
+                      step={0.25}
+                    />
                     <SliderInput
                       label="Text Encoder Offload %"
                       value={Math.round(
@@ -582,6 +590,14 @@ export default function SimpleJob({
                 min={1}
                 required
               />
+              {modelArch?.additionalSections?.includes('model.expert_swap') && (
+                <Checkbox
+                  label="Swap Experts (park idle expert to disk)"
+                  checked={jobConfig.config.process[0].model.model_kwargs?.expert_swap ?? true}
+                  onChange={value => setJobConfig(value, 'config.process[0].model.model_kwargs.expert_swap')}
+                  docKey={'model.expert_swap'}
+                />
+              )}
             </Card>
           )}
           <Card title="Target">

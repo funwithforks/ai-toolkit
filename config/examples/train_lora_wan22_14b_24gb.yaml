@@ -1,5 +1,12 @@
-# this example focuses mainly for training Wan2.2 14b on images. It will work for video as well by increasing
-# the number of frames in the dataset and samples. Training on and generating video is very VRAM intensive.
+# Wan 2.2 A14B i2v int8 convrot training on the phased-loading contract.
+# Image-style example (num_frames=1); it also runs video by raising the
+# dataset num_frames and sample num_frames -- video is VRAM intensive.
+# int8 convrot is the trained identity: quantize none runs zero quantization code;
+# the pre-quantized comfy int8_tensorwise/convrot experts and umt5 TE attach as shipped
+# (no requant path). low_vram is not supported on the phased holder (the holder
+# raises) and stays off; dual-expert residency is managed by the park/swap.
+# name_or_path is the i2v A14B identity: the comfy table resolves the int8
+# convrot i2v experts; t2v trains via the i2v experts with do_i2v off.
 ---
 job: extension
 config:
@@ -23,16 +30,19 @@ config:
         save_every: 250 # save every this many steps
         max_step_saves_to_keep: 4 # how many intermittent saves to keep
       datasets:
-        # datasets are a folder of images. captions need to be txt files with the same name as the image
-        # for instance image2.jpg and image2.txt.
+        # datasets are a folder of images (or videos). captions need to be txt
+        # files with the same name as the media file. Use a placeholder path.
         # "C:\\path\\to\\images\\folder"
         - folder_path: "/path/to/images/or/video/folder"
           caption_ext: "txt"
           caption_dropout_rate: 0.05  # will drop out the caption 5% of time
           # number of frames to extract from your video. It will automatically extract them evenly spaced
-          # set to 1 frame for images
+          # set to 1 frame for images. The model's frame snapper keeps clips on the 4n+1 grid.
           num_frames: 1
           resolution: [ 512, 768, 1024]
+          # i2v conditioning on cached first-frame latents; false is the
+          # t2v-on-i2v null-conditioning variant (every token generated).
+          do_i2v: true
       train:
         batch_size: 1
         steps: 2000  # total number of steps to train 500 - 4000 is a good range
@@ -55,28 +65,36 @@ config:
         # IMPORTANT: this is for Wan 2.2 MOE. It will switch training one stage or the other every this many steps
         switch_boundary_every: 10
 
-        # required for 24GB cards. You must do either unload_text_encoder or cache_text_embeddings but not both
-
-        # this will encode your trigger word and use those embeddings for every image in the dataset, captions will be ignored
-        # unload_text_encoder: true
-
-        # this will cache all captions in your dataset.
+        # cache all captions in your dataset so the text encoder is not resident during training
         cache_text_embeddings: true
 
       model:
-        # huggingface model name or path, this one if bf16, vs the float32 of the official repo
-        name_or_path: "ai-toolkit/Wan2.2-T2V-A14B-Diffusers-bf16"
+        # i2v A14B identity; the comfy table resolves the int8 convrot experts
+        # and the umt5 int8 convrot TE through the resolver chain
+        name_or_path: "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
         arch: 'wan22_14b'
-        quantize: true
-        # This will pull and use a custom Accuracy Recovery Adapter to train at 4bit
-        qtype: "uint4|ostris/accuracy_recovery_adapters/wan22_14b_t2i_torchao_uint4.safetensors"
-        quantize_te: true
-        qtype_te: "qfloat8"
-        low_vram: true
+        # int8 convrot trained identity (attach the pre-quantized files, no requant)
+        quantize: none
+        # low_vram is not supported on the phased wan22 holders (the holder
+        # raises); dual-expert residency is the multistage park/swap and layer
+        # offloading, and sampling runs staged.
+        low_vram: false
+        # optional GB byte-budget layer offload: accepts a decimal, rounds DOWN
+        # to the nearest layer boundary; unset = normal run. Shown commented:
+        # layer_offloading: true
+        # layer_offloading_transformer_gb: 1.5
         model_kwargs:
-          # you can train high noise, low noise, or both. With low vram it will automatically unload the one not being trained.
+          # you can train high noise, low noise, or both. With expert_swap on,
+          # only the active band's expert stays on the compute device; the idle
+          # one is parked to its checkpoint file and swapped at the rotation
+          # boundary. Set expert_swap: false to keep both experts resident
+          # (large-VRAM systems). single-expert runs park nothing.
+          expert_swap: true
           train_high_noise: true
           train_low_noise: true
+          # boundary_ratio omitted: the arch default applies (t2v 0.875 / i2v 0.9)
+          # unless the config overrides it here.
+          # boundary_ratio: 0.875
       sample:
         sampler: "flowmatch"
         sample_every: 250 # sample every this many steps
