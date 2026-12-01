@@ -404,8 +404,8 @@ class BaseModel:
     # latent-cache-key components). This is the pre-slot mechanism, correct for
     # every encoder. True: ONE unflipped entry per file and the cached latent
     # is flipped as a tensor view at fetch -- valid only when the encoder
-    # commutes with flips (pure-conv + per-channel affine). Measured NOT to
-    # hold for the packed/BN AEs (rel L2 ~0.77 between flip-view and the
+    # commutes with flips (pure-conv + per-channel affine). Does NOT hold
+    # for the packed/BN AEs (rel L2 ~0.77 between flip-view and the
     # latent of flipped pixels). Models opt in per model only after a live
     # A/B (decode(view-flip(latent)) vs decode(latent of flipped pixels)).
     cache_latent_flip_is_view = False
@@ -1984,6 +1984,7 @@ class BaseModel:
         "te", "vae"."""
         mc = self.model_config
         qtype, offload = None, 0.0
+        offload_gb = None
         if role == "transformer":
             if mc.quantize:
                 qtype = mc.qtype
@@ -1991,6 +1992,10 @@ class BaseModel:
                     qtype = f"{qtype}|{mc.accuracy_recovery_adapter}"
             if mc.layer_offloading:
                 offload = mc.layer_offloading_transformer_percent
+                # optional byte budget for the transformer (None = percent path)
+                offload_gb = getattr(
+                    mc, "layer_offloading_transformer_gb", None
+                )
         elif role == "te":
             if mc.quantize_te:
                 qtype = mc.qtype_te
@@ -2006,6 +2011,7 @@ class BaseModel:
         return dict(
             qtype=qtype,
             offload=offload,
+            offload_gb=offload_gb,
             dtype=dtype,
             device=device,
             quantize_device=self.device_torch,
@@ -2048,6 +2054,14 @@ class BaseModel:
     def get_base_model_version(self) -> str:
         # override in child classes to get the base model version
         return self.arch if self.arch is not None else 'unknown'
+
+    def set_active_boundary_index(self, index: int):
+        # multistage models route the trainer's current expert identity (the
+        # active multistage boundary index) to the module that chooses which
+        # expert runs. The rotation drives this every training step. Non-multistage
+        # models and models without an explicit-expert-selection mechanism ignore
+        # it (no-op), so it is safe to call for any is_multistage arch.
+        return None
 
     def get_model_to_train(self):
         # called to get model to attach LoRAs to. Can be overridden in child classes

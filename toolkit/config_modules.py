@@ -862,7 +862,7 @@ class ModelConfig:
             self.qtype_te = "float8"
             
         # MPS has no fp8 dtype, so qfloat8 has to become an 8 bit integer format.
-        # convrot8, not torchao int8: measured on an M3 against bf16, convrot8
+        # convrot8, not torchao int8: against bf16, convrot8
         # trains at 0.79x and holds 1.04 GB of resident weight where torchao int8
         # trains at 0.52x and holds 1.21 GB, and convrot8 quantizes in 19ms
         # against 2.8s. See scripts/test_quantizations.py --device mps.
@@ -874,6 +874,11 @@ class ModelConfig:
         # 0 is off and 1.0 is 100% of the layers
         self.layer_offloading_transformer_percent = kwargs.get("layer_offloading_transformer_percent", 1.0)
         self.layer_offloading_text_encoder_percent = kwargs.get("layer_offloading_text_encoder_percent", 1.0)
+        # Byte budget for transformer layer offloading (decimal GB, e.g. 6.5).
+        # When set, MemoryManager.attach deterministically offloads the tail
+        # of the layers (execution order) whose total storage fits the budget;
+        # the head stays on the GPU. Unset (None) keeps the percent behavior.
+        self.layer_offloading_transformer_gb = kwargs.get("layer_offloading_transformer_gb", None)
 
         # can be used to load the extras like text encoder or vae from here
         # only setup for some models but will prevent having to download the te for
@@ -1394,6 +1399,7 @@ class GenerateImageConfig:
             adapter_image_path: str = None,  # path to adapter image
             adapter_conditioning_scale: float = 1.0,  # scale for adapter conditioning
             latents: Union[torch.Tensor | None] = None,  # input latent to start with,
+            first_frame_latent: torch.Tensor | None = None,  # phase-1 cached first-frame latent carrier for conditioned staged i2v sampling
             extra_kwargs: dict = None,  # extra data to save with prompt file
             refiner_start_at: float = 0.5,  # start at this percentage of a step. 0.0 to 1.0 . 1.0 is the end
             extra_values: List[float] = None,  # extra values to save with prompt file
@@ -1418,6 +1424,7 @@ class GenerateImageConfig:
         self.negative_prompt: str = negative_prompt
         self.negative_prompt_2: str = negative_prompt_2
         self.latents: Union[torch.Tensor | None] = latents
+        self.first_frame_latent: torch.Tensor | None = first_frame_latent
 
         self.output_path: str = output_path
         self.seed: int = seed
