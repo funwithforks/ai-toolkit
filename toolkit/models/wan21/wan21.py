@@ -84,6 +84,11 @@ scheduler_config = {
 
 
 class AggressiveWanUnloadPipeline(WanPipeline):
+    """LEGACY: aggressive-offload sampler that parks components with raw
+    ``.to('cpu')`` / ``.to(device)`` moves inside the denoise loop. Part of the
+    doomed all-at-once load orchestration (see LEGACY on Wan21.load_model); the
+    deletion pass finds it by this marker."""
+
     def __init__(
         self,
         tokenizer: AutoTokenizer,
@@ -366,6 +371,14 @@ class Wan21(BaseModel):
         return transformer
 
     def load_model(self):
+        """LEGACY: all-at-once load with raw device juggling.
+
+        The phased path (toolkit/models/phased_load.py) is the only sanctioned
+        load route for training-capable models; the 14B holders are rewritten
+        onto it. This orchestration -- load every component, then raw
+        ``.to(device)`` moves and the pipe shuffle below -- is the doomed
+        pattern kept only while the 5B / wan2.1 holders still use it. The
+        deletion pass finds it by this marker."""
         dtype = self.torch_dtype
         model_path = self.model_config.name_or_path
 
@@ -448,6 +461,9 @@ class Wan21(BaseModel):
         self.tokenizer = tokenizer
 
     def get_generation_pipeline(self):
+        """LEGACY: all-at-once pipeline with a blanket device move; superseded by
+        the phased ``_build_pipeline`` the 14B holders use. Kept for the 5B /
+        wan2.1 holders until the deletion pass removes this orchestration."""
         # todo unipc got broken in a diffusers update. Use euler for now.
         # scheduler = UniPCMultistepScheduler(**self._wan_generation_scheduler_config)
         scheduler = self.get_train_scheduler()

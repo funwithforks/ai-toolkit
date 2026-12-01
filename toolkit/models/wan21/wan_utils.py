@@ -187,3 +187,142 @@ def add_first_frame_conditioning_v22(
         mask = mask.clamp(0.0, 1.0)
 
     return latent, mask
+
+
+def add_first_frame_conditioning_cached(
+    latent_model_input,
+    first_frame_latents,
+    conditioned_items,
+    blank_fill,
+):
+    """Channel-concat cached first-frame latents into the 36-channel i2v v1
+    DiT layout per item and return the token loss mask -- no VAE.
+
+    This is the cached-latent entry for the 36-channel v1 layout
+    (16 noisy + 4 conditioning mask + 16 first-frame latents). It is the
+    no-VAE counterpart of :func:`add_first_frame_conditioning` (:54-111):
+    instead of encoding a control image with the VAE, it consumes latents the
+    phase-1 cache already encoded and normalized, the cached parameter
+    convention of :func:`add_first_frame_conditioning_v22` (:121, :148-154) --
+    the sidecars arrive already encoded and normalized, so no encode and no
+    mean/std normalization run here.
+
+    Blank conditioning frames (every latent frame past the sidecar's rows)
+    are filled with ``blank_fill``, the vae's encoded gray-padding content --
+    never zeros. A working wan i2v pipeline builds the
+    conditioning block as one VAE encode of ``[first_frame, 0.5-gray, ...]``
+    (ComfyUI's WanImageToVideo pads the clip with mid-gray), so
+    frames 1+ always carry encoded-padding content; the cached route carries
+    that content from the vae component class's ``ENCODED_GRAY`` rows
+    (toolkit/models/v2/vae/wan.py, ``WanVAE.blank_latent``): the encoder's own
+    output on a gray-padded clip, per latent-frame index (the padding encodes
+    far from zero raw latent).
+    Zero-fill is out-of-distribution for the shipped weights on every frame
+    it touches, training included, so the parameter is required.
+
+    The y_mask / loss_mask fold follows :func:`add_first_frame_conditioning`
+    :85-111. For first-frame-only conditioning on a 4n+1 frame clip (the frame
+    snapper keeps wan clips at 4n+1) that per-original-frame fold -- ones at
+    frame 0, repeat_interleave by the temporal scale 4, view/transpose --
+    collapses to the complement of the binary latent-frame mask in
+    :func:`add_first_frame_conditioning_v22` (:174-176), broadcast over the 4
+    temporal sub-slot channels. y_mask marks an item's conditioned latent
+    frames (1 = conditioned, 0 = to generate); the token loss mask is its
+    complement (0 = conditioned/excluded, 1 = generated token).
+
+    Conditioning is applied per item: only the items flagged True in
+    ``conditioned_items`` take a conditioned row. An unconditioned item (an
+    image item in a do_i2v dataset, the t2i route) keeps y_mask 0, zero
+    latent_condition channels, and an all-ones loss-mask row, so every one of
+    its tokens carries loss. Because conditioning is per item, ``first_frame_latents``
+    must arrive batched with one distinct row per item (rows of unconditioned
+    items are collation zero-fill and are never read); the batch-uniform
+    broadcast of :func:`add_first_frame_conditioning_v22` is deliberately not
+    used here, since it would give every conditioned item the same sidecar.
+
+    Args:
+        latent_model_input: (bs, 16, T, H, W) noisy latents
+        first_frame_latents: (bs, 16, n, h, w) batched cached sidecars already
+            VAE-encoded and normalized by the phase-1 cache
+        conditioned_items: length-bs bool list, True where the item carries a
+            first-frame sidecar
+        blank_fill: the vae's normalized gray-padding constant for this
+            model's latents, (1, 16, 1, 1, 1) or (16,) (see ``blank_latent``
+            on the vae component class in toolkit/models/v2/vae/wan.py);
+            fills every conditioning frame
+            past the sidecar's rows on conditioned items
+
+    Returns:
+        conditioned_latent: (bs, 36, T, H, W) i2v DiT input
+        loss_mask: (bs, 1, T, H, W) binary, 0 = conditioned (excluded from the
+            loss), 1 = generated token; all-ones rows for unconditioned items
+    """
+    device = latent_model_input.device
+    dtype = latent_model_input.dtype
+    bs, channels, t, h, w = latent_model_input.shape
+
+    encoded = first_frame_latents
+    if encoded.ndim != 5 or encoded.shape[0] != bs:
+        raise ValueError(
+            "first_frame_latents must be batched one row per item "
+            f"(bs, {channels}, n_frames, h, w), got shape "
+            f"{tuple(encoded.shape)} for a batch of {bs}; conditioning is "
+            "decided per item, so a shared or unbatched sidecar is not valid"
+        )
+    if encoded.shape[1] != channels:
+        raise ValueError(
+            f"cached first_frame_latents have {encoded.shape[1]} channels, "
+            f"expected {channels} (the wan_2.1_vae z_dim) for the 36-channel "
+            "i2v conditioning layout"
+        )
+    if len(conditioned_items) != bs:
+        raise ValueError(
+            f"conditioned_items has {len(conditioned_items)} entries, "
+            f"expected one per batch item ({bs})"
+        )
+
+    # the vae's encoded gray-padding content, broadcastable over (channels, t,
+    # h, w) with one row per latent-frame index (WanVAE.blank_latent);
+    # validated here so a wrong-model fill dies at the fold, not in the DiT
+    blank = blank_fill.to(device, dtype)
+    if blank.ndim == 1:
+        blank = blank.view(1, -1, 1, 1, 1)
+    if blank.ndim != 5 or blank.shape[1] != channels or blank.shape[2] not in (1, t):
+        raise ValueError(
+            f"blank_fill must be (1, {channels}, {t}, 1, 1) (per-frame, from "
+            f"blank_latent), (1, {channels}, 1, 1, 1) (broadcast), or "
+            f"({channels},), got {tuple(blank_fill.shape)}"
+        )
+
+    # binary latent-frame mask per item, mirrors add_first_frame_conditioning_v22
+    # :174-176 (0 = conditioned, 1 = noise); unconditioned items keep all ones,
+    # zero y_mask, and zero latent_condition (the full-loss t2i row)
+    loss_mask = torch.ones(bs, 1, t, h, w, device=device, dtype=dtype)
+    y_mask = torch.zeros(bs, 4, t, h, w, device=device, dtype=dtype)
+    latent_condition = torch.zeros(
+        bs, channels, t, h, w, device=device, dtype=dtype
+    )
+
+    n_conditioned_frames = encoded.shape[2]
+    for item_index, is_conditioned in enumerate(conditioned_items):
+        if not is_conditioned:
+            continue
+        loss_mask[item_index, :, :n_conditioned_frames] = 0.0
+        y_mask[item_index, :, :n_conditioned_frames] = 1.0
+        latent_condition[item_index, :, :n_conditioned_frames] = encoded[item_index]
+        # frames past the sidecar carry the encoded-padding content, matching
+        # what one encode of [first_frame, 0.5-gray, ...] puts there (per-frame
+        # rows index the absolute latent frame; a broadcast row fills them
+        # all); the unconditioned rows above stay all-zero (condition nothing)
+        if n_conditioned_frames < t:
+            if blank.shape[2] == t:
+                latent_condition[item_index, :, n_conditioned_frames:] = blank[
+                    0, :, n_conditioned_frames:
+                ]
+            else:
+                latent_condition[item_index, :, n_conditioned_frames:] = blank[0, :, :1]
+
+    conditioned_latent = torch.cat(
+        [latent_model_input, y_mask, latent_condition], dim=1
+    )
+    return conditioned_latent, loss_mask
