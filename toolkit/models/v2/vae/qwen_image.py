@@ -29,7 +29,6 @@ different-shaped vae with its own id and its own module -- this checkpoint's
 dimensionality already matches the module tree.
 """
 
-import time
 
 import torch
 from diffusers import AutoencoderKLQwenImage
@@ -110,7 +109,6 @@ class QwenImageVAE(AutoencoderKLQwenImage, OstrisModelMixin):
         """
         from accelerate import init_empty_weights
 
-        t0 = time.perf_counter()
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
@@ -125,10 +123,6 @@ class QwenImageVAE(AutoencoderKLQwenImage, OstrisModelMixin):
         # built; parameters are already resident so this only relocates those
         model.to(dev)
         model.eval().requires_grad_(False)
-        print(
-            f"[load-timing] QwenImageVAE: streamed to {dev} "
-            f"{time.perf_counter() - t0:.1f}s"
-        )
         return model
 
     @classmethod

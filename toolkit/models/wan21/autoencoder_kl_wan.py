@@ -1,3 +1,10 @@
+# LEGACY: this module monkeypatches the diffusers WanEncoder3d/WanDecoder3d/
+# WanResample forwards (adds gradient-checkpointing branches) process-wide for
+# the legacy wan21 holders (toolkit/models/wan21/wan21.py imports it). The v2
+# ``wan_2.1_vae`` VAE does not import it: the v2 encode/decode run only the
+# chunked-cache path (diffusers _encode/_decode always pass feat_cache
+# non-None), where the patched forwards are identical to stock, so the v2 vae
+# does not need them. Delete with the legacy wan21 holders.
 # Thin extension of the official diffusers AutoencoderKLWan.
 # All model / tiling / patchify logic comes from diffusers so it stays in sync
 # with upstream. The only thing added here is gradient checkpointing support:

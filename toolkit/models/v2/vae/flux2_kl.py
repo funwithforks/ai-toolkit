@@ -481,11 +481,9 @@ class AutoEncoder(nn.Module, OstrisModelMixin):
         upstream "cast the vae to the job's dtype" step is what rounds the
         latents, so this path cannot ask for it.
         """
-        import time
         from accelerate import init_empty_weights
         from toolkit.util.weight_source import WeightSource
 
-        t0 = time.perf_counter()
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
@@ -498,10 +496,6 @@ class AutoEncoder(nn.Module, OstrisModelMixin):
         # parameters are already resident so this only relocates those
         model.to(dev)
         model.eval().requires_grad_(False)
-        print(
-            f"[load-timing] flux2 AutoEncoder: streamed to {dev} "
-            f"{time.perf_counter() - t0:.1f}s"
-        )
         return model
 
     @staticmethod
