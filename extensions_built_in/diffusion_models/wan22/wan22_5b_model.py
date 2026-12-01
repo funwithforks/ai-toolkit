@@ -103,8 +103,6 @@ class Wan225bModel(Wan21):
             **kwargs,
         )
 
-        self._wan_cache = None
-
         # loss mask for i2v conditioning (1 = train, 0 = conditioned token), set per step in get_noise_prediction
         self._i2v_loss_mask = None
     

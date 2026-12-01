@@ -54,8 +54,12 @@ ARCH_REGISTRY: Dict[str, dict] = {
     "wan21": {"modality": "video", "model": {"name_or_path": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"}, "sample": dict(VID)},
     "wan21_i2v": {"modality": "video", "model": {"name_or_path": "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers", "quantize": True, "quantize_te": True}, "sample": dict(VID), "needs_control_image": True},
     "wan22_5b": {"modality": "video", "model": {"name_or_path": "Wan-AI/Wan2.2-TI2V-5B-Diffusers", "quantize": True, "quantize_te": True}, "sample": {**VID, "fps": 24}},
-    "wan22_14b": {"modality": "video", "model": {"name_or_path": "ai-toolkit/Wan2.2-T2V-A14B-Diffusers-bf16", "quantize": True, "quantize_te": True, "low_vram": True}, "sample": {**VID, "guidance_scale": 3.5}},
-    "wan22_14b_i2v": {"modality": "video", "model": {"name_or_path": "ai-toolkit/Wan2.2-I2V-A14B-Diffusers-bf16", "quantize": True, "quantize_te": True, "low_vram": True}, "sample": {**VID, "guidance_scale": 3.5}, "needs_control_image": True},
+    # both 14B arches train (and serve) on the i2v experts: the comfy door
+    # keys candidates on this exact name and only the Wan-AI keys rank the
+    # int8-convrot experts/TE first, so load as-shipped (no requantize).
+    # low_vram is never set: the phased 14B holders raise on it.
+    "wan22_14b": {"modality": "video", "model": {"name_or_path": "Wan-AI/Wan2.2-I2V-A14B-Diffusers", "quantize": False, "quantize_te": False}, "sample": {**VID, "guidance_scale": 3.5}},
+    "wan22_14b_i2v": {"modality": "video", "model": {"name_or_path": "Wan-AI/Wan2.2-I2V-A14B-Diffusers", "quantize": False, "quantize_te": False}, "sample": {**VID, "guidance_scale": 3.5}, "needs_control_image": True},
     "ltx2.3": {"modality": "video", "model": {"name_or_path": "Lightricks/LTX-2.3/ltx-2.3-22b-dev.safetensors", "quantize": True, "qtype": "qfloat8", "quantize_te": False}, "sample": {**VID, "num_inference_steps": 25, "guidance_scale": 3.0, "num_frames": 49, "fps": 24}},
     "ltx2.5": {"modality": "video", "model": {"name_or_path": "Lightricks/LTX-2.5", "quantize": True, "quantize_te": True}, "sample": {**VID, "num_inference_steps": 25, "guidance_scale": 3.0, "num_frames": 49, "fps": 24}},
     "ace_step_15": {"modality": "audio", "model": {"name_or_path": "ostris/ace_step_1.5_ComfyUI_files/ace_step_1.5_base_aio.safetensors", "quantize": True, "quantize_te": True}, "sample": {"width": 512, "height": 512, "num_inference_steps": 20, "guidance_scale": 4.0}},
