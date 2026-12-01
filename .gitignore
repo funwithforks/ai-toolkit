@@ -208,3 +208,7 @@ AGENTS.md
 
 # agent working scratch
 /tmp/
+
+# runtool suite base templates -- owner-provided on-disk configs, named at
+# submit time (same channel every other training suite takes its base through)
+/folder/

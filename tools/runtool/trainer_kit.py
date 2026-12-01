@@ -274,8 +274,12 @@ def patchable(prefix):
         f"{prefix}.sample.sample_every",
         f"{prefix}.sample.comfy",
         f"{prefix}.sample.seed",
-        # checkpoint policy (owner 2026-11-07): the agent sets how many
-        # checkpoints a run keeps and at what interval ("the last 3
+        # per-step metrics opt-out (mirrors the save-pin escape below):
+        # the metrics-required policy sets log_every=1; a suite can pin its
+        # own value through this vocabulary entry
+        f"{prefix}.logging.log_every",
+        # checkpoint policy: the agent sets how many checkpoints a run keeps
+        # and at what interval ("the last 3
         # checkpoints") on ANY run; the measurement pin yields to an
         # explicit save patch, and end-of-run cleanup defers the same way
         f"{prefix}.save.save_every",
@@ -385,7 +389,7 @@ def merge_plan(params, overrides, config_patch, name, *, prefix,
         prov.append({"path": path, "source": "patch", "value": value,
                      "was": None if before is dotpath.MISSING else before})
 
-    # -- suite policy pins (not layerable; owner 2026-10-24 standard) -----
+    # -- suite policy pins (not layerable) ---------------------------------
     cfg["config"]["name"] = name
     cfg["name"] = name
     prov.append({"path": "config.name", "source": "suite-policy(name)",
@@ -407,7 +411,7 @@ def merge_plan(params, overrides, config_patch, name, *, prefix,
         # prohibition: an explicit save patch wins (same rule as explicit
         # params vs templates -- agent intent is never silently clobbered).
         # "If I say I want the last 3 checkpoints saved then that's what
-        # we should end up with" -- owner 2026-11-07.
+        # we should end up with".
         claimed = {f"{prefix}.save.save_every",
                    f"{prefix}.save.max_step_saves_to_keep"} \
                   & set(config_patch or ())
@@ -421,10 +425,25 @@ def merge_plan(params, overrides, config_patch, name, *, prefix,
             save = proc.setdefault("save", {})
             save["save_every"] = int(params["steps"]) + 1
             save["max_step_saves_to_keep"] = 1
+            # the end-of-run save ignores save_every; only this switch keeps
+            # a measurement run from writing safetensors at all
+            save["disable_saving"] = True
             prov.append({"path": f"{prefix}.save",
                          "source": "suite-policy(measurement-never-saves)",
                          "value": {"save_every": save["save_every"],
-                                   "max_step_saves_to_keep": 1}})
+                                   "max_step_saves_to_keep": 1,
+                                   "disable_saving": True}})
+
+    # metrics-required: the kit's step/loss metrics read the UILogger's
+    # loss_log.db, and logging.log_every defaults to 100 -- a run shorter
+    # than that logs zero rows. One row per step makes every run gradeable.
+    if f"{prefix}.logging.log_every" not in set(config_patch or ()):
+        proc = cfg["config"]["process"][0]
+        logging_block = proc.setdefault("logging", {})
+        logging_block["log_every"] = 1
+        prov.append({"path": f"{prefix}.logging.log_every",
+                     "source": "suite-policy(metrics-required)",
+                     "value": 1})
 
     if conflicts:
         raise ParamError(
@@ -724,7 +743,8 @@ class TrainerKit:
         }
         if params.get("prof_start") is not None:
             # the SDTrainer profiler window (no-stack); AITK_PROF_STACK is
-            # never set (host OOM incident rule: stacks not exposed)
+            # never set -- per-event python stacks exhaust host ram at
+            # video-model step sizes
             prof_dir = os.path.join(paths.artifacts, "prof")
             env["AITK_PROF_DIR"] = prof_dir
             env["AITK_PROF_START"] = params["prof_start"]
@@ -854,8 +874,7 @@ class TrainerKit:
         # snapshot; quality runs (sample=true) keep their saves because
         # the saves ARE the deliverable -- and so do runs where the agent
         # explicitly claimed a save block: "if I say I want the last 3
-        # checkpoints saved then that's what we should end up with"
-        # (owner 2026-11-07).
+        # checkpoints saved then that's what we should end up with".
         removed = []
         if not params.get("sample", False) \
                 and not self._saves_claimed(manifest) \
