@@ -205,32 +205,15 @@ class WeightSource:
             with self._reader(dev) as f:
                 keys = f.keys()
                 out = {}
-                for i, k in enumerate(keys):
+                for k in keys:
                     out[k] = f.get_tensor(k)
-                    self._probe_rss(i, len(keys))
                 return out
         out = {}
         with self._reader("cpu") as f:
             keys = f.keys()
-            total = len(keys)
-            for i, k in enumerate(keys):
+            for k in keys:
                 out[k] = f.get_tensor(k).to(dev)
-                self._probe_rss(i, total)
         return out
-
-    def _probe_rss(self, i: int, total: int) -> None:
-        """Live ram probe every 200 tensors: the rss trajectory names the
-        culprit if an oom kills a load mid-stream (per-tensor paths cap at
-        largest-tensor ram; a whole-dict path ramps to model size)."""
-        if i % 200:
-            return
-        for line in open("/proc/self/status"):
-            if line.startswith("VmRSS"):
-                print(
-                    f"[load-timing] {os.path.basename(self.file_path)}: "
-                    f"streamed {i}/{total}, rss {int(line.split()[1]) / 1024:.0f}MB"
-                )
-                break
 
     # -- internals ------------------------------------------------------
 

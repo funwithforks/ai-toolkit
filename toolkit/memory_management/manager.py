@@ -1,5 +1,6 @@
 import ctypes
 import gc
+from typing import Optional
 
 import torch
 from .manager_modules import (
@@ -44,6 +45,81 @@ UNMANAGED_MODULES = [
 ]
 
 UNMANAGED_MODULES_INCLUDES = ["RotaryEmbedding", "Norm", "RotaryPosEmbed"]
+
+
+def _layer_offload_bytes(module: torch.nn.Module) -> int:
+    """
+    Bytes layer offloading would stage for one layer: the storages the layer
+    manager moves to pinned host memory and bounces H2D per forward. An
+    OstrisLinear bounces its quantized buffers (module.weight is a property
+    that materializes the dequantized weight on access), so those are counted;
+    every other layer counts its weight/bias parameters.
+    """
+    if getattr(module, "is_ostris_quantized", False):
+        return sum(
+            b.numel() * b.element_size()
+            for b in module._buffers.values()
+            if isinstance(b, torch.Tensor)
+        )
+    total = 0
+    for param_name in ("weight", "bias"):
+        param = module._parameters.get(param_name, None)
+        if param is None:
+            continue
+        total += param.numel() * param.element_size()
+    return total
+
+
+def _strip_memory_management(module: torch.nn.Module, restore_class: bool = False):
+    """
+    Remove attach()'s management layer without touching tensor data: the
+    child forwards the layer managers hijacked are restored, layer-manager
+    state is dropped, and the CUDA transfer-ring state is cleared. This is
+    the data-neutral half shared by free() (module about to be destroyed,
+    class swap left alone) and park() (module lives on, so the in-place
+    subclass swap is restored as detach() does). The unmanaged resident set
+    is left where it is -- park() and free() decide what happens to weights.
+    """
+    if not hasattr(module, "_memory_manager"):
+        return
+
+    if restore_class and getattr(module, "_mm_orig_class", None) is not None:
+        module.__class__ = module._mm_orig_class
+    if hasattr(module, "_mm_orig_class"):
+        del module._mm_orig_class
+
+    if hasattr(module, "_mm_to"):
+        module.to = module._mm_to
+        del module._mm_to
+
+    del module._memory_manager
+
+    for child in module.modules():
+        lmm = getattr(child, "_layer_memory_manager", None)
+        if lmm is None:
+            continue
+
+        original_forward = getattr(lmm, "_original_forward", None)
+        if original_forward is not None:
+            if hasattr(child, "ara_lora_ref"):
+                ara = child.ara_lora_ref()
+                if ara is not None:
+                    ara.org_forward = original_forward
+            else:
+                child.forward = original_forward
+
+        del child._layer_memory_manager
+        if hasattr(child, "_memory_management_device"):
+            del child._memory_management_device
+        if hasattr(child, "_is_memory_managed"):
+            del child._is_memory_managed
+
+    keys_to_delete = [
+        dev for dev in _DEVICE_STATE
+        if isinstance(dev, torch.device) and dev.type == "cuda"
+    ]
+    for key in keys_to_delete:
+        del _DEVICE_STATE[key]
 
 
 class MemoryManager:
@@ -103,8 +179,39 @@ class MemoryManager:
         module: torch.nn.Module,
         device: torch.device,
         offload_percent: float = 1.0,
+        offload_gb: Optional[float] = None,
         ignore_modules: list[torch.nn.Module] = []
     ):
+        """
+        Attach layer offloading: managed Linear/Conv layers keep their weights
+        in pinned host memory and bounce them H2D per forward; everything else
+        stays resident on the compute device.
+
+        Which layers get managed is selected one of two ways:
+        - offload_percent (default): a fully-offloaded module manages every
+          candidate; a fraction < 1.0 randomly skips layers.
+        - offload_gb: a byte budget that replaces the percent selection for
+          this call (pass it with the default percent). Linear/Conv candidates
+          are walked in module.modules() order -- depth-first registration
+          order, which for transformer blocks (nn.Sequential / ModuleList
+          iterated in order) is execution order, so head layers are the ones
+          that run first. The largest TAIL of candidates whose storages fit
+          the budget is managed; the head stays on the compute device. The cut
+          rounds DOWN to whole layers (a layer is never partially managed) and
+          is deterministic -- no randomness. The printed summary reports the
+          selected count, the exact offloaded bytes, and the requested budget.
+
+        Both channels govern the Linear/Conv candidate set only: the
+        large-embedding cpu-resident route (>64 MB vocab tables) and the
+        embedding-tied skip are unconditional as they have always been.
+        A budget of 0 (or negative) manages no candidates; a budget >= the
+        candidate total manages all of them.
+
+        This knob chooses which layers leave the GPU, not where they land:
+        the GB budget pages them through pinned host memory. Dumping weights
+        to disk is the separate module-granularity tier, park()/refill()
+        below (generalized per-layer disk backing is a later project).
+        """
         if hasattr(module, "_memory_manager"):
             # already attached
             return
@@ -166,6 +273,47 @@ class MemoryManager:
             if isinstance(im, torch.nn.Module):
                 modules_processed.extend(im.modules())
 
+        # GB byte-budget selection (see the docstring): walk the Linear/Conv
+        # candidates in named_modules order — the root's subtree pass runs
+        # first in the nested walk below, so first-encounter order there is
+        # exactly this order — and mark the largest storage-fitting tail.
+        # The main loop then manages marked candidates and leaves the head
+        # resident; the embedding-tied skip still applies inside the tail.
+        gb_mode = offload_gb is not None
+        gb_selected_ids = set()
+        gb_candidate_bytes = {}
+        gb_candidate_count = 0
+        gb_managed_count = 0
+        gb_managed_bytes = 0
+        if gb_mode:
+            ignore_ids = {id(m) for m in modules_processed}
+            seen_ids = set()
+            candidates = []
+            for _, sub_module in module.named_modules():
+                cls_name = sub_module.__class__.__name__
+                if (
+                    cls_name not in LINEAR_MODULES
+                    and cls_name not in CONV_MODULES
+                ):
+                    continue
+                if id(sub_module) in seen_ids:
+                    continue
+                seen_ids.add(id(sub_module))
+                if id(sub_module) in ignore_ids:
+                    continue
+                candidates.append((sub_module, _layer_offload_bytes(sub_module)))
+            gb_candidate_count = len(candidates)
+            for sub_module, size in candidates:
+                gb_candidate_bytes[id(sub_module)] = size
+            budget = int(offload_gb * 1024**3)
+            running = 0
+            for sub_module, size in reversed(candidates):
+                # round DOWN: stop at the first tail layer that does not fit
+                if running + size > budget:
+                    break
+                running += size
+                gb_selected_ids.add(id(sub_module))
+
         # weights tied to an embedding (lm_head <-> embed_tokens) must not be
         # managed: pinning the linear's weight to cpu strands the (unmanaged)
         # embedding that shares the same tensor
@@ -185,7 +333,12 @@ class MemoryManager:
                     and child_module not in modules_processed
                 ):
                     skip = False
-                    if offload_percent < 1.0:
+                    if gb_mode:
+                        # byte budget: only the selected tail offloads, the
+                        # head layers stay resident
+                        if id(child_module) not in gb_selected_ids:
+                            skip = True
+                    elif offload_percent < 1.0:
                         # randomly skip some modules
                         if random.random() > offload_percent:
                             skip = True
@@ -210,6 +363,11 @@ class MemoryManager:
                             LinearLayerMemoryManager.attach(
                                 child_module, module._memory_manager
                             )
+                        if gb_mode:
+                            gb_managed_count += 1
+                            gb_managed_bytes += gb_candidate_bytes[
+                                id(child_module)
+                            ]
                         # attach to ARA as well
                         if hasattr(child_module, "ara_lora_ref"):
                             ara = child_module.ara_lora_ref()
@@ -224,7 +382,12 @@ class MemoryManager:
                     and child_module not in modules_processed
                 ):
                     skip = False
-                    if offload_percent < 1.0:
+                    if gb_mode:
+                        # byte budget: only the selected tail offloads, the
+                        # head layers stay resident
+                        if id(child_module) not in gb_selected_ids:
+                            skip = True
+                    elif offload_percent < 1.0:
                         # randomly skip some modules
                         if random.random() > offload_percent:
                             skip = True
@@ -235,6 +398,11 @@ class MemoryManager:
                         ConvLayerMemoryManager.attach(
                             child_module, module._memory_manager
                         )
+                        if gb_mode:
+                            gb_managed_count += 1
+                            gb_managed_bytes += gb_candidate_bytes[
+                                id(child_module)
+                            ]
                         # attach to ARA as well
                         if hasattr(child_module, "ara_lora_ref"):
                             ara = child_module.ara_lora_ref()
@@ -301,6 +469,17 @@ class MemoryManager:
             for name, b in sub._buffers.items():
                 if b is not None and b.device != device:
                     sub._buffers[name] = b.to(device)
+
+        if gb_mode:
+            print(
+                f"[MemoryManager.attach] {module.__class__.__name__}: "
+                f"offload_gb={offload_gb:g} managed {gb_managed_count} of "
+                f"{gb_candidate_count} candidate layers, offloaded "
+                f"{gb_managed_bytes:,} bytes (requested "
+                f"{int(offload_gb * 1024 ** 3):,} bytes); "
+                f"{gb_candidate_count - gb_managed_count} head layers kept "
+                f"resident"
+            )
 
     @classmethod
     def detach(cls, module: torch.nn.Module):
@@ -408,43 +587,98 @@ class MemoryManager:
         pinned storages land in torch's caching host allocator, not the OS;
         call release_cached_memory() afterward to get the RSS back.
         """
-        if hasattr(module, "_memory_manager"):
-            if hasattr(module, "_mm_to"):
-                module.to = module._mm_to
-                del module._mm_to
-
-            del module._memory_manager
-
-            for child in module.modules():
-                lmm = getattr(child, "_layer_memory_manager", None)
-                if lmm is None:
-                    continue
-
-                original_forward = getattr(lmm, "_original_forward", None)
-                if original_forward is not None:
-                    if hasattr(child, "ara_lora_ref"):
-                        ara = child.ara_lora_ref()
-                        if ara is not None:
-                            ara.org_forward = original_forward
-                    else:
-                        child.forward = original_forward
-
-                del child._layer_memory_manager
-                if hasattr(child, "_memory_management_device"):
-                    del child._memory_management_device
-                if hasattr(child, "_is_memory_managed"):
-                    del child._is_memory_managed
-
-            keys_to_delete = [
-                dev for dev in _DEVICE_STATE
-                if isinstance(dev, torch.device) and dev.type == "cuda"
-            ]
-            for key in keys_to_delete:
-                del _DEVICE_STATE[key]
+        _strip_memory_management(module)
 
         # bypass any overridden/nopped-out .to() so the storages are actually freed
         torch.nn.Module.to(module, "meta")
         torch.cuda.empty_cache()
+
+    @classmethod
+    def park(cls, module: torch.nn.Module, reason: str, *, source=None) -> int:
+        """
+        Park a module's checkpoint-backed frozen weights to the meta device.
+
+        Meta-outs the managed weight set -- frozen weight/bias parameters and
+        the quantization-backend buffers (the storages on OstrisLinear layers
+        and comfy int8 embeddings) that the resolved safetensors file can
+        restore -- while the live skeleton survives intact: module objects and
+        identity, class swaps (OstrisLinear), patched forwards and the
+        get_offload_ignore_modules() residents (their trainable parameters,
+        LoRA adapters, included) stay resident. A trainable
+        (requires_grad=True) parameter outside the ignore set raises: the
+        checkpoint file is the copy, so only frozen state may be parked. Meta
+        tensors keep their shape and dtype
+        (free() semantics) and the park manifest records shape and dtype so
+        refill() verifies the restore comes back complete. A MemoryManager on the module is
+        stripped first; freed pinned storages go back through
+        release_cached_memory(), the same path free() uses. The reason is
+        printed: a park is a weight-lifecycle event and is never silent.
+
+        The checkpoint file is the copy -- for frozen, checkpoint-backed
+        weights only. For whole-module destruction use free() instead.
+        ``source`` records the safetensors path on the module so a later
+        refill() finds its file without being handed it (the loading
+        machinery records no originating file itself).
+        """
+        from .park import park_module
+
+        return park_module(module, reason, source=source)
+
+    @classmethod
+    def refill(
+        cls,
+        module: torch.nn.Module,
+        reason: str,
+        *,
+        source=None,
+        plan=None,
+        device=None,
+        orig_dtype=None,
+    ) -> int:
+        """
+        Re-stream a parked module's weights through the existing load rail.
+
+        Reads the SAME already-resolved safetensors source park() left behind
+        (path or WeightSource, or a list), faulting tensors one key at a time
+        through WeightSource, and assigns them into the live skeleton with
+        weight_stream.stream_assign -- including the comfy_quant per-module
+        group attach, so convrot8/int8 (and the other comfy backends')
+        quantized buffers re-attach exactly as at load. ``source`` overrides
+        the path park(source=...) recorded on the module; with neither, the
+        refill raises. A plain
+        load_state_dict is not equivalent: it skips buffer re-registration
+        and the importer's re-keying. Every restored tensor is checked
+        against the park manifest (shape, dtype) and the module must
+        come back complete (stream_meta_check) -- a half-loaded refill
+        raises.
+        The module keeps its identity, OstrisLinear wrappers and patched
+        forwards throughout.
+
+        ``plan`` (module key -> (WeightSource, file key), as built by
+        weight_stream.build_stream_plan) overrides the default plan, which
+        derives each checkpoint key's module name through the component's own
+        ``convert_state_dict_on_load`` (the rename the load rail applied
+        before assigning; identity when the class defines none), so classes
+        whose load renames checkpoint keys refill their members instead of
+        leaving them on meta.
+        ``device`` is the stream target (default: inferred from the live
+        tensors); after the stream the module's remaining float parameters and
+        buffers (the non-parked residents -- offload-ignore entries,
+        scale_shift_table-class frozen tables, init-computed float buffers) are
+        moved onto it too with manager_modules._storage_device/_move_own_param,
+        attach()'s own movers for the identical host-resident fault, so a
+        moved parameter keeps its Parameter object and optimizer/EMA
+        references survive; the target is resolved to a concrete indexed
+        device before the comparison. A module parked from a host-side load
+        therefore refills device-uniform. ``orig_dtype`` mirrors the
+        load_from_state_dict argument for the quantization groups. Prints its
+        reason and timing.
+        """
+        from .park import refill_module
+
+        return refill_module(
+            module, reason, source=source, plan=plan, device=device, orig_dtype=orig_dtype
+        )
 
     @classmethod
     def release_cached_memory(cls):

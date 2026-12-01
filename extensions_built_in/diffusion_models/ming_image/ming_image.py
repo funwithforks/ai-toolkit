@@ -160,15 +160,20 @@ class MingImageModel(BaseModel):
             # after quantization (it must wrap the quantized forward) and
             # before layer offloading (the offloader routes through it)
             offload = load_kwargs.pop("offload", 0.0)
+            offload_gb = load_kwargs.pop("offload_gb", None)
             transformer.aitk_post_load(offload=0.0, **load_kwargs)
             self.load_training_adapter(transformer)
-            if offload and offload > 0:
+            # the manual attach mirrors the rail's gate: percent or a byte
+            # budget (MemoryManager gb mode) each open the offloader on their
+            # own, and both reach the manager
+            if (offload and offload > 0) or offload_gb is not None:
                 from toolkit.memory_management import MemoryManager
 
                 MemoryManager.attach(
                     transformer,
                     torch.device(load_kwargs["quantize_device"]),
                     offload_percent=offload,
+                    offload_gb=offload_gb,
                     ignore_modules=list(transformer.get_offload_ignore_modules() or []),
                 )
         flush()
