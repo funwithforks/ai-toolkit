@@ -5,7 +5,8 @@ Part of the `phased-loading--` guide packet:
 [embed caches](./phased-loading--embed-caches.md) ·
 [loader conventions](./phased-loading--loader-conventions.md)
 
-Anchors are as of commit `22f1c08` (2026-10-07).
+Anchors re-verified 2026-11-30 against the current tree (originally
+`22f1c08`, 2026-10-07).
 
 Staged sampling splits a sample round into a **denoise pass** (transformer
 resident, vae absent) and a **decode pass** (vae resident, transformer
@@ -23,16 +24,16 @@ this file.
 
 ## The switch
 
-`BaseModel.staged_sampling` (`toolkit/models/base_model.py:385`), default
+`BaseModel.staged_sampling` (`toolkit/models/base_model.py:399`), default
 `False`. A model opts in with a class attribute `staged_sampling = True`
-(e.g. H3 `minimax_h3.py:779`, LTX-2.5 `ltx2.py:1408`).
+(e.g. H3 `minimax_h3.py:890`, LTX-2.5 `ltx2.py:2508`).
 
 The process honors it in exactly one place: the sampling vae preload in
 `BaseSDTrainProcess.sample` is skipped for staged models
-(`BaseSDTrainProcess.py:385`) — otherwise the vae would be sitting on the card
+(`BaseSDTrainProcess.py:411`-`:415`) — otherwise the vae would be sitting on the card
 for the denoise loop, defeating the feature. When the round ends the same
 `vae_training_mode` teardown frees the vae the model loaded for decoding
-(`:396`-`:400`).
+(`:440`-`:445`).
 
 ## What a staged model implements
 
@@ -41,20 +42,20 @@ Two hooks, one required and one optional:
 1. `generate_single_image(...)` returns a **latents payload** (any
    model-defined dict/tuple), not a decoded image. The base loop detects
    `staged_sampling` and collects `(gen_config, idx, payload)` instead of
-   saving (`base_model.py:831`-`:836`).
+   saving (`base_model.py:926`-`:929`).
 2. Decode, one of:
    - `decode_staged_samples(staged_samples)`
-     (`base_model.py:851`) — **model owns the whole decode phase**. Used when
+     (`base_model.py:968`-`:972`) — **model owns the whole decode phase**. Used when
      more than one vae must be brought up and freed independently (H3 video vs
      audio vae; LTX-2.5 video/audio/vocoder). If present, the base calls it and
      returns; the base never loads a vae.
    - `decode_sample_payload(payload) -> image`
-     (`base_model.py:387`) — the simpler fallback: base loads one vae
-     (`"Loading VAE to decode staged samples"`, `:861`) and calls this per
+     (`base_model.py:413`) — the simpler fallback: base loads one vae
+     (`"Loading VAE to decode staged samples"`, `:975`) and calls this per
      payload. H3 keeps it defined but unused while `decode_staged_samples`
-     exists (`minimax_h3.py:1325`).
+     exists (`minimax_h3.py:1422`).
 
-Dispatch order (`base_model.py:851`): if the model defines
+Dispatch order (`base_model.py:968`): if the model defines
 `decode_staged_samples` it wins; otherwise the base loads the vae and loops
 `decode_sample_payload`. Both paths then do the identical tail the non-staged
 path does — `save_image_atomic`, `log_image`, `_after_sample_image`, `flush`.
@@ -94,28 +95,29 @@ with normal residency. Implemented as one `if` in the staged branch of
 
 ## Reference: LTX-2.5 (three components, three sub-loads)
 
-`staged_sampling = True` (`ltx2.py:1408`).
+`staged_sampling = True` (`ltx2.py:2508`).
 
-- Denoise: `generate_single_image` (`ltx2.py:1410`) feeds cached
+- Denoise: `generate_single_image` (`ltx2.py:2510`) feeds cached
   connector-space embeds to `denoise_staged(...)`
   (`staged_sample.py`, a transcription of the pinned `LTX2Pipeline.__call__`
   loop) and returns `{latents, audio_latents, meta, is_video, fps}`. No vae,
   no connectors touched.
-- Decode: `decode_staged_samples` (`ltx2.py:1494`) — the model-owned branch.
-  It brings up the video vae (`_stream_video_vae`, `:1974`) alone, decodes all
-  payloads, frees it; then audio vae + vocoder (`:1993`, `:2018`), decodes
+- Decode: `decode_staged_samples` (`ltx2.py:2594`) — the model-owned branch.
+  It brings up the video vae (`_stream_video_vae`, `:3164`) alone, decodes all
+  payloads, frees it; then audio vae + vocoder (calls `:2634`, `:2635`;
+  builders `:3183`, `:3208`), decodes
   waveforms, frees them; then muxes mp4/writes. Frames and waveforms are moved
   to CPU before the save loop. Reuses the same per-component `_stream_*`
-  builders `_load_vae` composes (`:2044`), so there is one loader per component,
+  builders `_load_vae` composes (`:3234`), so there is one loader per component,
   not two.
 
 ## Reference: H3 (two vaes, per-payload API but model-owned decode)
 
-`staged_sampling = True` (`minimax_h3.py:779`). `generate_single_image`
-(`:1270`) passes `decode=not self.staged_sampling` into its sampler so the
-loop skips the in-loop decode (`:1315`); returns latents when staged
-(`:1317`). `decode_staged_samples` (`:1342`) loads/frees the video then audio
-vae one at a time, mirroring LTX-2.5. `decode_sample_payload` (`:1325`) is the
+`staged_sampling = True` (`minimax_h3.py:890`). `generate_single_image`
+(`:1367`) passes `decode=not self.staged_sampling` (`:1412`) into its sampler so the
+loop skips the in-loop decode, and returns latents when staged.
+`decode_staged_samples` (`:1453`) loads/frees the video then audio
+vae one at a time, mirroring LTX-2.5. `decode_sample_payload` (`:1422`) is the
 kept-but-unused single-payload fallback.
 
 ## Vendoring rule for transcribed sampler loops
