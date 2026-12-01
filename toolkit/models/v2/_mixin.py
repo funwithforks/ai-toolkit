@@ -254,6 +254,7 @@ class OstrisModelMixin:
         name_or_path: str,
         qtype: Optional[str] = None,
         offload: float = 0.0,
+        offload_gb: Optional[float] = None,
         dtype: torch.dtype = torch.bfloat16,
         device: Optional[torch.device] = None,
         base_model=None,
@@ -274,6 +275,10 @@ class OstrisModelMixin:
         wiring). Pre-quantized checkpoints skip quantization automatically.
         offload: layer-offload fraction (0 disables); the class's
         get_offload_ignore_modules hook pins sensitive pieces.
+        offload_gb: byte budget for layer offloading (decimal GB). When set,
+        MemoryManager.attach deterministically offloads the trailing layers
+        (execution order) whose storage fits the budget instead of using the
+        percent selection. None keeps the percent path.
         device: final placement. With offload active the memory manager owns
         staging, so no blanket device move happens.
         base_model: the holder — supplies status prints, quantize_kwargs, and
@@ -296,6 +301,7 @@ class OstrisModelMixin:
         return model.aitk_post_load(
             qtype=qtype,
             offload=offload,
+            offload_gb=offload_gb,
             dtype=dtype,
             device=device,
             base_model=base_model,
@@ -307,6 +313,7 @@ class OstrisModelMixin:
         self,
         qtype: Optional[str] = None,
         offload: float = 0.0,
+        offload_gb: Optional[float] = None,
         dtype: torch.dtype = torch.bfloat16,
         device: Optional[torch.device] = None,
         base_model=None,
@@ -332,6 +339,7 @@ class OstrisModelMixin:
             dict(
                 qtype=qtype,
                 offload=offload,
+                offload_gb=offload_gb,
                 dtype=dtype,
                 device=device,
                 quantize_device=quantize_device,
@@ -489,7 +497,10 @@ class OstrisModelMixin:
             self.aitk_is_quantized = True
             self.aitk_qtype = qtype
 
-        if offload and offload > 0:
+        # a byte-budget config (offload_gb) is a complete attach request on its
+        # own: MemoryManager's gb mode replaces the percent selection, so the
+        # gate must not require percent to be set alongside it.
+        if (offload and offload > 0) or offload_gb is not None:
             from toolkit.memory_management import MemoryManager
 
             # the manager stages layers to the COMPUTE device. `device` is the
@@ -502,16 +513,11 @@ class OstrisModelMixin:
                 self,
                 torch.device(compute_device),
                 offload_percent=offload,
+                offload_gb=offload_gb,
                 ignore_modules=list(self.get_offload_ignore_modules() or []),
             )
         elif device is not None:
-            import time as _time
-
-            _t0 = _time.perf_counter()
             self.to(device)
-            print(
-                f"[load-timing] {type(self).__name__}: cpu->gpu move {(_time.perf_counter() - _t0):.1f}s"
-            )
         return self
 
     @classmethod
@@ -696,12 +702,9 @@ class OstrisModelMixin:
         aitk_device: Optional[torch.device] = None,
         **kwargs,
     ):
-        import time as _time
-
         # sequencing guarantee: resolution (including any download) has fully
         # completed before this read starts - the file is on disk, nothing
         # downloads concurrently with a load
-        _t0 = _time.perf_counter()
         if aitk_device is not None:
             # as-shipped straight-to-device: safetensors materializes every
             # tensor on the target device as it is read - the process never
@@ -709,12 +712,9 @@ class OstrisModelMixin:
             # not rss). the meta-shell model built downstream assigns these
             # tensors directly, so the old cpu->gpu pass disappears.
             state_dict = load_file_to_device(file_path, aitk_device)
-            print(f"[load-timing] {os.path.basename(file_path)}: streamed to {torch.device(aitk_device)} {(_time.perf_counter() - _t0):.1f}s")
         else:
             cls._readahead(file_path)
             state_dict = load_file(file_path)
-            print(f"[load-timing] {os.path.basename(file_path)}: disk read {(_time.perf_counter() - _t0):.1f}s")
-        _t0 = _time.perf_counter()
         model = cls.load_from_state_dict(
             state_dict,
             dtype,
@@ -723,7 +723,6 @@ class OstrisModelMixin:
             subfolder=subfolder,
             **kwargs,
         )
-        print(f"[load-timing] {os.path.basename(file_path)}: build/attach {(_time.perf_counter() - _t0):.1f}s")
         return model
 
     @classmethod

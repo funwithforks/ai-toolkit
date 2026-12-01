@@ -41,11 +41,20 @@ class UMT5TextEncoder(UMT5EncoderModel, OstrisTransformersMixin):
     aitk_comfy_repo = "Comfy-Org/Wan_2.1_ComfyUI_repackaged"
     # comfy umt5 files already use the transformers key layout; the
     # fp8_e4m3fn_scaled variant is the legacy scaled-fp8 format (handled by
-    # the importer's float8 backend)
+    # the importer's float8 backend). Both files are hosted by the Wan 2.1
+    # repack repo, not by the table key's hub-style repo, so the entries pin
+    # their download repo (door contract: an entry whose file is not hosted
+    # by its key must pin {"repo": ...} or use the (repo, path) pair form).
     aitk_comfy_weight_names = {
         "ai-toolkit/umt5_xxl_encoder": [
-            "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
-            "split_files/text_encoders/umt5_xxl_fp16.safetensors",
+            (
+                "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+                "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+            ),
+            (
+                "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+                "split_files/text_encoders/umt5_xxl_fp16.safetensors",
+            ),
         ],
     }
 

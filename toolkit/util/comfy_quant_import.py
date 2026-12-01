@@ -241,6 +241,94 @@ def _to_ostris(module: torch.nn.Linear, quantizer, orig_dtype: torch.dtype) -> O
     return module
 
 
+def _tied_embedding_alias_keys(
+    state_dict: dict[str, torch.Tensor], weight: torch.Tensor
+):
+    """Keys a model's ``convert_state_dict_on_load`` created by aliasing the raw
+    quantized embedding table onto the tied forward-embedding module (e.g.
+    transformers' ``encoder.embed_tokens`` for a comfy file that ships only
+    ``shared.weight``). They are the same tensor object as the popped
+    quantized ``weight``, so a non-float table would otherwise be assigned
+    straight onto an ``nn.Embedding`` Parameter. Identity alone is not the
+    test: a converter may tie a whole quantized group onto a different kind
+    of module on purpose (e.g. qwen3_vl mirrors ``lm_head.{weight,
+    weight_scale,comfy_quant}`` onto the embedding group so the head imports
+    as an ordinary quantized linear). Only aliases whose module resolves to
+    an ``nn.Embedding`` are tied forward embeddings; every other alias is
+    that module's own quantized group, processed by its own marker."""
+    return [k for k, v in state_dict.items() if v is weight]
+
+
+def _tied_embedding_alias_module(
+    root: torch.nn.Module,
+    state_dict: dict,
+    weight: torch.Tensor,
+    key_map,
+):
+    """Resolve each identity alias to its module and keep only the ones that
+    are ``nn.Embedding``s -- the tied forward embeddings. Aliases resolving
+    to any other module type are left in ``state_dict`` untouched."""
+    aliases = []
+    for alias_key in _tied_embedding_alias_keys(state_dict, weight):
+        alias_prefix = alias_key[: -len(".weight")]
+        alias_path = key_map(alias_prefix) if key_map is not None else alias_prefix
+        alias_module = root.get_submodule(alias_path)
+        if isinstance(alias_module, torch.nn.Embedding):
+            aliases.append((alias_key, alias_module))
+    return aliases
+
+
+def _materialize_tied_embedding_alias(
+    root: torch.nn.Module,
+    state_dict: dict[str, torch.Tensor],
+    weight: torch.Tensor,
+    table: torch.Tensor,
+    key_map,
+) -> None:
+    """Give every tied forward-embedding alias the dequantized float ``table``
+    and drop the raw quantized key, so it never reaches
+    ``load_state_dict(assign=True)`` (only floating point tensors may be
+    Parameters). Each alias gets its own Parameter over the single ``table``
+    storage: ``shared`` and ``encoder.embed_tokens`` are independent modules
+    under a meta build, so the dequantized table has to land on the module the
+    forward pass actually reads, not only the marker's own module. Aliases
+    that are not ``nn.Embedding`` modules (deliberately shared quantized
+    groups such as a tied ``lm_head``) are not touched here -- their own
+    ``comfy_quant`` marker imports them as ordinary quantized linears."""
+    for alias_key, alias_module in _tied_embedding_alias_module(
+        root, state_dict, weight, key_map
+    ):
+        alias_module.weight = torch.nn.Parameter(table, requires_grad=False)
+        state_dict.pop(alias_key)
+
+
+def _reject_tied_embedding_alias(
+    root: torch.nn.Module,
+    state_dict: dict[str, torch.Tensor],
+    weight: torch.Tensor,
+    prefix: str,
+    key_map,
+) -> None:
+    """Fail loud when a tied forward-embedding alias still carries the raw
+    quantized table: an embedding branch that keeps int8 rows cannot put a
+    float table on the alias module, and assigning the int8 tensor would raise
+    a bare dtype error from ``load_state_dict`` instead. Non-embedding aliases
+    (deliberately shared quantized groups) are not a rejection condition."""
+    aliases = [
+        alias_key
+        for alias_key, _ in _tied_embedding_alias_module(
+            root, state_dict, weight, key_map
+        )
+    ]
+    if aliases:
+        raise ValueError(
+            f"embedding {prefix}: tied alias key(s) {aliases[:3]} carry the raw "
+            "int8 table; this embedding path keeps int8 rows and cannot assign "
+            "them to a float Parameter, only the convrot unrotated embedding "
+            "path materializes the tied forward embedding"
+        )
+
+
 @torch.no_grad()
 def import_comfy_quantized_layers(
     root: torch.nn.Module,
@@ -289,6 +377,9 @@ def import_comfy_quantized_layers(
                         weight, weight_scale, int(conf.get("convrot_groupsize", 256)), orig_dtype
                     ),
                 )
+                _reject_tied_embedding_alias(
+                    root, state_dict, weight, prefix, key_map
+                )
             elif conf.get("convrot"):
                 # rows are stored rotated like a linear's weight: attach to a stand-in linear
                 # (same shape) so the convrot backend undoes the rotation, then keep the table
@@ -312,8 +403,15 @@ def import_comfy_quantized_layers(
                 )
                 new.weight = torch.nn.Parameter(table, requires_grad=False)
                 setattr(parent, attr, new)
+                # a tied forward-embedding alias (the raw int8 table materialized
+                # onto encoder.embed_tokens by convert_state_dict_on_load) takes
+                # the same dequantized table and drops out of the load dict
+                _materialize_tied_embedding_alias(root, state_dict, weight, table, key_map)
             else:
                 setattr(parent, attr, Int8Embedding(weight, weight_scale, orig_dtype))
+                _reject_tied_embedding_alias(
+                    root, state_dict, weight, prefix, key_map
+                )
             converted += 1
             continue
 

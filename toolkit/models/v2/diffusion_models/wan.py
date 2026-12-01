@@ -52,33 +52,41 @@ class WanTransformer3DModel(DiffusersWanTransformer3DModel, OstrisModelMixin):
     # two DiTs, keyed by (repo, subfolder): transformer = high noise,
     # transformer_2 = low noise. wan2.1 entries override the comfy repo.
     aitk_comfy_weight_names = {
-        "Wan-AI/Wan2.2-TI2V-5B-Diffusers": [
-            "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
-        ],
-        ("Wan-AI/Wan2.2-T2V-A14B-Diffusers", "transformer"): [
-            "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
-        ],
-        ("Wan-AI/Wan2.2-T2V-A14B-Diffusers", "transformer_2"): [
-            "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
-        ],
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers": {
+            "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "files": [
+                "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
+            ],
+        },
+        ("Wan-AI/Wan2.2-T2V-A14B-Diffusers", "transformer"): {
+            "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "files": [
+                "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+            ],
+        },
+        ("Wan-AI/Wan2.2-T2V-A14B-Diffusers", "transformer_2"): {
+            "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+            "files": [
+                "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+            ],
+        },
         ("Wan-AI/Wan2.2-I2V-A14B-Diffusers", "transformer"): [
-            "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+            # the int8 convrot files are the trained identity for the int8
+            # training path; they are hosted by the Winnougan repo at root
+            # level, so the candidate pins its download repo. the fp8 rows
+            # after them remain for fallback ranking only.
+            ("Winnougan/Wan2.2-INT8-Convrot", "wan2.2_i2v_high_noise_14B_int8_convrot.safetensors"),
+            (
+                "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+                "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+            ),
         ],
         ("Wan-AI/Wan2.2-I2V-A14B-Diffusers", "transformer_2"): [
-            "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
-        ],
-        # the UI defaults point at the ai-toolkit bf16 repacks; same comfy files
-        ("ai-toolkit/Wan2.2-T2V-A14B-Diffusers-bf16", "transformer"): [
-            "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
-        ],
-        ("ai-toolkit/Wan2.2-T2V-A14B-Diffusers-bf16", "transformer_2"): [
-            "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
-        ],
-        ("ai-toolkit/Wan2.2-I2V-A14B-Diffusers-bf16", "transformer"): [
-            "split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
-        ],
-        ("ai-toolkit/Wan2.2-I2V-A14B-Diffusers-bf16", "transformer_2"): [
-            "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+            ("Winnougan/Wan2.2-INT8-Convrot", "wan2.2_i2v_low_noise_14B_int8_convrot.safetensors"),
+            (
+                "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+                "split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+            ),
         ],
         "Wan-AI/Wan2.1-T2V-1.3B-Diffusers": {
             "repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
