@@ -26,10 +26,13 @@ File format is not identity: the comfy single-file repack
 same weights tensor-for-tensor. The repack uses the wan-native module naming
 (``encoder.downsamples.*``, root ``conv1``/``conv2``, ``middle.*``/``head``)
 while this class's tree is the diffusers one (``quant_conv``, ``down_blocks``/
-``up_blocks``, ``mid_block``). The rename is diffusers' own
+``up_blocks``, ``mid_block``). The 2.1 rename is diffusers' own
 ``convert_wan_vae_to_diffusers`` -- the same converter ``from_pretrained`` runs
 on an original wan checkpoint, so reading the comfy file matches the diffusers
-folder the legacy holder loads, key for key and tensor for tensor.
+folder the legacy holder loads, key for key and tensor for tensor. The 2.2
+TI2V tree is a different structure (nested residual groups with strided
+resample tails) that the 2.1 converter mis-maps, so its rename lives in this
+module (``convert_comfy_wan22_state_dict``).
 """
 
 from typing import ClassVar
@@ -389,13 +392,114 @@ class Wan22VAE(WanVAE):
 def convert_comfy_wan_state_dict(state_dict: dict) -> dict:
     """Comfy wan-layout VAE state dict -> this class's tree. A state dict
     already in the diffusers layout passes through untouched (no root
-    ``conv1``). Shapes already agree, so nothing is reshaped; the rename is
-    diffusers' own converter so it matches what ``from_pretrained`` produces."""
+    ``conv1``). The 2.1 original tree (flat ``encoder.downsamples.{i}``)
+    goes through diffusers' own converter, which matches it key for key;
+    the 2.2 TI2V tree (nested ``encoder.downsamples.{i}.downsamples.{j}``)
+    is a different structure that the 2.1 converter mis-maps every block
+    of, so it is renamed here (see convert_comfy_wan22_state_dict)."""
     if "conv1.weight" not in state_dict:
         return state_dict
+    if any(k.startswith("encoder.downsamples.0.downsamples.") for k in state_dict):
+        return convert_comfy_wan22_state_dict(dict(state_dict))
     from diffusers.loaders.single_file_utils import convert_wan_vae_to_diffusers
 
     return convert_wan_vae_to_diffusers(dict(state_dict))
+
+
+# residual-member leaf renames shared by the 2.2 block/middle groups
+_WAN22_RESIDUAL_RENAMES = {
+    ".residual.0.gamma": ".norm1.gamma",
+    ".residual.2.bias": ".conv1.bias",
+    ".residual.2.weight": ".conv1.weight",
+    ".residual.3.gamma": ".norm2.gamma",
+    ".residual.6.bias": ".conv2.bias",
+    ".residual.6.weight": ".conv2.weight",
+    ".shortcut.bias": ".conv_shortcut.bias",
+    ".shortcut.weight": ".conv_shortcut.weight",
+}
+
+
+def _wan22_remap_residual(tail: str) -> str:
+    dotted = "." + tail
+    for old, new in _WAN22_RESIDUAL_RENAMES.items():
+        if dotted.endswith(old):
+            # strip the matched tail (old without its leading dot) and the
+            # new leaf (also dot-led); rejoin on the dot the tail lost
+            return tail[: len(tail) - len(old) + 1] + new[1:]
+    return tail
+
+
+def convert_comfy_wan22_state_dict(state_dict: dict) -> dict:
+    """Original Wan2.2 TI2V 48-ch VAE state dict -> this class's tree.
+
+    The published comfy repack of the 2.2 vae carries the Wan-repo module
+    naming: root ``conv1``/``conv2`` projections, per-side ``.conv1`` entry
+    convs, ``.head.{0,2}`` tails, ``.middle.{0,1,2}`` (residual, attention,
+    residual) and the nested ``downsamples.{i}.downsamples.{j}`` /
+    ``upsamples.{i}.upsamples.{j}`` block groups whose last member is the
+    strided resample (+ ``time_conv`` where the level changes frames). The
+    mapping is one-to-one onto the class tree: group tails become
+    ``.downsampler.``/``.upsampler.``, sibling residual groups become
+    ``.resnets.`` with the leaf renames above, ``.middle.`` follows
+    ``mid_block.resnets.{0,1}`` + ``attentions.0``, heads become
+    ``norm_out``/``conv_out``, and the root projections become
+    ``quant_conv``/``post_quant_conv``. ``strict=True`` at the call site is
+    the completeness gate: any missed leaf dies at load, not silently."""
+    import re
+
+    out: dict = {}
+    for key, value in state_dict.items():
+        k = key
+        if k.startswith("conv1."):
+            k = "quant_conv." + k[len("conv1."):]
+        elif k.startswith("conv2."):
+            k = "post_quant_conv." + k[len("conv2."):]
+        elif k.startswith("encoder.conv1."):
+            k = "encoder.conv_in." + k[len("encoder.conv1."):]
+        elif k.startswith("decoder.conv1."):
+            k = "decoder.conv_in." + k[len("decoder.conv1."):]
+        elif k.startswith("encoder.head.0."):
+            k = "encoder.norm_out." + k[len("encoder.head.0."):]
+        elif k.startswith("encoder.head.2."):
+            k = "encoder.conv_out." + k[len("encoder.head.2."):]
+        elif k.startswith("decoder.head.0."):
+            k = "decoder.norm_out." + k[len("decoder.head.0."):]
+        elif k.startswith("decoder.head.2."):
+            k = "decoder.conv_out." + k[len("decoder.head.2."):]
+        elif k.startswith("encoder.middle.1."):
+            k = k.replace("encoder.middle.1.", "encoder.mid_block.attentions.0.", 1)
+        elif k.startswith("decoder.middle.1."):
+            k = k.replace("decoder.middle.1.", "decoder.mid_block.attentions.0.", 1)
+        elif k.startswith("encoder.middle."):
+            m = re.match(r"encoder\.middle\.([02])\.(.*)", k)
+            k = (f"encoder.mid_block.resnets.{int(m.group(1)) // 2}."
+                 f"{_wan22_remap_residual(m.group(2))}")
+        elif k.startswith("decoder.middle."):
+            m = re.match(r"decoder\.middle\.([02])\.(.*)", k)
+            k = (f"decoder.mid_block.resnets.{int(m.group(1)) // 2}."
+                 f"{_wan22_remap_residual(m.group(2))}")
+        elif k.startswith("encoder.downsamples."):
+            m = re.match(r"encoder\.downsamples\.(\d+)\.downsamples\.(\d+)\.(.*)", k)
+            if not m:
+                raise ValueError(f"unexpected wan2.2 vae key {key!r}")
+            i, j, tail = m.group(1), m.group(2), m.group(3)
+            if tail.startswith(("resample.", "time_conv")):
+                k = f"encoder.down_blocks.{i}.downsampler.{tail}"
+            else:
+                k = (f"encoder.down_blocks.{i}.resnets.{j}."
+                     f"{_wan22_remap_residual(tail)}")
+        elif k.startswith("decoder.upsamples."):
+            m = re.match(r"decoder\.upsamples\.(\d+)\.upsamples\.(\d+)\.(.*)", k)
+            if not m:
+                raise ValueError(f"unexpected wan2.2 vae key {key!r}")
+            i, j, tail = m.group(1), m.group(2), m.group(3)
+            if tail.startswith(("resample.", "time_conv")):
+                k = f"decoder.up_blocks.{i}.upsampler.{tail}"
+            else:
+                k = (f"decoder.up_blocks.{i}.resnets.{j}."
+                     f"{_wan22_remap_residual(tail)}")
+        out[k] = value
+    return out
 
 
 # ----------------------------------------------------------------------
