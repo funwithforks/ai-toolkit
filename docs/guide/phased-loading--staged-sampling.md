@@ -26,7 +26,7 @@ this file.
 
 `BaseModel.staged_sampling` (`toolkit/models/base_model.py:399`), default
 `False`. A model opts in with a class attribute `staged_sampling = True`
-(e.g. H3 `minimax_h3.py:890`, LTX-2.5 `ltx2.py:2508`).
+(e.g. H3 `minimax_h3.py:891`, LTX-2.5 `ltx2.py:2508`).
 
 The process honors it in exactly one place: the sampling vae preload in
 `BaseSDTrainProcess.sample` is skipped for staged models
@@ -53,7 +53,7 @@ Two hooks, one required and one optional:
      (`base_model.py:413`) — the simpler fallback: base loads one vae
      (`"Loading VAE to decode staged samples"`, `:975`) and calls this per
      payload. H3 keeps it defined but unused while `decode_staged_samples`
-     exists (`minimax_h3.py:1422`).
+     exists (`minimax_h3.py:1423`).
 
 Dispatch order (`base_model.py:968`): if the model defines
 `decode_staged_samples` it wins; otherwise the base loads the vae and loops
@@ -113,11 +113,11 @@ with normal residency. Implemented as one `if` in the staged branch of
 
 ## Reference: H3 (two vaes, per-payload API but model-owned decode)
 
-`staged_sampling = True` (`minimax_h3.py:890`). `generate_single_image`
-(`:1367`) passes `decode=not self.staged_sampling` (`:1412`) into its sampler so the
+`staged_sampling = True` (`minimax_h3.py:891`). `generate_single_image`
+(`:1368`) passes `decode=not self.staged_sampling` (`:1413`) into its sampler so the
 loop skips the in-loop decode, and returns latents when staged.
-`decode_staged_samples` (`:1453`) loads/frees the video then audio
-vae one at a time, mirroring LTX-2.5. `decode_sample_payload` (`:1422`) is the
+`decode_staged_samples` (`:1454`) loads/frees the video then audio
+vae one at a time, mirroring LTX-2.5. `decode_sample_payload` (`:1423`) is the
 kept-but-unused single-payload fallback.
 
 ## Vendoring rule for transcribed sampler loops
