@@ -2681,11 +2681,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
         flush()
 
         # ### phase 1 audio sidecar pass (models with a second vae identity) ###
-        # runs after the iron rule so the two encoders are never co-resident:
-        # the video vae is gone before the audio vae arrives. Models that
-        # declare no audio_vae_id never load, never print, and never run a
-        # pass here. The entry's loader prints its own "Loading" line; the
-        # skip line mirrors the video gate's.
+        # runs after the video vae frees so the two encoders are never
+        # co-resident: the video vae is gone before the audio vae arrives.
+        # Models that declare no audio_vae_id never load, never print, and
+        # never run a pass here. The entry's loader prints its own "Loading"
+        # line; the skip line mirrors the video gate's.
         _audio_model = getattr(self.sd, 'audio_vae_id', None) is not None
         _audio_expected_any = _audio_model and any(
             dataset.is_caching_latents and dataset.dataset_config.do_audio

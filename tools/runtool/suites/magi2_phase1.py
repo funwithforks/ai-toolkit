@@ -8,11 +8,13 @@ Real run.py passes over a tool-owned dataset (phases [1] by default;
   present, vae_skip/audio_skip absent; warm: the inverse
   (vae_skip + audio_skip present, no loads, no encode passes).
 * post-run cache manifest -- the reader-vs-cache grade, from a fresh
-  process after run.py exits: per clip, a video cache file (latent fp32,
-  48 ch, window keys) and a clip-tied sidecar (audio_latent [2*frames, 64]
+  process after run.py exits: per clip, a video cache file (latent in
+  the registry id's shipped precision -- fp16 for wan_2.2_vae -- 48 ch,
+  window keys) and a clip-tied sidecar (audio_latent [2*frames, 64]
   fp32, meta audio_vae_id stable_audio_open). Existence-only would let a
   wrong-width audio cache pass the markers silently, and width < 64 is
-  the known silent-wrong failure for this model.
+  the known silent-wrong failure for this model. Phase-2 arms grade the
+  caption embeds and fixed-prompt store through the same identity layer.
 
 A clip with no audio track is removed by the pass with a printed line
 (audio_no_track marker) and simply has no sidecar in the manifest -- the

@@ -2485,6 +2485,7 @@ class LatentCachingMixin:
                 "the phase-1 audio gate loads it and frees it at the boundary"
             )
         from safetensors.torch import load_file, save_file
+
         from toolkit.video_ingest.audio_span import load_clip_audio
 
         with accelerator.main_process_first():
