@@ -413,10 +413,196 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             embeds.append(rows.to(torch.bfloat16))
         return AdvancedPromptEmbeds(text_embeds=embeds)
 
-    # -- phase 3 (not implemented) --------------------------------------------
+    # -- transformer (phase 3) -----------------------------------------------------
+
+    # comfy device-layout repack, resolved through the normal chain: the
+    # model_kwargs transformer_path override, else the hub-style ref via
+    # WeightSource.resolve (MODELS_PATH search, then the configured mirror).
+    _DIT_REPO = "colinb83/MAGI-2-preview-NVFP4"
+    _DIT_FILE = "comfyui/diffusion_models/magi2_preview_nvfp4_comfy.safetensors"
+
+    def _resolve_transformer_file(self):
+        override = self.model_config.model_kwargs.get("transformer_path")
+        if override:
+            if not os.path.isfile(override):
+                raise FileNotFoundError(
+                    "magi2: model_kwargs transformer_path does not exist: "
+                    f"{override}")
+            return override
+        from toolkit.util.weight_source import WeightSource
+
+        ref = f"{self._DIT_REPO}/{self._DIT_FILE}"
+        ws = WeightSource.resolve(ref, "diffusion_models",
+                                  token=os.getenv("HF_TOKEN"))
+        return ws.file_path
 
     def _load_transformer(self):
-        raise NotImplementedError(
-            "MAGI-2 transformer loading is not implemented; run with "
-            "train.phases: [1] or [1, 2] until phase 3 lands"
+        """As-shipped stream, static-first (owner ruling 2026-12-04).
+
+        Every non-expert tensor (attention, shared experts, router gate and
+        biases, MHC, norms, adapters -- ~9.95 GiB) streams file->GPU one key
+        at a time through WeightSource. The expert tier (~56.95 GiB packed
+        nvfp4 rows) is either resident (workstation) or addressed from disk
+        by row (model_kwargs expert_offload=true, the 32 GB desktop): in
+        offload mode the nine packed tensors per MoE layer are dropped from
+        module state and fetched row-wise by the residency tier / T3 kernel
+        through Magi2ExpertSource. No dequantized expert tensor is ever
+        module state in either mode; quantize requests are refused (the
+        shipped mixed precision IS the trained state)."""
+        if self.model_config.quantize:
+            raise ValueError(
+                "magi2: the transformer ships as-shipped bf16/fp32/uint8 "
+                "(nvfp4 experts, frozen) and has no batched source to "
+                "requantize from; config quantize is not supported here")
+        from accelerate import init_empty_weights
+
+        from .src.magi2_dit import (
+            MAGI2_PREVIEW_ARCH,
+            ArchConfig,
+            CoreMultiHeadMoE,
+            Magi2Transformer,
         )
+        from .src.magi2_experts import Magi2ExpertSource, is_expert_key
+
+        dit_path = self._resolve_transformer_file()
+        self.print_and_status_update(f"Loading MAGI-2 transformer from {dit_path}")
+        source = Magi2ExpertSource(dit_path)
+        expert_offload = bool(
+            self.model_config.model_kwargs.get("expert_offload", False))
+        source.refuse_if_no_fit(self.device_torch, want_resident=not expert_offload)
+
+        with init_empty_weights():
+            transformer = Magi2Transformer(
+                ArchConfig.from_dict(dict(MAGI2_PREVIEW_ARCH)))
+
+        dev = torch.device(self.device_torch)
+        if dev.type == "cuda" and dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        file_keys = set(source._ws.keys())
+        consumed: set[str] = set()
+
+        def _module_of(dotted: str):
+            parts = dotted.split(".")
+            m = transformer
+            for p in parts[:-1]:
+                m = getattr(m, p) if not p.isdigit() else m[int(p)]
+            return m, parts[-1]
+
+        def _assign(dotted: str, tensor: torch.Tensor):
+            m, leaf = _module_of(dotted)
+            expected = (m._parameters.get(leaf)
+                        if leaf in getattr(m, "_parameters", {})
+                        else m._buffers.get(leaf))
+            if expected is None:
+                raise KeyError(f"magi2: no module slot for checkpoint key {dotted}")
+            if tuple(expected.shape) != tuple(tensor.shape) or \
+                    expected.dtype != tensor.dtype:
+                raise ValueError(
+                    f"magi2: checkpoint/arch mismatch at {dotted}: "
+                    f"file {tuple(tensor.shape)} {tensor.dtype} vs arch "
+                    f"{tuple(expected.shape)} {expected.dtype}")
+            if leaf in getattr(m, "_parameters", {}):
+                m._parameters[leaf] = torch.nn.Parameter(
+                    tensor, requires_grad=expected.requires_grad)
+            else:
+                m._buffers[leaf] = tensor
+
+        resident_experts = 0
+        for dotted, t in list(transformer.named_parameters()) + \
+                list(transformer.named_buffers(include_non_persistent=True)):
+            if dotted in consumed:
+                continue
+            if dotted not in file_keys:
+                raise FileNotFoundError(
+                    f"magi2: model tensor {dotted!r} has no key in "
+                    f"{os.path.basename(dit_path)}")
+            if expert_offload and is_expert_key(dotted):
+                continue
+            _assign(dotted, source._ws.get(dotted, dev))
+            consumed.add(dotted)
+            resident_experts += int(is_expert_key(dotted))
+
+        freed = 0
+        if expert_offload:
+            for _, moe in transformer.named_modules():
+                if isinstance(moe, CoreMultiHeadMoE):
+                    freed += moe.detach_experts_()
+                    moe.expert_source = source
+            moe_count = sum(1 for m in transformer.modules()
+                            if isinstance(m, CoreMultiHeadMoE))
+            self.print_and_status_update(
+                f" - transformer static resident: {len(consumed)} tensors "
+                f"{source.static_bytes / 2**30:.2f} GiB; expert tier "
+                f"addressed from disk: {moe_count} MoE layers, "
+                f"{len(source.expert_keys())} tensors "
+                f"{source.expert_bytes / 2**30:.2f} GiB row-fetchable")
+        else:
+            self.print_and_status_update(
+                f" - transformer resident: {len(consumed)} tensors "
+                f"{(source.static_bytes + source.expert_bytes) / 2**30:.2f} "
+                f"GiB ({resident_experts} expert tensors)")
+
+        # strict-load stand-in: nothing of the file left unassigned and
+        # nothing of the arch left on meta
+        leftover = file_keys - consumed
+        if expert_offload:
+            leftover -= set(source.expert_keys())
+        if leftover:
+            raise RuntimeError(
+                f"magi2: {len(leftover)} checkpoint keys never assigned, "
+                f"e.g. {sorted(leftover)[:5]}")
+        still_meta = [n for n, p in transformer.named_parameters()
+                      if p is not None and p.device.type == "meta"] + \
+            [n for n, b in transformer.named_buffers(include_non_persistent=True)
+             if b is not None and b.device.type == "meta"]
+        if still_meta:
+            raise RuntimeError(
+                f"magi2: {len(still_meta)} tensors never materialized, "
+                f"e.g. {still_meta[:5]}")
+        return transformer
+
+    def _transformer_pre_post_load(self, transformer):
+        # the expert tier is nvfp4 as trained and the router biases are EMA
+        # state: nothing here is requantizable, and the mixed
+        # bf16/fp32/uint8 precision is deliberate. aitk_post_load keeps the
+        # shipped state with its print, the same channel the TE loader uses.
+        transformer.aitk_is_quantized = True
+
+    @classmethod
+    def get_train_scheduler(cls):
+        # flow matching (x_t = (1-sigma)x0 + sigma*noise); the training-side
+        # sigma sampling follows config timestep_type in the train loop, the
+        # inference-side schedule arrives with the sampler card.
+        from toolkit.samplers.custom_flowmatch_sampler import (
+            CustomFlowMatchEulerDiscreteScheduler,
+        )
+
+        return CustomFlowMatchEulerDiscreteScheduler()
+
+    def _build_pipeline(self):
+        return Magi2Pipeline(self)
+
+
+class Magi2Pipeline:
+    """Lightweight pipeline; receives the Magi2Model (BaseModel subclass)
+    and reuses its vae/transformer/device bookkeeping, H3-style. Sampling is
+    the steps-0 card (T4/T5): reaching it before the sampler and the expert
+    kernel exist fails loud instead of producing silence."""
+
+    def __init__(self, model):
+        self.model = model
+
+    @property
+    def device(self):
+        return self.model.device_torch
+
+    def to(self, *args, **kwargs):
+        return self
+
+    def set_progress_bar_config(self, **kwargs):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        raise NotImplementedError(
+            "magi2: sampling lands with the steps-0 cards (T4/T5); the "
+            "pipeline exists for the phased-load wiring only")

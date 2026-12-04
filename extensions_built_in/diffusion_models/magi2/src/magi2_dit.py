@@ -1300,6 +1300,7 @@ class CoreMultiHeadMoE(nn.Module):
             "expert_bias_ema",
             torch.zeros(self.flatten_num_experts, dtype=torch.float32),
         )
+        self.experts_detached = False
 
     # -- expert storage lifecycle (producer primitives, kept for the
     #    residency tiers: storage-free keeps Parameter objects and any
@@ -1333,6 +1334,31 @@ class CoreMultiHeadMoE(nn.Module):
 
     def expert_storage_released(self) -> bool:
         return self.W_gate.untyped_storage().nbytes() == 0
+
+    @torch.no_grad()
+    def detach_experts_(self) -> int:
+        """Offload mode: physically drop the nine packed expert tensors so
+        no module state holds their (unmaterialized) meta storage -- then a
+        whole-model ``.to(device)`` cannot materialize 56.95 GiB of
+        uninitialized memory.
+        The residency tier / T3 kernel re-supplies rows via the expert
+        source. Returns bytes freed. ``gate`` and the router biases stay:
+        predicting a hit needs them resident."""
+        freed = 0
+        for base in ("W_gate", "W_up", "W_down"):
+            for suf in ("", "_bscale", "_scale"):
+                name = f"{base}{suf}"
+                t = getattr(self, name, None)
+                if t is None:
+                    continue
+                freed += t.numel() * t.element_size()
+                if name in self._parameters:
+                    del self._parameters[name]
+                elif name in self._buffers:
+                    del self._buffers[name]
+                setattr(self, name, None)
+        self.experts_detached = True
+        return freed
 
     # -- assignment from the checkpoint (device layout == file layout for
     #    this repack: magi2.experts = nvfp4-device-layout) --
@@ -1969,12 +1995,48 @@ class TransformerBlock(nn.Module):
         return x
 
 
+# The release's arch_config (configs/magi2_preview.json) -- model identity,
+# not a tunable: the checkpoint's 1587 keys and the byte budget are verified
+# against exactly these numbers at load (T1 parity). split_merge_intermediate
+# _size is absent from the release config (None), so MoE slots see the full
+# 3072-wide stream viewed as 12 heads of 256.
+MAGI2_PREVIEW_ARCH = {
+    "num_layers": 40,
+    "hidden_size": 3072,
+    "head_dim": 128,
+    "num_query_groups": 24,
+    "intermediate_factor": 4,
+    "activation_type": "swiglu7",
+    "layer_activation_types": {},
+    "params_dtype": "bfloat16",
+    "video_in_channels": 48,
+    "audio_in_channels": 64,
+    "text_in_channels": 5120,
+    "attn_softcap": -1.0,
+    "mm_layers": [0, 1, 38, 39],
+    "mhc_config": {"enable": True, "num_stream": 4, "alpha_init": 0.01},
+    "attn_gating": {"enable": True},
+    "attn_sinks": {"enable": True, "sink_token_num": 1},
+    "moe_config": {
+        "num_experts": 256,
+        "top_k": 6,
+        "score_func": "sigmoid",
+        "route_norm": True,
+        "route_scale": 4.9,
+        "moe_layers": list(range(2, 38)),
+        "expert_intermediate_size": 1280,
+        "shared_expert_intermediate_size": 1280,
+        "modality_specific_expert_intermediate_size": 1280,
+        "num_heads": 12,
+    },
+}
+
+
 class Magi2Transformer(nn.Module):
     """The 40-layer video+audio DiT, state_dict keys mirroring the comfy
     device-layout checkpoint exactly (block.layers.*, pre_adapter.*,
     post_adapter.*). Non-persistent expert bscale/scale buffers appear in
     the file too -- the fork's loader assigns them explicitly (T2)."""
-
     def __init__(self, model_config: ArchConfig) -> None:
         super().__init__()
         if not model_config.mhc_config.enable:

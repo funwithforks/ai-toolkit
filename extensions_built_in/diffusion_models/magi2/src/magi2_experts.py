@@ -1,0 +1,147 @@
+"""MAGI-2 expert tier: row-addressable access to the checkpoint's packed
+nvfp4 expert tables.
+
+The MoE expert weights are ~56.95 GiB of the 66.90 GiB file (85.1%), and
+under the resident-set program only a dataset-selected subset should ever
+touch the card. This module is the addressing + fault layer that makes an
+expert a first-class, individually-fetchable object: expert id is the
+leading-dimension row index of every ``moe_mlp.W_*`` tensor (a shared
+``E = num_heads * num_experts = 3072`` row space per MoE layer), so a router
+hit is one ``get_rows`` read -- not a whole-tensor load.
+
+Addressing is pure byte arithmetic on the safetensors header (``expert_start
+= data_offset + e * row_stride``), the same shape the owner's llama.cpp
+strata tier uses in production; the read primitive is
+``WeightSource.get_rows`` (seek reads of contiguous row ranges, no whole-file
+mmap, short reads fail loud). This is deliberately quant-agnostic: the bytes
+are opaque to the tier -- codes/scales are interpreted only by the T3 kernel.
+
+Residency policy (which experts to keep on GPU, the never-evict floor,
+decayed-usage swap) is NOT here -- that is the spec's residency-manager
+card. This file only answers "give me expert row(s) r of layer L on device D"
+and "how big is the static vs expert split", plus a loud refusal when a
+resident load cannot fit the detected card.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from toolkit.util.weight_source import WeightSource
+
+# The expert code/scale tensors inside each CoreMultiHeadMoE. ``gate`` and
+# ``router.expert_bias*`` are NOT here: the router must stay resident
+# (predicting a hit needs it), so only the big per-expert-row tensors are
+# tiered. W_* are Parameters; W_*_bscale / W_*_scale are non-persistent
+# buffers -- the tier treats them uniformly by name.
+_EXPERT_BASES = ("W_gate", "W_up", "W_down")
+_EXPERT_SUFFIXES = ("", "_bscale", "_scale")
+
+
+def is_expert_key(key: str) -> bool:
+    """True for the tiered per-expert-row tensors (codes + block + global
+    scales). Matches ``block.layers.N.mlp.moe_mlp.{W_gate,W_up,W_down}
+    [_bscale|_scale]`` and leaves the router gate/bias resident."""
+    if ".moe_mlp." not in key:
+        return False
+    leaf = key.rsplit(".", 1)[-1]
+    return any(leaf == f"{base}{suf}"
+               for base in _EXPERT_BASES for suf in _EXPERT_SUFFIXES)
+
+
+def _GiB(n: int) -> float:
+    return n / 2**30
+
+
+class Magi2ExpertSource:
+    """Row-addressable, lazily-opened view of the checkpoint's expert tier.
+
+    Holds the file path and a cached header; opens the safetensors reader
+    only when a fetch asks for bytes. The architecture module owns parameter
+    assignment; this class is consumed by the T3 kernel (and the future
+    residency manager) to fault selected expert rows onto a device."""
+
+    def __init__(self, file_path: str):
+        self.file_path = file_path
+        self._ws = WeightSource.open(file_path)  # validates only; reads on fetch
+        self._keys: list[str] = None
+        self._expert_bytes = None
+        self._static_bytes = None
+
+    # -- split accounting (drives the fit decision + load prints) ----------
+
+    def _sizes(self):
+        if self._expert_bytes is None:
+            hdr = self._ws._cached_header()
+            exp = sta = 0
+            for k, v in hdr.items():
+                n = v["data_offsets"][1] - v["data_offsets"][0]
+                if is_expert_key(k):
+                    exp += n
+                else:
+                    sta += n
+            self._expert_bytes, self._static_bytes = exp, sta
+        return self._expert_bytes, self._static_bytes
+
+    @property
+    def expert_bytes(self) -> int:
+        return self._sizes()[0]
+
+    @property
+    def static_bytes(self) -> int:
+        return self._sizes()[1]
+
+    def expert_keys(self) -> list[str]:
+        if self._keys is None:
+            self._keys = [k for k in list(self._ws.keys()) if is_expert_key(k)]
+        return self._keys
+
+    # -- faults (what the T3 kernel / residency manager calls) -------------
+
+    def load_rows(self, key: str, rows, device) -> torch.Tensor:
+        """Selected rows of one expert tensor, with its shipped dtype and
+        leading dim = len(rows). ``rows`` is a slice or a sequence of row
+        indices along the E axis."""
+        if not is_expert_key(key):
+            raise ValueError(
+                f"load_rows: {key!r} is not a tiered expert tensor; the "
+                "router gate and biases are resident, not fetched here")
+        return self._ws.get_rows(key, rows, device)
+
+    def load_expert(self, moe_prefix: str, expert_id: int,
+                    device) -> dict[str, torch.Tensor]:
+        """All nine packed tensors of one expert (codes + block scales +
+        global scales for gate/up/down) as single-row tensors, keyed by
+        buffer name. This is the residency tier's unit of residency: one
+        expert = one set of nine row faults, ~540 KiB total."""
+        out: dict[str, torch.Tensor] = {}
+        for base in _EXPERT_BASES:
+            for suf in _EXPERT_SUFFIXES:
+                name = f"{base}{suf}"
+                out[name] = self.load_rows(
+                    f"{moe_prefix}.{name}", [expert_id], device)
+        return out
+
+    # -- fit decision ------------------------------------------------------
+
+    def refuse_if_no_fit(self, device, *, want_resident: bool) -> None:
+        """Loud refusal when a whole-model RESIDENT load cannot fit the
+        detected card. Uses only runtime-reported total memory (no hardcoded
+        machine capacity). Offload mode always fits (static resident +
+        experts on disk), so it is not gated here."""
+        if not want_resident:
+            return
+        total_bytes, _ = torch.cuda.mem_get_info(device)
+        cap = torch.cuda.get_device_properties(device).total_memory
+        need = self._expert_bytes + self._static_bytes
+        # leave headroom for activations/optimizer: this gate is only about
+        # the WEIGHTS fitting at all; anything tighter is a live-run OOM.
+        if need > cap:
+            raise RuntimeError(
+                f"magi2: resident transformer load needs {_GiB(need):.1f} GiB "
+                f"of weights ({_GiB(self._expert_bytes):.1f} GiB experts + "
+                f"{_GiB(self._static_bytes):.1f} GiB static) but the detected "
+                f"device has only {_GiB(cap):.1f} GiB total "
+                f"({_GiB(total_bytes):.1f} GiB free). Set "
+                "model_kwargs.expert_offload=true to keep the static portion "
+                "resident and address experts from disk.")
