@@ -37,6 +37,12 @@ class PhasedLoadMixin:
     # set to a registered vae_id (toolkit/models/vae_registry.py) to route
     # the vae load through the registry; None keeps the model's own _load_vae
     vae_id = None
+    # second vae identity for models with a separate audio encoder (e.g. a
+    # video vae shared through the registry plus a clip-tied audio sidecar
+    # pass). Registered in the same vae_registry; loaded and freed by the
+    # phase-1 audio pass through load_audio_vae/release_audio_vae. None =
+    # no audio leg, and every audio branch in the dataloader stays inert.
+    audio_vae_id = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -45,6 +51,8 @@ class PhasedLoadMixin:
         # Cache identity needs no setup here: latents key on vae_id itself.
         if self.vae_id is not None:
             get_vae_entry(self.vae_id)
+        if self.audio_vae_id is not None:
+            get_vae_entry(self.audio_vae_id)
 
     @staticmethod
     def select_comfy_candidates(component, candidates, model_kwargs):
@@ -140,6 +148,35 @@ class PhasedLoadMixin:
         vae = self._load_vae()
         vae.to(self.vae_device_torch, dtype=self.vae_torch_dtype)
         self.vae = vae
+
+    def load_audio_vae(self):
+        """Bring up the audio-side vae through the registry for the phase-1
+        audio sidecar pass. Same no-cast rule as load_vae: the entry's loader
+        streams the checkpoint at its shipped precision and placement only
+        moves it."""
+        if self.audio_vae_id is None:
+            raise ValueError(
+                f"{type(self).__name__} declares no audio_vae_id: the audio "
+                "vae load has nothing to resolve"
+            )
+        audio_vae = get_vae_entry(self.audio_vae_id).load(self)
+        audio_vae.to(self.vae_device_torch)
+        self.audio_vae = audio_vae
+        return audio_vae
+
+    def release_audio_vae(self):
+        """Free the audio vae at its phase boundary through the memory
+        machinery -- an attribute drop alone frees nothing if a reference
+        survives."""
+        audio_vae = getattr(self, "audio_vae", None)
+        if audio_vae is None:
+            return
+        from toolkit.memory_management import MemoryManager
+
+        MemoryManager.free(audio_vae)
+        self.audio_vae = None
+        MemoryManager.release_cached_memory()
+        flush()
 
     def encode_images(self, image_list, device=None, dtype=None):
         """A registry vae encodes its own images: the vae object answers for the

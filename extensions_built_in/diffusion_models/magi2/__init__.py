@@ -1,4 +1,7 @@
-"""MAGI-2 extension: video+audio flow-matching trainer components.
+"""MAGI-2 extension: video+audio flow-matching trainer components."""
 
-The phase-1 cache components live in ``src/``; the model class and its
-vae_id registrations are wired here as they land."""
+from .magi2_model import Magi2Model
+
+# registers the "stable_audio_open" vae_id entry (audio side; the video side
+# is the fork's registered "wan_2.2_vae")
+from . import magi2_vae_id  # noqa: F401

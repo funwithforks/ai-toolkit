@@ -58,6 +58,23 @@ def control_latent_sidecar_path(img_path: str) -> str:
     return os.path.join(img_dir, '_latent_cache', f'{stem}.ctrl.safetensors')
 
 
+# -- phase-1 audio latent sidecars ----------------------------------------------
+# Models with a second vae identity (audio_vae_id, toolkit/models/phased_load.py)
+# encode clip audio once in phase 1 into a sidecar tied to the clip. The audio
+# vae id lives in the FILENAME, so several audio encoders can each keep a
+# sidecar on the same clip (and the same shared video latent cache) without
+# ever colliding; validity mirrors the control sidecars (content signature +
+# bucket dims + frame count). The frame window comes from the item's video
+# cache file, so the audio span always matches the encoded video. Models that
+# declare no audio_vae_id never enter this machinery and keep writing in-file
+# audio_latent (H3/ltx2) unchanged.
+
+def audio_latent_sidecar_path(clip_path: str, audio_vae_id: str) -> str:
+    img_dir = os.path.dirname(clip_path)
+    stem = os.path.splitext(os.path.basename(clip_path))[0]
+    return os.path.join(img_dir, '_latent_cache', f'{stem}.audio_{audio_vae_id}.safetensors')
+
+
 def _signature_hash(signature: str) -> int:
     import hashlib
 
@@ -857,6 +874,11 @@ class ImageProcessingDTOMixin:
             self.num_frames = loaded.num_frames
             video_fps = loaded.video_fps
             frames_to_extract = loaded.frames_to_extract
+            # keep the window on the item: _cache_one_latent stores it in the
+            # video cache file so the phase-1 audio sidecar pass slices the
+            # same span (deterministic frame selection is the contract there)
+            self._decoded_frames_to_extract = frames_to_extract
+            self._decoded_video_fps = video_fps
 
             # ------------------------------
             # Audio extraction + stretching
@@ -1957,6 +1979,11 @@ class LatentCachingFileItemDTOMixin:
         self.latent_load_device = 'cpu'
         # todo, increment this if we change the latent format to invalidate cache
         self.latent_version = 1
+        # frame window recorded by the video decode (load_and_process_video);
+        # written into the video cache file when the model has an audio leg so
+        # the phase-1 sidecar pass slices the same span the latents came from
+        self._decoded_frames_to_extract = None
+        self._decoded_video_fps = None
 
     def get_latent_info_dict(self: 'FileItemDTO'):
         item = OrderedDict([
@@ -2075,6 +2102,23 @@ class LatentCachingFileItemDTOMixin:
             if 'first_frame_latent' in state_dict:
                 self._cached_first_frame_latent = state_dict['first_frame_latent']
             extras = _dto_extras_from_state_dict(state_dict)
+            if self._audio_expected():
+                # cached audio rides in the clip-tied sidecar, not in the
+                # video cache file; a missing or stale sidecar is a loud
+                # failure -- a silent no-audio batch would train without its
+                # audio stream
+                if not self._audio_latent_sidecar_valid():
+                    raise FileNotFoundError(
+                        f"{self.path}: audio latent sidecar missing or stale "
+                        f"({self._audio_latent_sidecar_path()}); run the "
+                        "phase-1 audio caching pass (phases: [1])"
+                    )
+                from safetensors.torch import load_file as _load_file
+                sidecar_sd = _load_file(
+                    self._audio_latent_sidecar_path(), device='cpu'
+                )
+                extras = dict(extras)
+                extras['audio'] = sidecar_sd['audio_latent']
             if extras:
                 self._encoded_latent = DTO(self._encoded_latent, **extras)
             if 'num_frames' in state_dict:
@@ -2140,6 +2184,56 @@ class LatentCachingFileItemDTOMixin:
                 if pixel_tensor_rebuilt_from_cache:
                     self.tensor = torch.flip(self.tensor, [-2])
         return self._encoded_latent
+
+    # -- phase-1 audio latent sidecar (second vae identity) --------------------
+
+    def _audio_expected(self: 'FileItemDTO') -> bool:
+        """True when this item's clip audio belongs in a sidecar: the model
+        declares a second vae identity, the dataset asks for audio, and the
+        item is a video -- the same gating terms the in-file audio_latent key
+        uses."""
+        return (
+            getattr(self, 'audio_vae_id', None) is not None
+            and self.is_video
+            and getattr(self, 'dataset_config', None) is not None
+            and self.dataset_config.do_audio
+        )
+
+    def _audio_latent_sidecar_path(self: 'FileItemDTO') -> str:
+        return audio_latent_sidecar_path(self.path, self.audio_vae_id)
+
+    def _audio_latent_sidecar_valid(self: 'FileItemDTO') -> bool:
+        """True when the sidecar exists and matches the item's current media
+        (content signature), bucket dims, and the frame count the video
+        latents were encoded at. The audio vae id is carried by the filename;
+        the meta dict mirrors it."""
+        if not self._audio_expected():
+            return False
+        sidecar = self._audio_latent_sidecar_path()
+        if not os.path.exists(sidecar):
+            return False
+        try:
+            meta = _read_control_sidecar_meta(sidecar)
+        except Exception:
+            return False
+        if meta.get('audio_vae_id') != self.audio_vae_id:
+            return False
+        if meta.get('num_frames') != int(self.num_frames):
+            return False
+        if meta.get('target_h') != self.crop_height or meta.get('target_w') != self.crop_width:
+            return False
+        # with cache_key_on_content off, judge by dims only: the dataset's
+        # media may be stub-swapped after caching
+        if self.dataset_config is not None and not self.dataset_config.cache_key_on_content:
+            return True
+        sig = get_quick_signature_string(self.path)
+        if sig is None or _signature_hash(sig) != meta.get('source_sig'):
+            return False
+        return True
+
+    def audio_latent_sidecar_pending(self: 'FileItemDTO') -> bool:
+        """True when this item still lacks a valid audio latent sidecar."""
+        return self._audio_expected() and not self._audio_latent_sidecar_valid()
 
 
 class LatentCachingMixin:
@@ -2361,6 +2455,143 @@ class LatentCachingMixin:
             self._remove_file_items(failed_items)
         flush()
 
+    def audio_latents_pending(self: 'AiToolkitDataset') -> bool:
+        """True when any video item of this dataset still lacks a valid audio
+        latent sidecar. The phase-1 audio gate asks this; models without a
+        second vae identity (audio_vae_id None) never report pending."""
+        if getattr(self.sd, 'audio_vae_id', None) is None:
+            return False
+        if not (self.is_caching_latents and self.is_caching_latents_to_disk):
+            return False
+        if not self.dataset_config.do_audio:
+            return False
+        return any(item.audio_latent_sidecar_pending() for item in self.file_list)
+
+    def cache_audio_latents_all(self: 'AiToolkitDataset'):
+        """Phase-1 audio pass: encode each video item's clip audio into the
+        clip-tied sidecar keyed on the model's audio_vae_id. The frame window
+        is read from the item's video cache file, so the audio span always
+        matches the video the latents came from. A clip with no audio track --
+        or one whose audio cannot be decoded -- is removed from the dataset
+        with a printed line, the same policy as a failed latent cache."""
+        if getattr(self.sd, 'audio_vae_id', None) is None:
+            raise RuntimeError(
+                "cache_audio_latents_all called on a model with no "
+                "audio_vae_id; the phase-1 audio gate owns this pass"
+            )
+        if self.sd.audio_vae is None:
+            raise RuntimeError(
+                "cache_audio_latents_all called with no audio vae resident; "
+                "the phase-1 audio gate loads it and frees it at the boundary"
+            )
+        from safetensors.torch import load_file, save_file
+        from toolkit.video_ingest.audio_span import load_clip_audio
+
+        with accelerator.main_process_first():
+            print_acc(f"Caching audio latents for {self.dataset_path}")
+            failed_items = []
+            pbar = tqdm(total=len(self.file_list), desc='Caching audio latents')
+            try:
+                for file_item in self.file_list:
+                    if not file_item._audio_expected():
+                        pbar.update(1)
+                        continue
+                    if file_item._audio_latent_sidecar_valid():
+                        pbar.update(1)
+                        continue
+                    # the window lives in the video cache file: a missing
+                    # video file or a windowless (pre-sidecar) one is a setup
+                    # error, not an item fault -- fail loud, drop nothing
+                    latent_path = file_item.get_latent_path()
+                    if not os.path.exists(latent_path):
+                        raise FileNotFoundError(
+                            f"{file_item.path}: video latent cache missing "
+                            "before the audio pass -- the sidecar needs the "
+                            "frame window stored with the video latents"
+                        )
+                    video_sd = load_file(latent_path, device='cpu')
+                    if 'frames_to_extract' not in video_sd:
+                        raise ValueError(
+                            f"{file_item.path}: video cache predates the "
+                            "audio sidecar pass (no frame window stored); "
+                            "delete this dataset's _latent_cache directory "
+                            "and re-run phase 1"
+                        )
+                    try:
+                        audio = load_clip_audio(
+                            file_item.path,
+                            frames_to_extract=video_sd['frames_to_extract'].tolist(),
+                            video_fps=float(video_sd['video_fps'].item()),
+                            num_frames=file_item.num_frames,
+                            dataset_fps=self.dataset_config.fps,
+                            normalize=self.dataset_config.audio_normalize,
+                            preserve_pitch=self.dataset_config.audio_preserve_pitch,
+                            preserve_pitch_fn=(
+                                lambda wf, sr, target: time_stretch_preserve_pitch(
+                                    wf, sr, target
+                                )
+                            ),
+                        )
+                        if audio is None:
+                            print_acc(
+                                "No audio track in clip, removing from "
+                                f"dataset: {os.path.basename(file_item.path)}"
+                            )
+                            failed_items.append(file_item)
+                            continue
+                        sig = get_quick_signature_string(file_item.path)
+                        if sig is None:
+                            print_acc(
+                                "Cannot read media signature, removing from "
+                                f"dataset: {os.path.basename(file_item.path)}"
+                            )
+                            failed_items.append(file_item)
+                            continue
+                        with torch.no_grad():
+                            rows = self.sd.encode_audio([{
+                                "waveform": audio["waveform"],
+                                "sample_rate": int(audio["sample_rate"]),
+                                "num_frames": int(file_item.num_frames),
+                            }]).squeeze(0)
+                        state_dict = {
+                            'audio_latent': rows.detach().to('cpu', torch.float32).clone(),
+                        }
+                        meta = {
+                            'audio_vae_id': file_item.audio_vae_id,
+                            'num_frames': int(file_item.num_frames),
+                            'target_h': int(file_item.crop_height),
+                            'target_w': int(file_item.crop_width),
+                            'source_sig': _signature_hash(sig),
+                        }
+                        import json as _json
+                        state_dict['meta_json'] = torch.frombuffer(
+                            bytearray(_json.dumps(meta).encode('utf-8')),
+                            dtype=torch.uint8,
+                        )
+                        sidecar = file_item._audio_latent_sidecar_path()
+                        os.makedirs(os.path.dirname(sidecar), exist_ok=True)
+                        save_file(state_dict, sidecar, metadata={"format": "pt"})
+                    except Exception as e:
+                        print_acc(
+                            f"Error caching audio latents {file_item.path}: {e}"
+                        )
+                        file_item.cleanup()
+                        failed_items.append(file_item)
+                        continue
+                    finally:
+                        del video_sd
+                        pbar.update(1)
+            finally:
+                pbar.close()
+
+            if failed_items:
+                print_acc(
+                    f"Removed {len(failed_items)} files from the dataset with "
+                    "no or unusable clip audio"
+                )
+                self._remove_file_items(failed_items)
+            flush()
+
     def _remove_file_items(self: 'AiToolkitDataset', items_to_remove: List['FileItemDTO']):
         # buckets hold raw indices into file_list, so removal requires remapping them
         remove_ids = {id(item) for item in items_to_remove}
@@ -2499,14 +2730,35 @@ class LatentCachingMixin:
                 if to_disk:
                     state_dict['first_frame_latent'] = first_frame_latent.clone().detach().cpu()
 
-            # audio (video+audio models only — audio-only models already encoded above via encode_images)
-            if not file_item.is_audio_model and file_item.audio_data is not None:
+            # audio (video+audio models only — audio-only models already encoded above via encode_images).
+            # Models with a second vae identity (audio_vae_id) do NOT write
+            # audio here: their audio lives in the clip-tied sidecar, keyed on
+            # the audio vae id in the filename (cache_audio_latents_all).
+            if (not file_item.is_audio_model and file_item.audio_data is not None
+                    and getattr(self.sd, 'audio_vae_id', None) is None):
                 audio_latent = self.sd.encode_audio([file_item.audio_data]).squeeze(0)
                 if to_disk:
                     state_dict['audio_latent'] = audio_latent.clone().detach().cpu()
 
             if is_video:
                 state_dict['num_frames'] = torch.tensor(file_item.num_frames, dtype=torch.int32)
+                if getattr(self.sd, 'audio_vae_id', None) is not None and (
+                        self.dataset_config.do_audio):
+                    # persist the decode window: the audio sidecar pass slices
+                    # the same span these latents were encoded from instead of
+                    # re-deriving it (the frame planner's randomized-start
+                    # branch is never consulted -- the window is data here)
+                    if file_item._decoded_frames_to_extract is None:
+                        raise RuntimeError(
+                            f"{file_item.path}: frame window not recorded by "
+                            "the video decode; audio sidecar cannot be keyed"
+                        )
+                    state_dict['frames_to_extract'] = torch.tensor(
+                        file_item._decoded_frames_to_extract, dtype=torch.int32
+                    )
+                    state_dict['video_fps'] = torch.tensor(
+                        float(file_item._decoded_video_fps), dtype=torch.float32
+                    )
 
             # save_latent
             if to_disk:

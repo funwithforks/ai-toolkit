@@ -2680,6 +2680,41 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.sd.vae = None
         flush()
 
+        # ### phase 1 audio sidecar pass (models with a second vae identity) ###
+        # runs after the iron rule so the two encoders are never co-resident:
+        # the video vae is gone before the audio vae arrives. Models that
+        # declare no audio_vae_id never load, never print, and never run a
+        # pass here. The entry's loader prints its own "Loading" line; the
+        # skip line mirrors the video gate's.
+        _audio_model = getattr(self.sd, 'audio_vae_id', None) is not None
+        _audio_expected_any = _audio_model and any(
+            dataset.is_caching_latents and dataset.dataset_config.do_audio
+            for dataset in all_dataset_objs
+        )
+        _audio_pending = _audio_expected_any and any(
+            dataset.audio_latents_pending() for dataset in all_dataset_objs
+        )
+        if _audio_pending and not _phase1:
+            if 3 in self.train_config.phases:
+                raise ValueError(
+                    "phases excludes 1 but clip audio sidecars are still "
+                    "missing: include phase 1 or complete the audio caches"
+                )
+        elif _audio_pending:
+            self.sd.load_audio_vae()
+            try:
+                for dataset in all_dataset_objs:
+                    if dataset.is_caching_latents:
+                        dataset.cache_audio_latents_all()
+            finally:
+                self.sd.release_audio_vae()
+            print_acc("Audio VAE unloaded for the rest of training")
+        elif _phase1 and _audio_expected_any:
+            print_acc(
+                "Skipping Audio VAE load - every audio latent is cached to disk"
+            )
+        flush()
+
         # ### masking sub-phase (phase 1) ###
         # mask models run one at a time, after the iron rule: in the common
         # cached case nothing is resident, so the mask model loads alone and

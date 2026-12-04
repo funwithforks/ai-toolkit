@@ -96,6 +96,9 @@ class FileItemDTO(
         self.dopsd_self_ref = kwargs.get("dopsd_self_ref", False)
         self.te_padding_side = kwargs.get("te_padding_side", "right")
         self.vae_id: str = kwargs.get("vae_id", "sd1")
+        # second vae identity for models with a separate audio encoder
+        # (phase-1 audio sidecar caching); None = no audio leg
+        self.audio_vae_id = kwargs.get("audio_vae_id", None)
         self.text_embedding_space_version = kwargs.get("text_embedding_space_version", "sd1")
         # model sizes references against the item's bucket, so the cache key must carry it
         self.text_embedding_uses_target_size = kwargs.get("text_embedding_uses_target_size", False)

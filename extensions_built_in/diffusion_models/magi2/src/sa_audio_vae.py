@@ -47,6 +47,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils import weight_norm
 
+from toolkit.models.v2._mixin import OstrisModelMixin
+
 # ---------------------------------------------------------------------------
 #  Activations
 # ---------------------------------------------------------------------------
@@ -373,8 +375,11 @@ SA_RESCALE_STD = [1.0]
 # diffusion_cond model.safetensors
 _PRETRANSFORM_PREFIX = "pretransform.model."
 
+# comfy candidates: the file path within the hosting repo
+_SAO_FILES = ["stable-audio-open-1.0/model.safetensors"]
 
-class StableAudioOpenVAE(nn.Module):
+
+class StableAudioOpenVAE(nn.Module, OstrisModelMixin):
     """Frozen Stable Audio Open autoencoder, the MAGI-2 audio side.
 
     - ``encode``: stereo waveform ``(B, 2, samples)`` at 44.1 kHz ->
@@ -394,12 +399,20 @@ class StableAudioOpenVAE(nn.Module):
 
     # comfy door: the file is hosted by the MAGI-2 preview repo under
     # stable-audio-open-1.0/ (full diffusion_cond checkpoint; only
-    # pretransform.model.* keys are read)
-    aitk_subfolder = "vae"
+    # pretransform.model.* keys are read). Keys cover the name_or_path
+    # values a magi2 job carries: the wan release id (the video side's
+    # identity through the shared wan_2.2_vae id) and the magi2 repo ids.
+    # Keys other than the hosting repo pin it explicitly.
     aitk_comfy_repo = "sand-ai/MAGI-2-preview"
     aitk_comfy_weight_names: ClassVar[dict] = {
-        "sand-ai/MAGI-2-preview": {
-            "files": ["stable-audio-open-1.0/model.safetensors"],
+        "sand-ai/MAGI-2-preview": _SAO_FILES,
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers": {
+            "repo": "sand-ai/MAGI-2-preview",
+            "files": _SAO_FILES,
+        },
+        "colinb83/MAGI-2-preview-NVFP4": {
+            "repo": "sand-ai/MAGI-2-preview",
+            "files": _SAO_FILES,
         },
     }
 
