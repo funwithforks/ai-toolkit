@@ -173,6 +173,52 @@ class WeightSource:
         with self._reader(device) as f:
             return f.get_tensor(key)
 
+    def get_rows(self, key: str, rows, device) -> torch.Tensor:
+        """Fault SELECTED ROWS of a leading-indexable tensor onto ``device``.
+
+        ``rows`` is a slice or a sequence of row indices along dim 0. The
+        row bytes are contiguous, so this seek-reads only ``len(rows)`` row
+        ranges straight from the file -- no mmap of the whole checkpoint,
+        no full-tensor staging. Same bytes and dtype as ``get(key)[rows]``;
+        short reads fail loud (a truncated file must not read as zeros).
+        This is the primitive the magi2 expert tier addresses with: expert
+        id IS the row index, so a router hit costs one row read, not a
+        tensor read."""
+        meta = self._cached_header()[key]
+        dtype = _SFT_DTYPES[meta["dtype"]]
+        shape = meta["shape"]
+        if not shape:
+            raise ValueError(f"get_rows: {key} is a scalar, has no rows")
+        n_rows = shape[0]
+        if isinstance(rows, slice):
+            idx = list(range(*rows.indices(n_rows)))
+        else:
+            idx = [int(r) if int(r) >= 0 else int(r) + n_rows for r in rows]
+        for r in idx:
+            if not 0 <= r < n_rows:
+                raise IndexError(
+                    f"get_rows: {key} row {r} out of range [0, {n_rows})")
+        row_elems = 1
+        for d in shape[1:]:
+            row_elems *= d
+        row_bytes = row_elems * torch.tensor([], dtype=dtype).element_size()
+        base = self._data_start + meta["data_offsets"][0]
+        out = torch.empty(len(idx), *shape[1:], dtype=dtype)
+        if idx:
+            with open(self.file_path, "rb") as f:
+                for i, r in enumerate(idx):
+                    f.seek(base + r * row_bytes)
+                    raw = f.read(row_bytes)
+                    if len(raw) != row_bytes:
+                        raise OSError(
+                            f"get_rows: {key} row {r}: short read "
+                            f"({len(raw)}/{row_bytes} bytes)")
+                    out[i] = torch.frombuffer(bytearray(raw), dtype=dtype).reshape(
+                        shape[1:])
+        if device is not None:
+            out = out.to(self._canon(device))
+        return out
+
     def materialize(self, device, *, allow_cpu: bool = False) -> dict:
         """Read the whole file with every tensor on ``device``.
 
