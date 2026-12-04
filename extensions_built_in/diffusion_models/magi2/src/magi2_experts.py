@@ -9,12 +9,17 @@ leading-dimension row index of every ``moe_mlp.W_*`` tensor (a shared
 ``E = num_heads * num_experts = 3072`` row space per MoE layer), so a router
 hit is one ``get_rows`` read -- not a whole-tensor load.
 
-Addressing is pure byte arithmetic on the safetensors header (``expert_start
-= data_offset + e * row_stride``), the same shape the owner's llama.cpp
-strata tier uses in production; the read primitive is
-``WeightSource.get_rows`` (seek reads of contiguous row ranges, no whole-file
-mmap, short reads fail loud). This is deliberately quant-agnostic: the bytes
-are opaque to the tier -- codes/scales are interpreted only by the T3 kernel.
+Addressing is pure byte arithmetic on the safetensors header: each of the
+nine packed tensors per MoE layer is a separate region, and expert row r of
+tensor T sits at ``header[T].data_start + r * row_bytes`` -- nine disjoint
+ranges per expert. This follows the llama.cpp tree's GGUF-side per-tensor
+stride scheme (``forktools/expert_map.cpp``), NOT strata's canonical pack,
+which coalesces gate|up|down+scales into one contiguous per-expert blob;
+our checkpoint layout has no such packing and this tier does not pretend
+there is one. The read primitive is ``WeightSource.get_rows`` (seek reads
+of contiguous row ranges, no whole-file mmap, short reads fail loud). This
+is deliberately quant-agnostic: the bytes are opaque to the tier -- codes/
+scales are interpreted only by the T3 kernel.
 
 Residency policy (which experts to keep on GPU, the never-evict floor,
 decayed-usage swap) is NOT here -- that is the spec's residency-manager
@@ -128,12 +133,16 @@ class Magi2ExpertSource:
         """Loud refusal when a whole-model RESIDENT load cannot fit the
         detected card. Uses only runtime-reported total memory (no hardcoded
         machine capacity). Offload mode always fits (static resident +
-        experts on disk), so it is not gated here."""
+        experts on disk), so it is not gated here; neither is a non-CUDA
+        device -- the fit question is about VRAM, and there is none."""
         if not want_resident:
             return
-        total_bytes, _ = torch.cuda.mem_get_info(device)
-        cap = torch.cuda.get_device_properties(device).total_memory
-        need = self._expert_bytes + self._static_bytes
+        dev = torch.device(device)
+        if dev.type != "cuda" or not torch.cuda.is_available():
+            return
+        total_bytes, _ = torch.cuda.mem_get_info(dev)
+        cap = torch.cuda.get_device_properties(dev).total_memory
+        need = self.expert_bytes + self.static_bytes
         # leave headroom for activations/optimizer: this gate is only about
         # the WEIGHTS fitting at all; anything tighter is a live-run OOM.
         if need > cap:

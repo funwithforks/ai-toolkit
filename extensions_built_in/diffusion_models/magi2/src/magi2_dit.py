@@ -54,6 +54,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from toolkit.models.v2._mixin import OstrisModelMixin
+
 _CPU = torch.device("cpu")
 
 
@@ -1301,6 +1303,9 @@ class CoreMultiHeadMoE(nn.Module):
             torch.zeros(self.flatten_num_experts, dtype=torch.float32),
         )
         self.experts_detached = False
+        # set by the holder when the tier is active; None in resident mode
+        # (consumers must fail loud on None, never assume disk access)
+        self.expert_source = None
 
     # -- expert storage lifecycle (producer primitives, kept for the
     #    residency tiers: storage-free keeps Parameter objects and any
@@ -1314,9 +1319,17 @@ class CoreMultiHeadMoE(nn.Module):
             ]
         return tensors
 
+    def _require_attached(self, op: str) -> None:
+        if getattr(self, "experts_detached", False):
+            raise RuntimeError(
+                f"magi2: {op} needs attached expert tensors; this tier is "
+                "detached (offload mode). Fetch rows via self.expert_source."
+            )
+
     @torch.no_grad()
     def release_expert_storage_(self) -> int:
         """Free the GPU memory behind the expert weights, keeping the tensors."""
+        self._require_attached("release_expert_storage_")
         freed = 0
         for tensor in self._expert_storage_tensors():
             storage = tensor.untyped_storage()
@@ -2032,11 +2045,19 @@ MAGI2_PREVIEW_ARCH = {
 }
 
 
-class Magi2Transformer(nn.Module):
+class Magi2Transformer(nn.Module, OstrisModelMixin):
     """The 40-layer video+audio DiT, state_dict keys mirroring the comfy
     device-layout checkpoint exactly (block.layers.*, pre_adapter.*,
     post_adapter.*). Non-persistent expert bscale/scale buffers appear in
-    the file too -- the fork's loader assigns them explicitly (T2)."""
+    the file too -- the fork's loader assigns them explicitly (T2).
+
+    Mixed bf16/fp32/uint8 precision is the trained state (same policy as
+    H3's transformer): ``aitk_cast_on_load=False`` and the holder sets
+    ``aitk_is_quantized`` so ``aitk_post_load`` keeps everything as shipped
+    and only places the module."""
+
+    aitk_cast_on_load = False
+
     def __init__(self, model_config: ArchConfig) -> None:
         super().__init__()
         if not model_config.mhc_config.enable:

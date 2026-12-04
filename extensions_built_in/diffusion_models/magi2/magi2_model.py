@@ -8,9 +8,13 @@ cache namespace; clip audio encodes through the second identity
 release's Qwen3.5-27B tower (64 layers, hidden 5120) loaded as a
 62-layer truncated stack -- ``hidden_states[-3]`` of the producer is the
 output of layer 62, taken pre-final-norm -- from the local-only nvfp4
-comfy repack, attached as shipped (no quantization code runs). Transformer
-loading is not implemented: a job runs with ``train.phases: [1]`` or
-``[1, 2]`` until phase 3 lands, and reaching its stub refuses loudly.
+comfy repack, attached as shipped (no quantization code runs). The
+transformer is the 40-layer MoE DiT (T1-vendored arch, T2 loader): the
+~9.95 GiB static portion streams as-shipped onto the compute device
+first, and the 56.95 GiB packed-nvfp4 expert tier is either resident
+(workstation) or row-addressed from disk via ``src/magi2_experts.py``
+(model_kwargs ``expert_offload``, the 32 GB desktop); a resident load
+that cannot fit the detected card refuses loud with the byte math.
 
 The TE weights are a named exception to the comfy-door rule (owner ruling
 2026-12-03): the nvfp4 repack of this 27B tower is hosted by no repo (it
@@ -432,6 +436,10 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         from toolkit.util.weight_source import WeightSource
 
         ref = f"{self._DIT_REPO}/{self._DIT_FILE}"
+        self.print_and_status_update(
+            f"magi2: resolving transformer weights via {ref}; first use "
+            "downloads the ~67 GB comfy repack into MODELS_PATH/diffusion_"
+            "models through the configured mirror")
         ws = WeightSource.resolve(ref, "diffusion_models",
                                   token=os.getenv("HF_TOKEN"))
         return ws.file_path
@@ -508,8 +516,13 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 m._buffers[leaf] = tensor
 
         resident_experts = 0
-        for dotted, t in list(transformer.named_parameters()) + \
-                list(transformer.named_buffers(include_non_persistent=True)):
+        # static-first (owner ruling 2026-12-04): every non-expert tensor is
+        # faulted and assigned before the first expert byte is read, so the
+        # resident mode reaches "model runnable minus experts" earliest and
+        # the offload mode never touches the tier at all
+        named_all = list(transformer.named_parameters()) + \
+            list(transformer.named_buffers())
+        for dotted, t in sorted(named_all, key=lambda nt: is_expert_key(nt[0])):
             if dotted in consumed:
                 continue
             if dotted not in file_keys:
@@ -553,7 +566,7 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 f"e.g. {sorted(leftover)[:5]}")
         still_meta = [n for n, p in transformer.named_parameters()
                       if p is not None and p.device.type == "meta"] + \
-            [n for n, b in transformer.named_buffers(include_non_persistent=True)
+            [n for n, b in transformer.named_buffers()
              if b is not None and b.device.type == "meta"]
         if still_meta:
             raise RuntimeError(
@@ -562,11 +575,13 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         return transformer
 
     def _transformer_pre_post_load(self, transformer):
-        # the expert tier is nvfp4 as trained and the router biases are EMA
-        # state: nothing here is requantizable, and the mixed
-        # bf16/fp32/uint8 precision is deliberate. aitk_post_load keeps the
-        # shipped state with its print, the same channel the TE loader uses.
-        transformer.aitk_is_quantized = True
+        # placement runs with no quantize request possible: config quantize is
+        # refused in _load_transformer, so aitk_post_load reaches plain
+        # device placement with no dtype cast (the shipped bf16/fp32/uint8
+        # mix is untouched). No aitk_is_quantized marker: this model carries
+        # no OstrisLinear modules, and claiming "pre-quantized" with an empty
+        # backend set would print a half-truth.
+        pass
 
     @classmethod
     def get_train_scheduler(cls):
