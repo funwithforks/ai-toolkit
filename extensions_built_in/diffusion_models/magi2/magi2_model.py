@@ -1,13 +1,28 @@
-"""MAGI-2 phase-1 holder: video+audio flow-matching model on the fork's
+"""MAGI-2 phase-1/2 holder: video+audio flow-matching model on the fork's
 phased-loading contract.
 
 Video latents resolve through the registry's existing ``wan_2.2_vae`` id
 (the 48-channel Wan2.2 TI2V vae) so every model declaring it shares one
 cache namespace; clip audio encodes through the second identity
-(``audio_vae_id``) into the clip-tied sidecar. Transformer and text-encoder
-loads are not implemented: a job runs with ``train.phases: [1]`` (later
-``[1, 2]``) until those phases land, and reaching their stubs refuses loudly.
+(``audio_vae_id``) into the clip-tied sidecar. The text encoder is the
+release's Qwen3.5-27B tower (64 layers, hidden 5120) loaded as a
+62-layer truncated stack -- ``hidden_states[-3]`` of the producer is the
+output of layer 62, taken pre-final-norm -- from the local-only nvfp4
+comfy repack, attached as shipped (no quantization code runs). Transformer
+loading is not implemented: a job runs with ``train.phases: [1]`` or
+``[1, 2]`` until phase 3 lands, and reaching its stub refuses loudly.
+
+The TE weights are a named exception to the comfy-door rule (owner ruling
+2026-12-03): the nvfp4 repack of this 27B tower is hosted by no repo (it
+predates nvfp4 popularity and is regenerable with
+``scripts/repack_qwen35_nvfp4_comfy.py`` from the ``Qwen3.5-27B-NVFP4``
+source), so it resolves as ``MODELS_PATH/text_encoders/<file>`` directly
+and the config/tokenizer as ``MODELS_PATH/text_encoder/``. A missing file
+fails loud with the regeneration command, never a silent hub download of
+something else.
 """
+
+import os
 
 import torch
 
@@ -15,6 +30,30 @@ from toolkit.models.base_model import BaseModel
 from toolkit.models.phased_load import PhasedLoadMixin
 
 from .src import packing
+from .src.magi2_caption import normalize_prompt
+
+# CJK isolation pre-tokenizer, the release trainer's exact ranges
+# (vendor qwen35.py:237-246): these codepoints split as single characters
+# before the stock pre-tokenizer runs.
+_CJK_RANGES = [
+    (0x1100, 0x11FF),      # Hangul Jamo
+    (0x2E80, 0xA4CF),      # CJK radicals / symbols / main ideographs / Yi
+    (0xA840, 0xD7AF),      # Hangul Syllables + others
+    (0xF900, 0xFAFF),      # CJK Compatibility Ideographs
+    (0xFE30, 0xFE4F),      # CJK Compatibility Forms
+    (0xFF65, 0xFFDC),      # Halfwidth Katakana
+    (0x20000, 0x2FFFF),    # CJK Extension planes
+]
+
+
+def _cjk_pattern() -> str:
+    parts = []
+    for start, end in _CJK_RANGES:
+        parts.append(f"{chr(start)}-{chr(end)}")
+    return "([" + "".join(parts) + "])"
+
+
+_CJK_PRETOKENIZER_PATTERN = _cjk_pattern()
 
 
 class Magi2Model(PhasedLoadMixin, BaseModel):
@@ -121,16 +160,263 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         ]
         return torch.stack(padded).to(self.device_torch)
 
-    # -- phases 2/3 (not implemented) ----------------------------------------
+    # -- text encoder (phase 2) ----------------------------------------------
+
+    # local-only nvfp4 comfy repack (see module docstring exception)
+    _TE_WEIGHTS_FILE = "qwen35_27b_nvfp4_comfy.safetensors"
+    _TE_CONFIG_DIR = "text_encoder"
+    # producer reads hidden_states[-3] of the 64-layer stack: the output of
+    # layer 62, before the final norm. Truncating the stack and Identity-ing
+    # the norm makes last_hidden_state that exact tensor.
+    TE_KEEP_LAYERS = 62
+    TE_TRIMMED_LAYERS = 2   # layers 62 and 63 of the shipped 64 are not built
+    # tokenizer hard cap (producer; documented in CAPTIONS.md)
+    TE_MAX_TEXT_LENGTH = 7000
+    TE_SPACE_VERSION = "magi2-v1-l62-7000-md-cjk1"
+
+    @property
+    def text_embedding_space_version(self):
+        # arch + layer pick + truncation + caption normalization + CJK wrap;
+        # any change re-keys every caption and fixed-prompt cache
+        return self.TE_SPACE_VERSION
+
+    def _resolve_te_files(self):
+        from toolkit.paths import MODELS_PATH
+
+        weights = os.path.join(MODELS_PATH, "text_encoders", self._TE_WEIGHTS_FILE)
+        config_dir = os.path.join(MODELS_PATH, self._TE_CONFIG_DIR)
+        if not os.path.isfile(weights):
+            raise FileNotFoundError(
+                f"magi2: text encoder weights not found at {weights}. This "
+                "nvfp4 repack is held locally by design; regenerate it with "
+                "scripts/repack_qwen35_nvfp4_comfy.py from the "
+                "Qwen3.5-27B-NVFP4 source checkpoint"
+            )
+        if not os.path.isdir(config_dir):
+            raise FileNotFoundError(
+                f"magi2: text encoder config/tokenizer root not found at "
+                f"{config_dir} (release text_encoder/ folder under MODELS_PATH)"
+            )
+        return weights, config_dir
 
     def _load_text_encoder(self):
-        raise NotImplementedError(
-            "MAGI-2 text encoder loading is not implemented; run with "
-            "train.phases: [1] until phase 2 lands"
+        if getattr(self.model_config, "quantize_te", False):
+            raise ValueError(
+                "magi2: the text encoder ships as nvfp4 and loads as-shipped; "
+                "quantize_te has no batched source to requantize from"
+            )
+        from accelerate import init_empty_weights
+        from tokenizers import Regex, pre_tokenizers
+        from transformers import AutoConfig, AutoTokenizer
+
+        from toolkit.models.v2.text_encoders.qwen35 import (
+            Qwen35TextOnlyEncoder,
         )
+        from toolkit.util.comfy_quant_import import import_comfy_quantized_layers
+        from toolkit.util.ostris_quant import OstrisLinear
+        from toolkit.util.weight_source import WeightSource
+
+        weights, config_dir = self._resolve_te_files()
+        self.print_and_status_update(f"Loading MAGI-2 text encoder from {weights}")
+
+        config = AutoConfig.from_pretrained(config_dir)
+        text_config = getattr(config, "text_config", config)
+        if text_config.model_type != "qwen3_5_text":
+            raise ValueError(
+                f"magi2: expected a qwen3_5_text tower, got "
+                f"{text_config.model_type!r} from {config_dir}"
+            )
+        with init_empty_weights():
+            text_encoder = Qwen35TextOnlyEncoder(text_config)
+        if len(text_encoder.layers) != self.TE_KEEP_LAYERS + self.TE_TRIMMED_LAYERS:
+            raise ValueError(
+                f"magi2: producer layer pick (output of layer "
+                f"{self.TE_KEEP_LAYERS}) assumes a 64-layer stack, the "
+                f"config declares {len(text_encoder.layers)}"
+            )
+        # truncate BEFORE the assign: the trimmed layers' keys are skipped
+        text_encoder.layers = torch.nn.ModuleList(
+            list(text_encoder.layers[: self.TE_KEEP_LAYERS])
+        )
+        text_encoder.norm = torch.nn.Identity()
+
+        # as-shipped streaming: file straight onto the te device (no cpu
+        # copy of a 16 GB file), quantized modules attached per marker group
+        te_dev = torch.device(self.te_device_torch)
+        if te_dev.type == "cuda" and te_dev.index is None:
+            te_dev = torch.device("cuda", torch.cuda.current_device())
+        state = WeightSource.open(weights).materialize(te_dev)
+        all_keys = list(state.keys())
+        trimmed_keys = [
+            k for k in all_keys
+            if f".layers.{self.TE_KEEP_LAYERS}." in k
+            or f".layers.{self.TE_KEEP_LAYERS + 1}." in k
+            or k == "model.language_model.norm.weight"
+        ]
+        for k in trimmed_keys:
+            state.pop(k)
+
+        def key_map(prefix: str) -> str:
+            if prefix.startswith("model.language_model."):
+                return prefix[len("model.language_model."):]
+            return prefix
+
+        num_quantized = 0
+        unexpected_keys: list = []
+        marker_prefixes = [
+            k[: -len(".comfy_quant")]
+            for k in all_keys
+            if k.endswith(".comfy_quant")
+        ]
+        leftover = {}
+        for prefix in marker_prefixes:
+            if any(prefix.startswith(f"model.language_model.layers.{i}.")
+                   for i in range(self.TE_KEEP_LAYERS,
+                                  self.TE_KEEP_LAYERS + self.TE_TRIMMED_LAYERS)):
+                continue
+            group = {
+                k: state.pop(k)
+                for k in all_keys
+                if k == f"{prefix}.comfy_quant" or k.startswith(f"{prefix}.")
+            }
+            rest, n = import_comfy_quantized_layers(
+                text_encoder,
+                group,
+                orig_dtype=self.te_torch_dtype,
+                key_map=key_map,
+            )
+            num_quantized += n
+            leftover.update(rest)
+        for name, tensor in leftover.items():
+            res = text_encoder.load_state_dict(
+                {key_map(name): tensor}, assign=True, strict=False
+            )
+            unexpected_keys += list(res.unexpected_keys)
+        for k in all_keys:
+            if k not in state:
+                continue
+            tensor = state.pop(k)
+            res = text_encoder.load_state_dict(
+                {key_map(k): tensor}, assign=True, strict=False
+            )
+            unexpected_keys += list(res.unexpected_keys)
+        del state, leftover
+        self.print_and_status_update(
+            f" - attached {num_quantized} pre-quantized nvfp4 layers "
+            f"({len(trimmed_keys)} keys of the trimmed top "
+            f"{self.TE_TRIMMED_LAYERS} layers dropped)"
+        )
+
+        quantized_keys = set()
+        for name, m in text_encoder.named_modules():
+            if isinstance(m, OstrisLinear):
+                quantized_keys.add(f"{name}.weight")
+        still_meta = [
+            name
+            for name, p in text_encoder.named_parameters()
+            if p.device.type == "meta"
+        ] + [
+            name
+            for name, b in text_encoder.named_buffers()
+            if b is not None and b.device.type == "meta"
+        ]
+        bad_missing = [k for k in still_meta if k not in quantized_keys]
+        if bad_missing or unexpected_keys:
+            raise ValueError(
+                f"magi2 text encoder load mismatch: missing {bad_missing[:8]}, "
+                f"unexpected {unexpected_keys[:8]}"
+            )
+        # parameters are already resident (per-key assign); this relocates the
+        # computed non-persistent buffers (rotary inv_freq) that init_empty_
+        # weights left on cpu
+        text_encoder.to(te_dev)
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            config_dir, padding_side="right"
+        )
+        # the release trainer's CJK isolation wrap, injected after load
+        cjk_split = pre_tokenizers.Split(
+            pattern=Regex(_CJK_PRETOKENIZER_PATTERN),
+            behavior="isolated",
+        )
+        original_pre_tokenizer = tokenizer.backend_tokenizer.pre_tokenizer
+        tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [cjk_split, original_pre_tokenizer]
+        )
+        return tokenizer, text_encoder, {}
+
+    def _text_encoder_pre_post_load(self, text_encoder):
+        from toolkit.util.ostris_quant import OstrisLinear
+
+        if any(isinstance(m, OstrisLinear) for m in text_encoder.modules()):
+            # already nvfp4 as shipped; aitk_post_load keeps the mixed backends
+            text_encoder.aitk_is_quantized = True
+
+    @torch.no_grad()
+    def get_prompt_embeds(self, prompt, control_images=None):
+        """prompt(s) -> AdvancedPromptEmbeds(text_embeds=[rows, 5120] bf16 per
+        prompt). The producer's encode() path, one prompt at a time so no
+        padding row ever exists: JSON caption -> compact markdown
+        (CAPTIONS.md), tokenize (right padding side, truncation at
+        TE_MAX_TEXT_LENGTH, no chat template), forward the 62-layer truncated
+        tower with the tokenizer's own attention mask, take last_hidden_state
+        (== producer hidden_states[-3]). An empty caption is the true
+        zero-length unconditional of the trainer's CFG dropout, not a
+        tokenized empty string. What is returned is what the caches store:
+        bf16, the encoder's shipped precision, unrounded."""
+        from toolkit.advanced_prompt_embeds import AdvancedPromptEmbeds
+
+        if control_images is not None:
+            raise NotImplementedError(
+                "magi2: text conditioning only; control images are not "
+                "supported on this path"
+            )
+        if isinstance(prompt, str):
+            prompt = [prompt]
+        elif prompt is None or (
+            isinstance(prompt, (list, tuple)) and len(prompt) == 0
+        ):
+            prompt = [""]
+        if self.text_encoder.device == torch.device("cpu"):
+            self.text_encoder.to(self.device_torch)
+        self.text_encoder.eval()
+
+        hidden = self.text_encoder.config.hidden_size
+        embeds = []
+        for one in prompt:
+            text = normalize_prompt(one)
+            if not text.strip():
+                # producer CFG dropout convention: zeros(0, 5120), len 0
+                embeds.append(
+                    torch.zeros(0, hidden, dtype=torch.bfloat16,
+                                device=self.device_torch)
+                )
+                continue
+            inputs = self.tokenizer(
+                [text],
+                return_tensors="pt",
+                padding="longest",
+                max_length=self.TE_MAX_TEXT_LENGTH,
+                truncation=True,
+            ).to(self.device_torch)
+            outputs = self.text_encoder(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                output_hidden_states=False,
+                return_dict=True,
+            )
+            rows = outputs.last_hidden_state[0]
+            if rows.shape[-1] != hidden:
+                raise RuntimeError(
+                    f"magi2: unexpected embed width {tuple(rows.shape)}"
+                )
+            embeds.append(rows.to(torch.bfloat16))
+        return AdvancedPromptEmbeds(text_embeds=embeds)
+
+    # -- phase 3 (not implemented) --------------------------------------------
 
     def _load_transformer(self):
         raise NotImplementedError(
             "MAGI-2 transformer loading is not implemented; run with "
-            "train.phases: [1] (at most [1, 2]) until phase 3 lands"
+            "train.phases: [1] or [1, 2] until phase 3 lands"
         )
