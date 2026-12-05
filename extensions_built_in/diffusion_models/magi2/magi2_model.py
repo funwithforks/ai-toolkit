@@ -16,9 +16,9 @@ first, and the 56.95 GiB packed-nvfp4 expert tier is either resident
 (model_kwargs ``expert_offload``, the 32 GB desktop); a resident load
 that cannot fit the detected card refuses loud with the byte math.
 
-The TE weights are a named exception to the comfy-door rule (owner ruling
-2026-12-03): the nvfp4 repack of this 27B tower is hosted by no repo (it
-predates nvfp4 popularity and is regenerable with
+The TE weights are a named exception to the comfy-door rule: the nvfp4
+repack of this 27B tower is hosted by no repo (it predates nvfp4
+popularity and is regenerable with
 ``scripts/repack_qwen35_nvfp4_comfy.py`` from the ``Qwen3.5-27B-NVFP4``
 source), so it resolves as ``MODELS_PATH/text_encoders/<file>`` directly
 and the config/tokenizer as ``MODELS_PATH/text_encoder/``. A missing file
@@ -82,6 +82,10 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         )
         self.is_flow_matching = True
         self.is_transformer = True
+        # the LoRA container whitelist (lora_special.py walks named_modules and
+        # matches class names); the H3 pattern -- without this, create LoRA
+        # for U-Net finds zero modules
+        self.target_lora_modules = ["Magi2Transformer"]
         self.audio_vae = None
 
     # -- dataset geometry ----------------------------------------------------
@@ -249,7 +253,7 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         te_dev = torch.device(self.te_device_torch)
         if te_dev.type == "cuda" and te_dev.index is None:
             te_dev = torch.device("cuda", torch.cuda.current_device())
-        state = WeightSource.open(weights).materialize(te_dev)
+        state = WeightSource.open(weights, pread=True).materialize(te_dev)
         all_keys = list(state.keys())
         trimmed_keys = [
             k for k in all_keys
@@ -441,11 +445,12 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             "downloads the ~67 GB comfy repack into MODELS_PATH/diffusion_"
             "models through the configured mirror")
         ws = WeightSource.resolve(ref, "diffusion_models",
-                                  token=os.getenv("HF_TOKEN"))
+                                  token=os.getenv("HF_TOKEN"),
+                                  pread=True)
         return ws.file_path
 
     def _load_transformer(self):
-        """As-shipped stream, static-first (owner ruling 2026-12-04).
+        """As-shipped stream, static-first.
 
         Every non-expert tensor (attention, shared experts, router gate and
         biases, MHC, norms, adapters -- ~9.95 GiB) streams file->GPU one key
@@ -516,10 +521,10 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 m._buffers[leaf] = tensor
 
         resident_experts = 0
-        # static-first (owner ruling 2026-12-04): every non-expert tensor is
-        # faulted and assigned before the first expert byte is read, so the
-        # resident mode reaches "model runnable minus experts" earliest and
-        # the offload mode never touches the tier at all
+        # static-first: every non-expert tensor is faulted and assigned
+        # before the first expert byte is read, so the resident mode reaches
+        # "model runnable minus experts" earliest and the offload mode never
+        # touches the tier at all
         named_all = list(transformer.named_parameters()) + \
             list(transformer.named_buffers())
         for dotted, t in sorted(named_all, key=lambda nt: is_expert_key(nt[0])):

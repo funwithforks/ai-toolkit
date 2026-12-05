@@ -17,8 +17,20 @@ Real run.py passes over a tool-owned dataset (phases [1] by default;
   caption embeds and fixed-prompt store through the same identity layer.
 
 A clip with no audio track is removed by the pass with a printed line
-(audio_no_track marker) and simply has no sidecar in the manifest -- the
-owner's drop policy, not a failure.
+(audio_no_track marker) and simply has no sidecar in the manifest -- a
+by-design drop, not a failure.
+
+Phase-3 load arm (train.phases [3], steps 0, sample off, model_kwargs
+expert_offload): grades the offload-mode transformer load. The run-side
+evidence is the holder's own prints (magi2_dit_resolve / magi2_dit_load /
+magi2_dit_offload markers, required via submit expect) plus the kit mem
+watcher (gpu_peak_mib / rss_peak_mib); the post-run readback opens the
+resolved file in a fresh process and byte-grades 24 random expert rows
+(8 MoE layers x 3 rows, seed 42) through get_rows against the
+WeightSource.get(key)[rows] reference in list and slice forms, timing the
+cold single-row faults before the cache-warming reference read -- the
+measured baseline for the tier's 9-range 540 KiB geometry. The grader
+never downloads: no file under MODELS_PATH is an issue naming the path.
 """
 
 import json
@@ -43,6 +55,16 @@ _MARKERS = {
     "audio_removed": r"Removed (?P<n>\d+) files from the dataset with no or unusable clip audio",
     # -- phase-2 text encoder (holder loader; skips/plan are TRAINER_MARKERS) --
     "magi2_te_load": r"Loading MAGI-2 text encoder from (?P<path>\S+)",
+    # -- phase-3 transformer load (holder _load_transformer prints) --
+    "magi2_dit_resolve": r"magi2: resolving transformer weights via (?P<ref>\S+)",
+    "magi2_dit_load": r"Loading MAGI-2 transformer from (?P<path>\S+)",
+    "magi2_dit_offload":
+        r"transformer static resident: (?P<tensors>\d+) tensors "
+        r"(?P<gib>[\d.]+) GiB; expert tier addressed from disk: "
+        r"(?P<moe_layers>\d+) MoE layers, (?P<tier_tensors>\d+) tensors "
+        r"(?P<tier_gib>[\d.]+) GiB row-fetchable",
+    "magi2_dit_resident":
+        r"transformer resident: (?P<tensors>\d+) tensors (?P<gib>[\d.]+) GiB",
     # presence of either of these is a FAIL
     "audio_err": r"Error caching audio latents (?P<file>\S+): (?P<err>.+)",
     "window_stale": r"video cache predates the audio sidecar pass",
@@ -72,6 +94,19 @@ _METRICS = {
     "cache_stale": "unclaimed files in _latent_cache (other models/eras, not graded)",
     "te_fixed": "fixed-prompt store entries (unconditional/blank) present",
     "issues": "manifest entries that failed validation",
+    # -- phase-3 load arm (steps:0 phases:[3]; artifacts/magi2_experts.json) --
+    "dit_static_gib": "static split per the real header (GiB; the run's own "
+                      "load print is graded by the magi2_dit_offload marker)",
+    "dit_tier_gib": "expert tier split per the real header (GiB)",
+    "dit_tier_keys": "expert tier key count (36 MoE layers x 9 tensors = 324)",
+    "readback_experts": "random experts byte-graded vs WeightSource.get(key)[rows]",
+    "readback_tensors": "expert tensors compared on real bytes",
+    "readback_mismatch": "byte-equality failures (must be 0)",
+    "row_fault_ms_p50": "median cold single-row get_rows read (ms)",
+    "row_fault_ms_max": "worst cold single-row get_rows read (ms)",
+    "expert_fault_ms_p50": "median cold 9-range whole-expert fault (ms)",
+    "gpu_peak_mib": "peak GPU memory during the run (kit mem watcher)",
+    "rss_peak_mib": "peak host RSS of the run's process group (kit mem watcher)",
 }
 
 
@@ -114,6 +149,156 @@ def _model_and_datasets(cfg_path):
         batch_size=int(train.get("batch_size", 1)),
         sd=model, defer_caching=True)
     return model, datasets, train, phases
+
+
+def _readback_experts(paths, summary):
+    """Phase-3 load-arm grade on real bytes: random expert rows fetched
+    through the tier's get_rows path must equal WeightSource.get(key)[rows]
+    (list and slice forms), and the cold row faults are timed to produce
+    the measured single-read baseline for the 9-range 540 KiB geometry.
+
+    Phase order is load-bearing: every timed single-row fault runs first,
+    after posix_fadvise(DONTNEED) evicted its exact byte ranges (true cold,
+    not cache luck); only then do the reference reads run, untimed, because
+    each pulls the whole tensor through the page cache and would silently
+    warm every later "disk" measurement -- warm latency must never be
+    recorded as a cold baseline. Selection is seeded (42) so the grade is
+    reproducible across runs.
+
+    The grader never downloads: it checks the resolver's two local
+    MODELS_PATH candidates directly; a miss is an issue naming the path."""
+    import random
+    import time
+
+    from extensions_built_in.diffusion_models.magi2.magi2_model import Magi2Model
+    from extensions_built_in.diffusion_models.magi2.src.magi2_experts import (
+        _EXPERT_BASES,
+        _EXPERT_SUFFIXES,
+        Magi2ExpertSource,
+    )
+    from toolkit.paths import MODELS_PATH
+
+    # candidate layouts under MODELS_PATH: the resolver's two local probes
+    # (rel path, bare filename) AND the download landing spot -- resolve()
+    # streams into local_dir=MODELS_PATH/<category>, so a file that arrived
+    # by download lives under "diffusion_models/" ahead of the rel path.
+    rel = Magi2Model._DIT_FILE
+    candidates = [os.path.join(MODELS_PATH, rel),
+                  os.path.join(MODELS_PATH, "diffusion_models", rel),
+                  os.path.join(MODELS_PATH, rel.rsplit("/", 1)[-1])]
+    dit = next((c for c in candidates if os.path.isfile(c)), None)
+    if dit is None:
+        summary["issues"].append(
+            "expert readback: DiT absent under MODELS_PATH "
+            f"({candidates[0]}); the load run never completed the download")
+        return
+    src = Magi2ExpertSource(dit)
+    if len(src.expert_keys()) != 324:
+        summary["issues"].append(
+            f"expert tier key count {len(src.expert_keys())} != 324 "
+            "(36 MoE layers x 9 packed tensors)")
+    # byte split measured from the released file's safetensors header
+    for name, got, want in (("experts", src.expert_bytes, 56.95),
+                            ("static", src.static_bytes, 9.95)):
+        if abs(got / 2**30 - want) > 0.15:
+            summary["issues"].append(
+                f"{name} split {got / 2**30:.2f} GiB deviates from the "
+                f"header-forensic {want:.2f} GiB by more than 0.15")
+
+    rng = random.Random(42)
+    ws = src._ws
+
+    def _row_ranges(key, row_list):
+        """The file byte ranges a get_rows call reads, for cache eviction."""
+        meta = ws.tensor_meta(key)
+        row_elems = 1
+        for d in meta.shape[1:]:
+            row_elems *= d
+        row_bytes = row_elems * ws.element_size(key)
+        base = ws.data_start + meta.data_offsets[0]
+        return [(base + r * row_bytes, row_bytes) for r in row_list]
+
+    def _evict(ranges):
+        """posix_fadvise(DONTNEED) the exact ranges: the baseline must be a
+        true cold read, not whatever the page cache happens to hold. This is
+        also why the reference reads run only after all timing."""
+        import posix
+        fd = os.open(dit, os.O_RDONLY)
+        try:
+            for off, ln in ranges:
+                os.posix_fadvise(fd, off, ln, posix.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+    row_ms, expert_ms = [], []
+    checked = mism = 0
+    for layer in rng.sample(range(2, 38), 8):
+        prefix = f"block.layers.{layer}.mlp.moe_mlp"
+        rows = rng.sample(range(3072), 3)
+        keys = [f"{prefix}.{base}{suf}"
+                for base in _EXPERT_BASES for suf in _EXPERT_SUFFIXES]
+        _evict([rg for k in keys for e in rows
+                for rg in _row_ranges(k, [e])])
+        # phase 1 (timed): the tier's unit of residency -- nine cold
+        # single-row faults per expert, all before any whole-tensor read
+        faulted = {}
+        for e in rows:
+            t_expert = time.perf_counter()
+            for key in keys:
+                t1 = time.perf_counter()
+                faulted[(key, e)] = ws.get_rows(key, [e], "cpu")
+                row_ms.append((time.perf_counter() - t1) * 1e3)
+            expert_ms.append((time.perf_counter() - t_expert) * 1e3)
+        # phase 2 (untimed): the reference reads -- these warm pages, so
+        # they may only run once the cold baseline is fully recorded
+        for key in keys:
+            ref = ws.get(key, "cpu")
+            for e in rows:
+                checked += 1
+                got = faulted[(key, e)]
+                want = ref[e:e + 1]
+                if (got.shape != want.shape or got.dtype != want.dtype
+                        or not torch.equal(got, want)):
+                    mism += 1
+                    summary["issues"].append(
+                        f"byte mismatch: {key} row={e}")
+            # multi-row list and slice forms (byte-grade, not the timed unit)
+            checked += 2
+            got3 = ws.get_rows(key, rows, "cpu")
+            if (got3.shape != ref[rows].shape
+                    or not torch.equal(got3, ref[rows])):
+                mism += 1
+                summary["issues"].append(
+                    f"byte mismatch (list form): {key} rows={rows}")
+            sl = slice(rows[0], rows[0] + 2)
+            got2 = ws.get_rows(key, sl, "cpu")
+            if not torch.equal(got2, ref[sl]):
+                mism += 1
+                summary["issues"].append(f"slice-form mismatch: {key}")
+        faulted.clear()
+    experts = 24  # 8 layers x 3 rows, the units the tier faults wholesale
+
+    def _pct(vals, f):
+        if not vals:
+            return None
+        s = sorted(vals)
+        return round(s[min(len(s) - 1, int(f * len(s)))], 3)
+
+    out = {
+        "file": dit,
+        "dit_static_gib": round(src.static_bytes / 2**30, 2),
+        "dit_tier_gib": round(src.expert_bytes / 2**30, 2),
+        "dit_tier_keys": len(src.expert_keys()),
+        "readback_experts": experts,
+        "readback_tensors": checked,
+        "readback_mismatch": mism,
+        "row_fault_ms_p50": _pct(row_ms, 0.5),
+        "row_fault_ms_max": round(max(row_ms), 3) if row_ms else None,
+        "expert_fault_ms_p50": _pct(expert_ms, 0.5),
+    }
+    with open(os.path.join(paths.artifacts, "magi2_experts.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    summary.update(out)
 
 
 def _readback(paths, params, cfg_path, job_dir):
@@ -284,6 +469,9 @@ def _readback(paths, params, cfg_path, job_dir):
             else:
                 summary["issues"].append(f"fixed embed missing: {kind}")
 
+    if 3 in phases:
+        _readback_experts(paths, summary)
+
     out = os.path.join(paths.artifacts, "magi2_cache.json")
     os.makedirs(paths.artifacts, exist_ok=True)
     summary["latent_dtypes"] = sorted(summary["latent_dtypes"])
@@ -322,7 +510,11 @@ def _parse(paths: RunPaths, params):
     for k in ("clips", "items", "videos_cached", "sidecars", "pairs",
               "latent_ch48", "window_keys", "audio_shape_ok", "audio_meta_ok",
               "te_expected", "te_present", "te_ok", "te_stale", "cache_stale",
-              "te_fixed"):
+              "te_fixed",
+              "dit_static_gib", "dit_tier_gib", "dit_tier_keys",
+              "readback_experts", "readback_tensors", "readback_mismatch",
+              "row_fault_ms_p50", "row_fault_ms_max", "expert_fault_ms_p50",
+              "gpu_peak_mib", "rss_peak_mib"):
         out[k] = data.get(k)
     lat_dt = data.get("latent_dtypes") or []
     out["latent_fp16"] = data.get("videos_cached") if lat_dt == ["torch.float16"] else 0
@@ -330,6 +522,23 @@ def _parse(paths: RunPaths, params):
     aud_dt = data.get("audio_dtypes") or []
     out["audio_fp32"] = data.get("sidecars") if aud_dt == ["torch.float32"] else 0
     out["issues"] = len(data.get("issues") or [])
+    # kit mem watcher: read at parse time, not during _readback -- the
+    # watcher thread emits its final summary after spawn_job returns, so
+    # the authoritative peak only exists once the run is fully over. The
+    # periodic "mem" events carry peak/rss_peak too: fold both kinds so a
+    # run that ends before the summary flush still reports the peaks.
+    gpu_peak = rss_peak = None
+    try:
+        with open(paths.events) as f:
+            for line in f:
+                if '"mem_summary"' in line or '"mem"' in line:
+                    ev = json.loads(line)
+                    gpu_peak = max(gpu_peak or 0, ev.get("peak") or 0) or gpu_peak
+                    rss_peak = max(rss_peak or 0, ev.get("rss_peak") or 0) or rss_peak
+    except FileNotFoundError:
+        pass
+    out["gpu_peak_mib"] = gpu_peak
+    out["rss_peak_mib"] = rss_peak
     return out
 
 

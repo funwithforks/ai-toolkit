@@ -12,14 +12,12 @@ hit is one ``get_rows`` read -- not a whole-tensor load.
 Addressing is pure byte arithmetic on the safetensors header: each of the
 nine packed tensors per MoE layer is a separate region, and expert row r of
 tensor T sits at ``header[T].data_start + r * row_bytes`` -- nine disjoint
-ranges per expert. This follows the llama.cpp tree's GGUF-side per-tensor
-stride scheme (``forktools/expert_map.cpp``), NOT strata's canonical pack,
-which coalesces gate|up|down+scales into one contiguous per-expert blob;
-our checkpoint layout has no such packing and this tier does not pretend
-there is one. The read primitive is ``WeightSource.get_rows`` (seek reads
-of contiguous row ranges, no whole-file mmap, short reads fail loud). This
-is deliberately quant-agnostic: the bytes are opaque to the tier -- codes/
-scales are interpreted only by the T3 kernel.
+ranges per expert. This checkpoint has no per-expert contiguous packing
+(gate|up|down and their scales are separate tensors), and this tier does not
+pretend there is one. The read primitive is ``WeightSource.get_rows`` (seek
+reads of contiguous row ranges, no whole-file mmap, short reads fail loud).
+This is deliberately quant-agnostic: the bytes are opaque to the tier --
+codes/scales are interpreted only by the kernel layer.
 
 Residency policy (which experts to keep on GPU, the never-evict floor,
 decayed-usage swap) is NOT here -- that is the spec's residency-manager
@@ -68,7 +66,9 @@ class Magi2ExpertSource:
 
     def __init__(self, file_path: str):
         self.file_path = file_path
-        self._ws = WeightSource.open(file_path)  # validates only; reads on fetch
+        # pread standard: one library handle per device, no mmap; expert
+        # rows are addressed straight from the file at fetch time.
+        self._ws = WeightSource.open(file_path, pread=True)  # validates only; reads on fetch
         self._keys: list[str] = None
         self._expert_bytes = None
         self._static_bytes = None
@@ -77,10 +77,11 @@ class Magi2ExpertSource:
 
     def _sizes(self):
         if self._expert_bytes is None:
-            hdr = self._ws._cached_header()
             exp = sta = 0
-            for k, v in hdr.items():
-                n = v["data_offsets"][1] - v["data_offsets"][0]
+            keys = self._ws.keys()
+            for k in keys:
+                start, end = self._ws.tensor_meta(k).data_offsets
+                n = end - start
                 if is_expert_key(k):
                     exp += n
                 else:
