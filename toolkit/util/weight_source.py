@@ -17,9 +17,11 @@ The standard path opens safetensors with ``backend="pread"`` and reuses one
 handle per destination device: tensors land on the device directly, the file
 is never memory-mapped, and nothing stages model-size bytes through host ram.
 
-``pread=False`` (the default until each model is rolled) keeps the original
-mmap-probe path byte-for-byte; that path is marked LEGACY and is slated for
-deletion once every model runs on the pread standard.
+``pread=True`` (the default) is the standard: library pread reads, one
+handle per destination device, no mmap. ``pread=False`` selects the
+original mmap-probe path, kept byte-for-byte for callers outside the
+phased-loading world; it is marked LEGACY and deleted when the last
+explicit-false caller is gone.
 
 Location is queryable: tensors answer via .device; an unopened source
 reports ' disk'. Dtype is never cast; storage is exactly as shipped — fp8/
@@ -134,11 +136,16 @@ class WeightSource:
         self._pread = bool(pread)
         self._handles = {}  # device string -> safe_open pread handle
 
+    @property
+    def pread(self) -> bool:
+        """Whether this source reads through the pread standard path."""
+        return self._pread
+
     # -- construction ---------------------------------------------------
 
     @classmethod
     def resolve(cls, ref: str, category: str, token=None,
-                pread: bool = False) -> "WeightSource":
+                pread: bool = True) -> "WeightSource":
         """Resolve a weight reference to a local file: an existing local
         path, the settings models path (local_dir layout, then bare
         filename), or the hub -- downloaded into MODELS_PATH/<category>/,
@@ -206,7 +213,7 @@ class WeightSource:
         return cls(path, pread=pread)
 
     @classmethod
-    def open(cls, file_path: str, pread: bool = False) -> "WeightSource":
+    def open(cls, file_path: str, pread: bool = True) -> "WeightSource":
         """Validate the file, read nothing. Tensors stay on disk
         until get()/get_rows()/materialize() asks for them."""
         if not os.path.isfile(file_path):
@@ -507,7 +514,7 @@ class WeightSource:
         return out
 
 
-def load_file_to_device(file_path: str, device, pread: bool = False) -> dict:
+def load_file_to_device(file_path: str, device, pread: bool = True) -> dict:
     """Back-compat shim: WeightSource.open(path).materialize(device) --
     same memory behavior, including the cpu opt-in."""
     return WeightSource.open(file_path, pread=pread).materialize(device)

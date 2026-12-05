@@ -214,12 +214,15 @@ def park_module(module: nn.Module, reason: str, *, source=None) -> int:
     park manifest records them (kind, shape, dtype) so refill can verify
     every parked tensor comes back present and complete.
 
-    ``source`` is the safetensors file (path) the module's weights came
-    from. No load-time record of it exists in the loading machinery, so a
-    caller that knows the file passes it here; it is stored on the module
-    (module._aitk_park_source, surviving later refills) and refill() uses it
-    when no source is passed to it. Without a recorded or passed source,
-    refill() raises rather than guessing.
+    ``source`` is the safetensors file (path, or an open WeightSource to
+    stream from) the module's weights came from. No load-time record of it
+    exists in the loading machinery, so a caller that knows the file passes
+    it here; the path and the source's read backend are stored on the module
+    (module._aitk_park_source / ._aitk_park_source_pread, surviving later
+    refills) and refill() uses them when no source is passed to it -- a
+    refill must land on the same backend the weights were loaded with, never
+    silently switch rails. Without a recorded or passed source, refill()
+    raises rather than guessing.
 
     If the module carries a MemoryManager, the management layer is stripped
     first (child forwards restored, pinned staging dropped) so no bouncing
@@ -234,13 +237,20 @@ def park_module(module: nn.Module, reason: str, *, source=None) -> int:
     from .manager import MemoryManager, _strip_memory_management
 
     if source is not None:
-        if not isinstance(source, (str, os.PathLike)):
+        from toolkit.util.weight_source import WeightSource
+
+        if isinstance(source, WeightSource):
+            module._aitk_park_source = str(source.file_path)
+            module._aitk_park_source_pread = source.pread
+        elif isinstance(source, (str, os.PathLike)):
+            module._aitk_park_source = str(source)
+            module._aitk_park_source_pread = None  # reopen on the standard
+        else:
             raise ValueError(
                 f"park {type(module).__name__}: source must be a safetensors "
-                f"path, got {type(source).__name__}; pass source= to refill() "
-                "directly to stream from an open WeightSource"
+                f"path or WeightSource, got {type(source).__name__}; pass "
+                "source= to refill() directly to stream from an open source"
             )
-        module._aitk_park_source = str(source)
 
     t0 = time.perf_counter()
     _strip_memory_management(module, restore_class=True)
@@ -571,15 +581,24 @@ def refill_module(
     t0 = time.perf_counter()
     dev = torch.device(device) if device is not None else _infer_device(module)
 
+    recorded_pread = getattr(module, "_aitk_park_source_pread", None)
+
+    def _reopen(path):
+        # same backend the weights were loaded with -- a refill must not
+        # silently switch rails underneath a pread-loaded module
+        if recorded_pread is None:
+            return WeightSource.open(str(path))
+        return WeightSource.open(str(path), pread=recorded_pread)
+
     if isinstance(source, (str, os.PathLike)):
-        sources = [WeightSource.open(str(source))]
+        sources = [_reopen(source)]
     elif isinstance(source, WeightSource):
         sources = [source]
     else:
         sources = [
             item
             if isinstance(item, WeightSource)
-            else WeightSource.open(str(item))
+            else _reopen(item)
             for item in source
         ]
 

@@ -253,7 +253,7 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         te_dev = torch.device(self.te_device_torch)
         if te_dev.type == "cuda" and te_dev.index is None:
             te_dev = torch.device("cuda", torch.cuda.current_device())
-        state = WeightSource.open(weights, pread=True).materialize(te_dev)
+        state = WeightSource.open(weights).materialize(te_dev)
         all_keys = list(state.keys())
         trimmed_keys = [
             k for k in all_keys
@@ -445,8 +445,7 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             "downloads the ~67 GB comfy repack into MODELS_PATH/diffusion_"
             "models through the configured mirror")
         ws = WeightSource.resolve(ref, "diffusion_models",
-                                  token=os.getenv("HF_TOKEN"),
-                                  pread=True)
+                                  token=os.getenv("HF_TOKEN"))
         return ws.file_path
 
     def _load_transformer(self):

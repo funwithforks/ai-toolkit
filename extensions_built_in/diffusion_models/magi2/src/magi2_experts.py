@@ -66,9 +66,10 @@ class Magi2ExpertSource:
 
     def __init__(self, file_path: str):
         self.file_path = file_path
-        # pread standard: one library handle per device, no mmap; expert
-        # rows are addressed straight from the file at fetch time.
-        self._ws = WeightSource.open(file_path, pread=True)  # validates only; reads on fetch
+        # pread standard (the WeightSource default): one library handle per
+        # device, no mmap; expert rows are addressed straight from the file
+        # at fetch time.
+        self._ws = WeightSource.open(file_path)  # validates only; reads on fetch
         self._keys: list[str] = None
         self._expert_bytes = None
         self._static_bytes = None
