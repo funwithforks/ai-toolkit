@@ -31,6 +31,11 @@ LINEAR_MODULES = [
     'LoRACompatibleLinear',
     'QLinear',
     'OstrisLinear',
+    # magi2's modality-grouped projections (GroupedLinearBase subclasses):
+    # forward(x, *args) returns [.., out_features] whether or not the weight
+    # is split across modalities, so the plain down/up lora contract holds.
+    # Matched by class name; no other model in the repo has this class.
+    'CustomGroupedLinear',
     # 'GroupNorm',
 ]
 CONV_MODULES = [

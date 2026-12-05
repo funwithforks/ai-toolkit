@@ -1231,8 +1231,9 @@ class CoreMultiHeadMoE(nn.Module):
     into its own pool of ``num_experts`` micro-MLPs (256 -> 1280 -> 256 in the
     preview config). All expert rows of all heads live in three packed tensors
     with a shared leading dimension flatten_num_experts = num_heads *
-    num_experts -- the expert id IS a row index (the owner's "the model is its
-    own table"); nothing here ever materializes dequantized expert weights.
+    num_experts -- the expert id IS a row index; the batched tensors are the
+    table, no directory; nothing here ever materializes dequantized expert
+    weights.
     """
 
     _EXPERT_PARAM_NAMES = ("W_gate", "W_up", "W_down")
