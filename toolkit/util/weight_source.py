@@ -193,6 +193,24 @@ class WeightSource:
             return t
         return t.to(self._canon(device))
 
+    def _pread_full(self, fd: int, size: int, offset: int, what: str) -> bytes:
+        """Read EXACTLY ``size`` bytes at ``offset``, looping: a single
+        pread(2) returns at most MAX_RW_COUNT (2**31-2048) bytes, so one
+        call silently truncates any tensor over 2 GiB. readv into the
+        bytearray's view fills it directly, with no second transient
+        copy of a multi-GB buffer."""
+        buf = bytearray(size)
+        view = memoryview(buf)
+        got = 0
+        while got < size:
+            n = os.preadv(fd, [view[got:]], offset + got)
+            if n == 0:
+                raise OSError(
+                    f"pread: {what}: EOF after {got}/{size} bytes at "
+                    f"offset {offset} (truncated file?)")
+            got += n
+        return bytes(buf)
+
     def _read_tensor(self, key: str) -> torch.Tensor:
         """Whole-tensor read: one exact range, pread(2) on the plain fd,
         wrapped at shipped dtype and shape. No mmap, no library heap."""
@@ -200,10 +218,8 @@ class WeightSource:
         start, end = meta.data_offsets
         self._ensure_covered()
         size = end - start
-        raw = os.pread(self._row_fd(), size, self.data_start + start)
-        if len(raw) != size:
-            raise OSError(
-                f"get: {key}: short read ({len(raw)}/{size} bytes)")
+        raw = self._pread_full(self._row_fd(), size,
+                               self.data_start + start, f"get: {key}")
         dtype = _SFT_DTYPES[meta.dtype]
         return torch.frombuffer(bytearray(raw), dtype=dtype).reshape(meta.shape)
 
