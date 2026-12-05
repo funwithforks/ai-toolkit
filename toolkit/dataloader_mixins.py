@@ -1424,7 +1424,6 @@ class ClipImageFileItemDTOMixin:
         self.is_caching_clip_vision_to_disk = False
         self.is_vision_clip_cached = False
         self.clip_vision_is_quad = False
-        self.clip_vision_load_device = 'cpu'
         self.clip_vision_unconditional_paths: Union[List[str], None] = None
         self._clip_vision_embeddings_path: Union[str, None] = None
         dataset_config: 'DatasetConfig' = kwargs.get('dataset_config', None)
@@ -1976,7 +1975,6 @@ class LatentCachingFileItemDTOMixin:
         self._latent_flip_applied = False
         self.is_caching_to_disk = False
         self.is_caching_to_memory = False
-        self.latent_load_device = 'cpu'
         # todo, increment this if we change the latent format to invalidate cache
         self.latent_version = 1
         # frame window recorded by the video decode (load_and_process_video);
@@ -2085,7 +2083,6 @@ class LatentCachingFileItemDTOMixin:
             # load it from disk
             state_dict = load_file(
                 self.get_latent_path(),
-                # device=device if device is not None else self.latent_load_device
                 device='cpu'
             )
             self._encoded_latent = state_dict['latent']
@@ -2277,7 +2274,6 @@ class LatentCachingMixin:
             def _prep(prep_item: 'FileItemDTO'):
                 prep_item.is_caching_to_disk = to_disk
                 prep_item.is_caching_to_memory = to_memory
-                prep_item.latent_load_device = self.sd.device
 
                 prep_latent_path = prep_item.get_latent_path(recalculate=True)
                 try:
@@ -3218,7 +3214,6 @@ class TextEmbeddingCachingMixin:
             # use tqdm to show progress
             i = 0
             for file_item in tqdm(self.file_list, desc='Caching text embeddings to disk'):
-                file_item.latent_load_device = self.sd.device
 
                 encode_targets, dropout_target_paths, dopsd_targets = self._caption_embed_targets(file_item)
                 # only process if not already a valid entry on disk (stale
@@ -3473,7 +3468,6 @@ class CLIPCachingMixin:
             i = 0
             for file_item in tqdm(self.file_list, desc=f'Caching clip vision to disk'):
                 file_item.is_caching_clip_vision_to_disk = True
-                file_item.clip_vision_load_device = self.sd.device
                 file_item.clip_vision_is_quad = is_quad
                 file_item.clip_image_encoder_path = image_encoder_path
                 file_item.clip_vision_unconditional_paths = unconditional_paths

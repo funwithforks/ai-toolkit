@@ -8,7 +8,6 @@ import numpy as np
 from diffusers import T2IAdapter, AutoencoderTiny, ControlNetModel
 
 import torch.functional as F
-from safetensors.torch import load_file
 from torch.utils.data import DataLoader, ConcatDataset
 
 from toolkit import train_tools
@@ -2416,39 +2415,19 @@ class SDTrainer(BaseSDTrainProcess):
                         # number of images to do if doing a quad image
                         quad_count = random.randint(1, 4)
                         image_size = self.adapter.input_size
-                        if has_clip_image_embeds:
-                            # todo handle reg images better than this
-                            if is_reg:
-                                # get unconditional image embeds from cache
-                                embeds = [
-                                    load_file(random.choice(batch.clip_image_embeds_unconditional)) for i in
-                                    range(noisy_latents.shape[0])
-                                ]
-                                conditional_clip_embeds = self.adapter.parse_clip_image_embeds_from_cache(
-                                    embeds,
+                        if has_clip_image_embeds and not is_reg:
+                            # reg images take the zeroed path below; the
+                            # unconditional caches stay untouched by the
+                            # train loop (no per-step disk reads)
+                            conditional_clip_embeds = self.adapter.parse_clip_image_embeds_from_cache(
+                                batch.clip_image_embeds,
+                                quad_count=quad_count
+                            )
+                            if self.train_config.do_cfg:
+                                unconditional_clip_embeds = self.adapter.parse_clip_image_embeds_from_cache(
+                                    batch.clip_image_embeds_unconditional,
                                     quad_count=quad_count
                                 )
-
-                                if self.train_config.do_cfg:
-                                    embeds = [
-                                        load_file(random.choice(batch.clip_image_embeds_unconditional)) for i in
-                                        range(noisy_latents.shape[0])
-                                    ]
-                                    unconditional_clip_embeds = self.adapter.parse_clip_image_embeds_from_cache(
-                                        embeds,
-                                        quad_count=quad_count
-                                    )
-
-                            else:
-                                conditional_clip_embeds = self.adapter.parse_clip_image_embeds_from_cache(
-                                    batch.clip_image_embeds,
-                                    quad_count=quad_count
-                                )
-                                if self.train_config.do_cfg:
-                                    unconditional_clip_embeds = self.adapter.parse_clip_image_embeds_from_cache(
-                                        batch.clip_image_embeds_unconditional,
-                                        quad_count=quad_count
-                                    )
                         elif is_reg:
                             # we will zero it out in the img embedder
                             clip_images = torch.zeros(
