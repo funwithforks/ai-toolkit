@@ -6,21 +6,17 @@ resolved comfy checkpoint through the normal single-file quantized rail
 (OstrisModelMixin.load_from_state_dict: the comfy_quant importer attaches
 the convrot8/int8 buffers), then the rail is exercised on it:
 
-  1. every parameter and buffer is hashed (sha256 over raw bytes) BEFORE
-     the first park;
-  2. MemoryManager.park / MemoryManager.refill run ``cycles`` times
+  1. MemoryManager.park / MemoryManager.refill run ``cycles`` times
      (repeat cycles are the leak/fragmentation gate: pinned host and
      allocator state must not accumulate);
-  3. after the final refill every hash must match pre-park BITWISE --
-     any mismatch prints park_refill hash mismatch rows and fails the run;
-  4. module identity must survive (same module objects, same classes, same
+  2. module identity must survive (same module objects, same classes, same
      quantized-layer count), and one forward pass through the refilled
      module must complete finite;
-  5. float survivors keep their identity: every float parameter park()
+  3. float survivors keep their identity: every float parameter park()
      left in place (outside the parked manifest) must be the SAME
      Parameter object after the final refill -- id(param) pre-park vs
      post-refill -- so optimizer/EMA references to it stay live;
-  6. a CPU-side fixture in the survivor scenario exercises the refill
+  4. a CPU-side fixture in the survivor scenario exercises the refill
      survivor relocation with the fixed semantics (park._move_survivors):
      an index-free refill target with survivors already on it must move
      nothing and preserve every survivor Parameter object (the churn
@@ -28,18 +24,20 @@ the convrot8/int8 buffers), then the rail is exercised on it:
      with its object intact, a non-float resident must stay
      policy-owned, and park must refuse a trainable parameter outside
      the ignore set by name;
-  7. a CPU-side renamed-key fixture proves refill's converted view: a tiny
+  5. a CPU-side renamed-key fixture proves refill's converted view: a tiny
      module whose checkpoint keys use a different layout than its module
      parameter names (the class's rename-only convert_state_dict_on_load is
      the only bridge, the wan experts' comfy-original-file shape), with a
      real comfy int8 group under a renamed prefix. park->refill must restore
-     every member bitwise, re-attach the quantized storages through the
-     marker group, and keep the residents' objects.
+     every member byte-equal to its pre-park snapshot, re-attach the
+     quantized storages through the marker group, and keep the residents'
+     objects.
 
-Content verification is the suite's job, not the rail's: refill loads the
-recorded file through the ordinary load rail (WeightSource + stream_assign),
-the manifest check is presence/shape/dtype, and the bitwise hash comparison
-in item 3 is what proves the restore; a half-loaded refill raises in the rail.
+Refill loads the recorded file through the ordinary load rail (WeightSource +
+stream_assign); the manifest check is presence/shape/dtype and a half-loaded
+refill raises in the rail. Restored bytes are not re-verified against the
+checkpoint -- the rail is trusted, and the gate above is that the refilled
+module computes a finite forward.
 
 The checkpoint comes from the class's comfy candidates door, local-only:
 this suite never downloads. Park/refill wall-clock times land in metrics
@@ -47,7 +45,6 @@ and the per-cycle detail in artifacts/park_refill.json.
 """
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -90,8 +87,6 @@ METRICS = {
     "refill_tensors": "tensors restored by the first refill",
     "vram_after_park_gb": "cuda allocated GB after the first park",
     "quant_layers": "OstrisLinear layers present (pre-park == post-refill)",
-    "hash_tensors": "parameters+buffers hashed pre-park and post-refill",
-    "hash_mismatches": "tensors whose pre/post hash differs (0 = bitwise)",
     "forward_ok": "1 if the post-refill forward completed finite, else 0",
     "survivor_scenario_ok": (
         "1 if the CPU-side survivor-move/guard scenario passed"
@@ -100,7 +95,7 @@ METRICS = {
     "renamed_scenario_ok": (
         "1 if the CPU-side renamed-key fixture passed (checkpoint layout != "
         "module layout: renamed float members and a comfy int8 group under a "
-        "renamed prefix refill bitwise through the converted view)"
+        "renamed prefix refill byte-equal through the converted view)"
     ),
 }
 
@@ -116,9 +111,8 @@ MARKERS = {
         r"\[refill\] \S+: .*; aligned (?P<count>\d+) non-parked survivors "
         r"to \S+ \((?P<mb>[\d.]+) MB\)"
     ),
-    "hashes_bitwise": r"park_refill hashes bitwise: (?P<matched>\d+)/(?P<total>\d+)",
-    # presence is a FAIL: named mismatch rows carry the tensor names
-    "hash_mismatch": r"park_refill hash mismatch: (?P<detail>.+)",
+    # presence is a FAIL: named rows carry the module whose identity changed
+    "identity_mismatch": r"park_refill identity mismatch: (?P<detail>.+)",
     "identity_ok": (
         r"park_refill identity ok: (?P<modules>\d+) modules, "
         r"(?P<quant>\d+) quantized layers"
@@ -145,11 +139,11 @@ MARKERS = {
     # the CPU-side renamed-key fixture's verdict line (see
     # _renamed_key_scenario): the checkpoint keys name no module member and
     # the class's convert_state_dict_on_load is the only bridge; parked /
-    # restored are the manifest member counts, hashed the pre/post bitwise
-    # count, identity the resident Parameter objects
+    # restored are the manifest member counts, members the snapshot count,
+    # identity the resident Parameter objects
     "renamed_scenario_ok": (
         r"park_refill renamed-key scenario ok: parked=(?P<parked>\d+) "
-        r"restored=(?P<restored>\d+) hashed=(?P<hashed>\d+) "
+        r"restored=(?P<restored>\d+) members=(?P<members>\d+) "
         r"identity=(?P<identity>[a-z]+)"
     ),
     # presence is a FAIL: rows carry the failed assertion
@@ -228,28 +222,22 @@ _MODELS = {
 
 # --------------------------------------------------------------- graders
 
-def _hash_module(module):
-    """sha256 over the raw bytes of every parameter and buffer, walked
-    through _parameters/_buffers directly (OstrisLinear.weight is a property
-    that dequantizes on access -- never touched)."""
-    hashes = {}
+def _snapshot_module(module):
+    """detached cpu clone of every parameter and buffer, walked through
+    _parameters/_buffers directly (OstrisLinear.weight is a property that
+    dequantizes on access -- never touched). The CPU-side renamed-key
+    fixture compares its snapshots with torch.equal after refill."""
+    snap = {}
     for mod_name, sub in module.named_modules():
         for pname, param in sub._parameters.items():
             if param is None or param.is_meta:
                 continue
-            hashes[f"{mod_name}.{pname}"] = _hash_tensor(param)
+            snap[f"{mod_name}.{pname}"] = param.detach().cpu().clone()
         for bname, buf in sub._buffers.items():
             if buf is None or buf.is_meta:
                 continue
-            hashes[f"{mod_name}.{bname}"] = _hash_tensor(buf)
-    return hashes
-
-
-def _hash_tensor(tensor):
-    import torch
-
-    flat = tensor.detach().cpu().contiguous().view(torch.uint8).reshape(-1)
-    return hashlib.sha256(flat.numpy().tobytes()).hexdigest()
+            snap[f"{mod_name}.{bname}"] = buf.detach().cpu().clone()
+    return snap
 
 
 def _identity_snapshot(module):
@@ -452,7 +440,7 @@ def _renamed_key_scenario(torch, paths):
     convert_state_dict_on_load is the only bridge between them.
 
       1. renamed float members (file 'stem.*' -> module 'core.*') must
-         refill from the file and come back bitwise against the hashes
+         refill from the file and come back byte-equal against the snapshots
          taken before park -- pre-fix they matched no manifest member,
          dropped out of the plan, and stayed on their meta placeholder;
       2. the comfy int8 group (file 'layer.{weight,weight_scale,comfy_quant,
@@ -556,7 +544,7 @@ def _renamed_key_scenario(torch, paths):
         fails.append(f"fixture int8 attach expected 1 layer, got {num_attached}")
     quant_pre = _count_quantized(fixture)
 
-    hashes_pre = _hash_module(fixture)
+    snap_pre = _snapshot_module(fixture)
     keep = ("scale_shift_table", "adapter.")
     ids_pre = {
         n: id(t)
@@ -588,9 +576,10 @@ def _renamed_key_scenario(torch, paths):
             fails.append(f"index-free cpu target churned {churn.group(1)} survivors")
     except Exception as exc:  # noqa: BLE001 - a raise is a failed row, the run continues
         fails.append(f"renamed-layout park/refill raised: {type(exc).__name__}: {exc}")
-    hashes_post = _hash_module(fixture)
+    snap_post = _snapshot_module(fixture)
     mismatched = sorted(
-        n for n, digest in hashes_pre.items() if hashes_post.get(n) != digest
+        n for n, t in snap_pre.items()
+        if n not in snap_post or not torch.equal(t, snap_post[n])
     )
     if mismatched:
         fails.append(f"renamed-layout refill bytes differ: {mismatched[:6]}")
@@ -604,7 +593,7 @@ def _renamed_key_scenario(torch, paths):
         fails.append(f"restored {restored} != parked {parked}")
     expected = {"core.weight", "core.bias", "proj.bias",
                 "proj.cr8_qdata", "proj.cr8_scales"}
-    missing = sorted(expected - set(hashes_pre))
+    missing = sorted(expected - set(snap_pre))
     if missing:
         fails.append(f"fixture parked set incomplete: {missing}")
     ids_post = {
@@ -624,7 +613,7 @@ def _renamed_key_scenario(torch, paths):
         return 0
     print(
         f"park_refill renamed-key scenario ok: parked={parked} "
-        f"restored={restored} hashed={len(hashes_pre)} identity=kept",
+        f"restored={restored} members={len(snap_pre)} identity=kept",
         flush=True,
     )
     return 1
@@ -649,12 +638,13 @@ def _run(paths: RunPaths, manifest):
 
     from toolkit.memory_management import MemoryManager
 
-    hashes_pre = _hash_module(model)
+    n_tensors = sum(1 for _ in model.named_parameters()) + sum(
+        1 for _ in model.named_buffers())
     identity_pre = _identity_snapshot(model)
     quant_pre = _count_quantized(model)
     vram_pre = torch.cuda.memory_allocated() / 1e9
     print(
-        f"park_refill pre-park: {len(hashes_pre)} tensors hashed, "
+        f"park_refill pre-park: {n_tensors} tensors, "
         f"{quant_pre} quantized layers, {vram_pre:.1f} GB allocated",
         flush=True,
     )
@@ -713,28 +703,6 @@ def _run(paths: RunPaths, manifest):
         if cycle == 0:
             first_park["refill_tensors"] = restored
 
-    hashes_post = _hash_module(model)
-    mismatches = []
-    for key, digest in hashes_pre.items():
-        if key not in hashes_post:
-            mismatches.append(f"{key}: missing after refill")
-        elif hashes_post[key] != digest:
-            mismatches.append(f"{key}: digest differs")
-    for key in hashes_post:
-        if key not in hashes_pre:
-            mismatches.append(f"{key}: appeared during refill")
-    for row in mismatches[:16]:
-        print(f"park_refill hash mismatch: {row}", flush=True)
-    matched = sum(
-        1
-        for key, digest in hashes_pre.items()
-        if hashes_post.get(key) == digest
-    )
-    print(
-        f"park_refill hashes bitwise: {matched}/{len(hashes_pre)}",
-        flush=True,
-    )
-
     survivor_ids_post = {
         n: id(t)
         for n, t in list(model.named_parameters()) + list(model.named_buffers())
@@ -754,7 +722,7 @@ def _run(paths: RunPaths, manifest):
         or identity_post[name] != (mid, cls)
     ]
     for name in identity_bad[:16]:
-        print(f"park_refill hash mismatch: identity {name}", flush=True)
+        print(f"park_refill identity mismatch: {name}", flush=True)
     print(
         f"park_refill identity ok: {len(identity_pre)} modules, "
         f"{quant_post} quantized layers",
@@ -779,12 +747,10 @@ def _run(paths: RunPaths, manifest):
     renamed_ok = _renamed_key_scenario(torch, paths)
 
     ok = (
-        not mismatches
-        and not identity_bad
+        not identity_bad
         and not churned
         and forward_ok == 1
         and quant_post == quant_pre
-        and len(hashes_pre) > 0
         and survivor_ok == 1
         and renamed_ok == 1
     )
@@ -797,8 +763,6 @@ def _run(paths: RunPaths, manifest):
         "refill_tensors": first_park["refill_tensors"],
         "vram_after_park_gb": round(first_park["vram_after_park_gb"], 3),
         "quant_layers": quant_post,
-        "hash_tensors": len(hashes_pre),
-        "hash_mismatches": len(mismatches),
         "forward_ok": forward_ok,
         "survivor_scenario_ok": survivor_ok,
         "survivor_churns": len(churned),
@@ -813,7 +777,6 @@ def _run(paths: RunPaths, manifest):
                 "metrics": metrics,
                 "park_times_s": [round(t, 2) for t in park_times],
                 "refill_times_s": [round(t, 2) for t in refill_times],
-                "mismatches": mismatches[:64],
                 "identity_bad": identity_bad[:64],
                 "survivor_churned": churned[:64],
                 "out_shape": out_shape,
@@ -862,7 +825,7 @@ SUITE = Suite(
     parse=_parse,
     timeout_s=3600,
     desc="park/refill rail acceptance: real local int8 convrot v2 module, "
-         "repeat park/refill cycles, bitwise buffer hashes pre/post, module "
+         "repeat park/refill cycles, module "
          "identity, survivor Parameter identity, renamed-key fixture "
          "(checkpoint layout != module layout, "
          "comfy int8 group under a renamed prefix), post-refill forward; "

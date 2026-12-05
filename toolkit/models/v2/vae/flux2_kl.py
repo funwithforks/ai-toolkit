@@ -366,7 +366,7 @@ class Decoder(nn.Module):
 class AutoEncoder(nn.Module, OstrisModelMixin):
     # ---- comfy weight sources (the flux2 vae_id's file resolution) ----
     # One physical file, one download source. The comfy repos of the models
-    # that use this vae publish it byte-identical (sha256 868fe7b3...), so a
+    # that use this vae publish it byte-identical, so a
     # non-gated one is the default source and the job's own repo never has to
     # carry it. Chosen over the flux3 package repo's copy of the same name
     # because that one is not byte-identical to the file we train on (and is
