@@ -13,16 +13,18 @@ of growing another bespoke loader.
     src.prefetch(plan, device=...)       # library PrefetchLoader (take/names)
     src.tensor_meta(key)                 # dtype/shape/data_offsets, no data
 
-The read path is safetensors with ``backend="pread"``: whole tensors,
-header meta, keys, and prefetch are served by one memoized handle per
-destination device — tensors land on the device directly, the file is
-never memory-mapped, and nothing stages model-size bytes through host ram.
-Row faults read only the requested ranges with exact-offset pread(2) on a
-plain fd (the library pread backend answers slicing with whole-tensor
-reads and aborts the process on tensors larger than ram, so row addressing
-stays fork-side). Truncated files fail loud before any read: the library
-validates header coverage when the handle opens, and the row path repeats
-it once per source.
+The read path is safetensors with ``backend="pread"``: the file is never
+memory-mapped and header meta/keys come from one memoized handle.
+Whole-tensor reads stage host-side at exactly one tensor and copy
+synchronously to the gpu (the device-handle path's async H2D backlog grew
+host use to model size on fast disks -- see get). Row faults read only the
+requested ranges with exact-offset pread(2) on a plain fd (the library
+pread backend answers slicing with whole-tensor reads and aborts the
+process on tensors larger than ram, so row addressing stays fork-side).
+Overlapped bulk loads are the library prefetch loader's job -- its pinned
+staging pool is bounded by design. Truncated files fail loud before any
+read: the library validates header coverage when the handle opens, and the
+row path repeats it once per source.
 
 Location is queryable: tensors answer via .device. Dtype is never cast;
 storage is exactly as shipped — fp8/E4M3 codes and U8 never round-trip
@@ -175,9 +177,35 @@ class WeightSource:
     # -- reading --------------------------------------------------------
 
     def get(self, key: str, device) -> torch.Tensor:
-        """Fault a single tensor onto ``device`` (weights land there
-        directly; nothing cpu-sized is ever allocated for it)."""
-        return self._open_handle(device).get_tensor(key)
+        """Fault a single tensor onto ``device``.
+
+        Whole-tensor reads go through the fork fd with exact-offset
+        pread(2), never the library handle: the pread backend stages every
+        tensor it reads into process heap while the handle lives
+        (measured: a 9.94 GiB static load held 7+ GiB anon through the
+        device handle AND the cpu handle alike; a one-row get_slice read
+        the whole 537 MB fixture). The handle serves keys, meta, and
+        prefetch only. fd reads bound host use at the largest single
+        tensor -- the profile the retired seek reader measured at
+        0.59 GiB."""
+        t = self._read_tensor(key)
+        if device is None:
+            return t
+        return t.to(self._canon(device))
+
+    def _read_tensor(self, key: str) -> torch.Tensor:
+        """Whole-tensor read: one exact range, pread(2) on the plain fd,
+        wrapped at shipped dtype and shape. No mmap, no library heap."""
+        meta = self.tensor_meta(key)
+        start, end = meta.data_offsets
+        self._ensure_covered()
+        size = end - start
+        raw = os.pread(self._row_fd(), size, self.data_start + start)
+        if len(raw) != size:
+            raise OSError(
+                f"get: {key}: short read ({len(raw)}/{size} bytes)")
+        dtype = _SFT_DTYPES[meta.dtype]
+        return torch.frombuffer(bytearray(raw), dtype=dtype).reshape(meta.shape)
 
     def get_rows(self, key: str, rows, device) -> torch.Tensor:
         """Fault SELECTED ROWS of a leading-indexable tensor onto ``device``.
@@ -230,8 +258,10 @@ class WeightSource:
 
         Memory behavior by destination:
 
-        - gpu: each tensor is read straight onto the device by the library,
-          one at a time; nothing cpu-sized is ever allocated for it.
+        - gpu: each tensor is read at its exact size and moved with a
+          synchronous pageable copy, one at a time, so peak host ram is
+          the largest single tensor in the file, never the file's total
+          size (see get's staging note).
         - cpu: the entire state dict is built in host ram -- peak ram
           is the file's total size, which is what ooms at transformer
           sizes. Opt-in via ``allow_cpu=True`` for consumers that need
@@ -248,9 +278,14 @@ class WeightSource:
                 "needs the whole cpu dict in one piece; otherwise stream to "
                 "a gpu device or fault tensors per-key with get()."
             )
-        f = self._open_handle(dev)
-        keys = f.keys()
-        return {k: f.get_tensor(k) for k in keys}
+        cpu = self._open_handle("cpu")
+        keys = cpu.keys()
+        if dev.type == "cpu":
+            return {k: self._read_tensor(k) for k in keys}
+        out = {}
+        for k in keys:
+            out[k] = self._read_tensor(k).to(dev)
+        return out
 
     def prefetch(self, plan=None, device=None, threads: int = 16):
         """Start the library's background load of planned tensors onto
