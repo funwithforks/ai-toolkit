@@ -37,8 +37,10 @@ The expert weights stay PACKED as shipped: nvfp4 e2m1 codes in uint8
 per 16 inputs), one fp32 global scale per expert, ``E = num_heads *
 num_experts = 12 * 256 = 3072`` per MoE layer (config
 ``num_experts=256, top_k=6``). ``moe_mlp.forward`` reaches the grouped expert
-GEMM only through ``_expert_apply``, which raises until card T3 provides the
-kernel -- no dequantized bf16 experts exist as module state anywhere here.
+GEMM only through ``_expert_apply``, which runs the producer algorithm over
+the packed rows -- a transient per-row dequant lives only inside its GEMM
+group, so no dequantized bf16 experts exist as module state anywhere here.
+The grouped-launch / native-OMMA kernel pass (T3 proper) replaces that loop.
 """
 
 from __future__ import annotations
@@ -1225,6 +1227,66 @@ class CoreMultiHeadMoEConfig:
     recompute_once_in_bwd: bool = True
 
 
+_E2M1_VALUES = [0.0, .5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                -0.0, -.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+_E2M1_CACHE: dict = {}
+
+
+def _e2m1_table(device) -> torch.Tensor:
+    key = str(device)
+    t = _E2M1_CACHE.get(key)
+    if t is None:
+        t = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=device)
+        _E2M1_CACHE[key] = t
+    return t
+
+
+def _nvfp4_dequant_row(codes: torch.Tensor, bscale: torch.Tensor,
+                       scale: torch.Tensor) -> torch.Tensor:
+    """One expert row's packed device-layout bytes -> bf16 [K, N], matching
+    the producer contract bit-for-bit (nvfp4.py:198-204): e2m1 nibble
+    values (high nibble = even N), times (e4m3 block scale x fp32 per-expert
+    global scale) computed in fp32, with a single rounding to bf16 at the
+    end. The result is TRANSIENT -- held only for this GEMM group and freed;
+    no dequantized state persists on the module (owner policy:
+    native-packed compute is the optimization target; this transient row
+    dequant is the tested first vehicle, spec section 2b.8).
+
+    Block scales are one E4M3 byte per 16 elements along K per output
+    column; the two nibbles of a byte consume adjacent columns' scale
+    bytes (2j, 2j+1), never one shared scale."""
+    if codes.dtype is not torch.uint8 or bscale.dtype is not torch.uint8:
+        raise ValueError("nvfp4 row dequant expects uint8 codes/bscale")
+    if bool(((bscale == 0x7F) | (bscale == 0xFF)).any()):
+        raise ValueError(
+            "nvfp4 bscale byte 0x7F/0xFF (E4M3 NaN) reached compute -- "
+            "tier/addressing fault, refusing to dequant")
+    K, half = codes.shape
+    n = half * 2
+    if bscale.shape != (K // 16, n):
+        raise ValueError(
+            f"nvfp4 bscale shape {tuple(bscale.shape)} != {((K // 16, n))}")
+    hi = (codes >> 4) & 0xF
+    lo = codes & 0xF
+    nib = torch.stack([hi, lo], dim=-1).reshape(K, n).long()
+    vals = _e2m1_table(codes.device)[nib]                       # [K, N] fp32
+    e4 = bscale.view(torch.float8_e4m3fn).to(torch.float32)     # [K/16, N]
+    total = e4 * scale.to(torch.float32).reshape(())            # fp32
+    w = (vals.view(K // 16, 16, n) * total.unsqueeze(1)).view(K, n)
+    return w.to(torch.bfloat16)
+
+
+def _swiglu7(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Producer activation (mh_moe_fwd.py:20-31): clamp(gate, max=7) *
+    sigmoid(1.702 * clamp(gate, max=7)) * (clamp(up, -7, 7) + 1) -- the
+    gate matrix is the swish side, up the +1 linear side (GPT-OSS form).
+    Computed fp32; caller casts (producer casts the result to the down
+    weight's bf16 before the second GEMM)."""
+    g = gate.clamp(max=7.0)
+    u = up.clamp(min=-7.0, max=7.0)
+    return g * torch.sigmoid(1.702 * g) * (u + 1.0)
+
+
 class CoreMultiHeadMoE(nn.Module):
     """Token-hidden layout: x is [-1, num_heads * d_head]; the token's stream
     is VIEWED as num_heads slots of d_head, and each slot routes independently
@@ -1232,8 +1294,10 @@ class CoreMultiHeadMoE(nn.Module):
     preview config). All expert rows of all heads live in three packed tensors
     with a shared leading dimension flatten_num_experts = num_heads *
     num_experts -- the expert id IS a row index; the batched tensors are the
-    table, no directory; nothing here ever materializes dequantized expert
-    weights.
+    table, no directory. No dequantized expert weight state ever persists:
+    the first compute vehicle dequantizes a single row transiently inside
+    one GEMM group (spec section 2b.8); the native-packed kernel pass
+    replaces even that.
     """
 
     _EXPERT_PARAM_NAMES = ("W_gate", "W_up", "W_down")
@@ -1309,7 +1373,7 @@ class CoreMultiHeadMoE(nn.Module):
         self.expert_source = None
 
     # -- expert storage lifecycle (producer primitives, kept for the
-    #    residency tiers: storage-free keeps Parameter objects and any
+    #    offload tier: storage-free keeps Parameter objects and any
     #    references valid while the bytes leave the card) --
 
     def _expert_storage_tensors(self) -> list[torch.Tensor]:
@@ -1415,6 +1479,27 @@ class CoreMultiHeadMoE(nn.Module):
         topk_probs = topk_probs * self.config.route_scale
         return topk_probs, topk_indices
 
+    def _row_bytes(self, row: int, device) -> dict:
+        """The nine packed tensors of one expert row, keyed by buffer name.
+        Supply order: tier row fault (offload mode), attached module tensors
+        (resident mode)."""
+        bases = ("W_gate", "W_up", "W_down")
+        suffixes = ("", "_bscale", "_scale")
+        if getattr(self, "experts_detached", False):
+            prefix = getattr(self, "expert_prefix", None)
+            if prefix is None:
+                raise RuntimeError(
+                    "magi2: detached MoE without expert_prefix (the holder "
+                    "sets it at attach; consumers must not invent paths)")
+            src = self.expert_source
+            if src is None:
+                raise RuntimeError(
+                    "magi2: detached tier has no expert_source attached; "
+                    "nothing addresses this row")
+            return src.load_expert(prefix, row, device)
+        return {f"{b}{x}": getattr(self, f"{b}{x}")[row]
+                for b in bases for x in suffixes}
+
     def _expert_apply(
         self,
         x_heads: torch.Tensor,
@@ -1422,12 +1507,43 @@ class CoreMultiHeadMoE(nn.Module):
         probs: torch.Tensor,
         expert_offsets: torch.Tensor,
     ) -> torch.Tensor:
-        # Card T3 replaces this with the packed-nvfp4 grouped GEMM (triton /
-        # torch._scaled_mm on sm_120). Raising is deliberate: the producer's
-        # kernel-side full-layer dequant (nvfp4_dequant_experts -> bf16 ->
-        # grouped GEMM) is banned as our runtime policy and must not sneak in
-        # as a "reference path".
-        raise NotImplementedError("magi2 expert grouped GEMM: card T3")
+        """Producer algorithm over the packed rows this module owns (spec
+        section 2b.8, owner: use the tested what-we-have vehicle first):
+        per active row a TRANSIENT row dequant (freed after the group),
+        fp32 gate/up GEMMs, swiglu7 in fp32, bf16 hidden into the fp32
+        down GEMM, probability weighting (already route_scale-multiplied
+        by the router), and an fp32 scatter-add.
+
+        The grouped-launch / native-OMMA kernel pass replaces this loop
+        (T3 proper). Persistent or whole-layer dequantized bf16 state
+        remains forbidden; the packed tier bytes stay file-exact."""
+        E, DH = self.num_experts, self.d_head
+        S = x_heads.size(0)
+        device = x_heads.device
+        counts = expert_offsets[1:] - expert_offsets[:-1]
+        active = counts.nonzero().flatten().tolist()
+        y = torch.zeros(S, self.num_heads, DH, dtype=torch.float32,
+                        device=device)
+        for e in active:
+            head_id = e // E
+            s0 = int(expert_offsets[e])
+            s1 = int(expert_offsets[e + 1])
+            tok = gather_ids[s0:s1].long()
+            p = probs[s0:s1].float()
+            wb = self._row_bytes(e, device)
+            x = x_heads[tok, head_id, :].float()
+            wg = _nvfp4_dequant_row(wb["W_gate"], wb["W_gate_bscale"],
+                                    wb["W_gate_scale"])
+            wu = _nvfp4_dequant_row(wb["W_up"], wb["W_up_bscale"],
+                                    wb["W_up_scale"])
+            gate_acc = x @ wg.float()
+            up_acc = x @ wu.float()
+            hidden = _swiglu7(gate_acc, up_acc).to(torch.bfloat16)
+            wd = _nvfp4_dequant_row(wb["W_down"], wb["W_down_bscale"],
+                                    wb["W_down_scale"])
+            y_e = hidden.float() @ wd.float()           # [m, DH] fp32
+            y[:, head_id, :].index_add_(0, tok, y_e * p[:, None])
+        return y.to(x_heads.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_heads = x.view(-1, self.num_heads, self.d_head)

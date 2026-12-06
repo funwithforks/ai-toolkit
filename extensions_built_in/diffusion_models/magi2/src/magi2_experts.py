@@ -19,9 +19,8 @@ reads of contiguous row ranges, no whole-file mmap, short reads fail loud).
 This is deliberately quant-agnostic: the bytes are opaque to the tier --
 codes/scales are interpreted only by the kernel layer.
 
-Residency policy (which experts to keep on GPU, the never-evict floor,
-decayed-usage swap) is NOT here -- that is the spec's residency-manager
-card. This file only answers "give me expert row(s) r of layer L on device D"
+This file holds no GPU residency policy -- it only answers
+"give me expert row(s) r of layer L on device D"
 and "how big is the static vs expert split", plus a loud refusal when a
 resident load cannot fit the detected card.
 """
@@ -61,8 +60,8 @@ class Magi2ExpertSource:
 
     Holds the file path and a cached header; opens the safetensors reader
     only when a fetch asks for bytes. The architecture module owns parameter
-    assignment; this class is consumed by the T3 kernel (and the future
-    residency manager) to fault selected expert rows onto a device."""
+    assignment; this class is consumed by the offload-mode row supply
+    (and the T3 kernel) to fault selected expert rows onto a device."""
 
     def __init__(self, file_path: str):
         self.file_path = file_path
@@ -103,7 +102,7 @@ class Magi2ExpertSource:
             self._keys = [k for k in list(self._ws.keys()) if is_expert_key(k)]
         return self._keys
 
-    # -- faults (what the T3 kernel / residency manager calls) -------------
+    # -- faults (what the offload-mode row supply / T3 kernel calls) -----
 
     def load_rows(self, key: str, rows, device) -> torch.Tensor:
         """Selected rows of one expert tensor, with its shipped dtype and
@@ -119,7 +118,7 @@ class Magi2ExpertSource:
                     device) -> dict[str, torch.Tensor]:
         """All nine packed tensors of one expert (codes + block scales +
         global scales for gate/up/down) as single-row tensors, keyed by
-        buffer name. This is the residency tier's unit of residency: one
+        buffer name. This is the disk tier's fault unit: one
         expert = one set of nine row faults, ~540 KiB total."""
         out: dict[str, torch.Tensor] = {}
         for base in _EXPERT_BASES:

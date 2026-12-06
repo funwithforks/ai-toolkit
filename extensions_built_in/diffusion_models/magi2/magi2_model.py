@@ -457,8 +457,8 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         nvfp4 rows) is either resident (workstation) or addressed from disk
         by row (model_kwargs expert_offload=true, the 32 GB desktop): in
         offload mode the nine packed tensors per MoE layer are dropped from
-        module state and fetched row-wise by the residency tier / T3 kernel
-        through Magi2ExpertSource. No dequantized expert tensor is ever
+        module state and fetched row-wise from the disk tier through
+        Magi2ExpertSource (the T3 kernel replaces that loop). No dequantized expert tensor is ever
         module state in either mode; quantize requests are refused (the
         shipped mixed precision IS the trained state)."""
         if self.model_config.quantize:
@@ -541,10 +541,13 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
 
         freed = 0
         if expert_offload:
-            for _, moe in transformer.named_modules():
+            for name, moe in transformer.named_modules():
                 if isinstance(moe, CoreMultiHeadMoE):
                     freed += moe.detach_experts_()
                     moe.expert_source = source
+                    # the module path IS the checkpoint key prefix; the
+                    # tier row reads key off it
+                    moe.expert_prefix = name
             moe_count = sum(1 for m in transformer.modules()
                             if isinstance(m, CoreMultiHeadMoE))
             self.print_and_status_update(
