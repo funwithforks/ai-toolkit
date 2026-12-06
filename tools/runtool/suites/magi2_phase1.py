@@ -31,6 +31,12 @@ WeightSource.get(key)[rows] reference in list and slice forms, timing the
 cold single-row faults before the cache-warming reference read -- the
 measured baseline for the tier's 9-range 540 KiB geometry. The grader
 never downloads: no file under MODELS_PATH is an issue naming the path.
+A third sub-arm (model_kwargs expert_forward_smoke) loads the model in
+the grader, runs the packed synthetic forward twice (finite +
+deterministic), and re-checks the durable invariants: router decision
+semantics (unbiased-probs margin vs biased, ids sanity, CSR
+determinism, route_norm sums) and expert row dequant against an
+independently written reference; metrics fwd_*.
 """
 
 import json
@@ -107,6 +113,17 @@ _METRICS = {
     "expert_fault_ms_p50": "median cold 9-range whole-expert fault (ms)",
     "gpu_peak_mib": "peak GPU memory during the run (kit mem watcher)",
     "rss_peak_mib": "peak host RSS of the run's process group (kit mem watcher)",
+    # -- forward smoke sub-arm (model_kwargs expert_forward_smoke) --
+    "fwd_load_s": "grader-side transformer load seconds",
+    "fwd_s": "packed synthetic forward seconds (first of two)",
+    "fwd_pulls": "expert rows pulled across both forwards",
+    "fwd_pull_gib": "GiB of expert rows pulled across both forwards",
+    "fwd_finite": "forward output all-finite (1=ok)",
+    "fwd_deterministic": "two identical forwards agree bit-for-bit (1=ok)",
+    "fwd_mean_abs": "mean |output| (determinism reference value)",
+    "fwd_dequant_mismatches": "row dequant vs independent reference (must be 0)",
+    "fwd_router_ids_ok": "router ids pass sanity shape/range/uniqueness (1=ok)",
+    "fwd_csr_deterministic": "CSR sort reproducible (1=ok)",
 }
 
 
@@ -239,7 +256,7 @@ def _readback_experts(paths, summary):
                 for base in _EXPERT_BASES for suf in _EXPERT_SUFFIXES]
         _evict([rg for k in keys for e in rows
                 for rg in _row_ranges(k, [e])])
-        # phase 1 (timed): the tier's unit of residency -- nine cold
+        # phase 1 (timed): the tier's fault unit -- nine cold
         # single-row faults per expert, all before any whole-tensor read
         faulted = {}
         for e in rows:
@@ -297,6 +314,208 @@ def _readback_experts(paths, summary):
         "expert_fault_ms_p50": _pct(expert_ms, 0.5),
     }
     with open(os.path.join(paths.artifacts, "magi2_experts.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    summary.update(out)
+
+
+def _independent_nvfp4_row_ref(codes, bscale, scale):
+    """Reference row dequant written independently of the arch module
+    (grader copy, per the checkpoint spec: e2m1 table [0,.5,1,1.5,2,3,4,6]
+    + negatives, HIGH nibble = even N; one E4M3 per 16 K-elements per
+    column; fp32 product, single bf16 round). Deliberately not importing
+    the code under test -- catches implementation drift on real bytes
+    after the fact; the definitive producer bit-compare lives at the
+    step-0/ComfyUI gate."""
+    vals = torch.tensor([0.0, .5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                         -0.0, -.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+                        dtype=torch.float32, device=codes.device)
+    k, half = codes.shape
+    n = half * 2
+    hi = (codes >> 4) & 0xF
+    lo = codes & 0xF
+    nib = torch.stack([hi, lo], dim=-1).reshape(k, n).long()
+    e4 = bscale.view(torch.float8_e4m3fn).to(torch.float32)
+    total = e4 * scale.to(torch.float32).reshape(())
+    w = (vals[nib].view(k // 16, 16, n) * total.unsqueeze(1)).view(k, n)
+    return w.to(torch.bfloat16)
+
+
+def _readback_forward(paths, summary):
+    """Grader-side full-transformer forward on real bytes plus durable
+    invariants for the pieces that were previously only proven in throwaway
+    scripts: expert row compute vs an independently written dequant
+    reference, and router decision semantics (unbiased probabilities with
+    biased selection, route_norm sums, CSR determinism) re-checked on real
+    weights without importing the code under test for the references.
+
+    Loads the model fresh (run.py exited, so the card is free), streams
+    the static portion, feeds a packed synthetic batch (video 2x16x16
+    @48ch + 16 audio rows @64 + 32 text rows @5120, seed 42) twice for
+    determinism, and writes artifacts/magi2_forward.json. The producer-
+    side QUALITY verdict stays where doctrine puts it -- owner ComfyUI
+    review at step-0; this grades that the chain runs, is finite,
+    deterministic, and numerically honest."""
+    import time
+
+    import yaml
+
+    from extensions_built_in.diffusion_models.magi2.magi2_model import Magi2Model
+    from extensions_built_in.diffusion_models.magi2.src.magi2_dit import (
+        Modality,
+        VarlenHandler,
+        _nvfp4_dequant_row,
+        flash_mh_moe_global_sort,
+    )
+    from extensions_built_in.diffusion_models.magi2.src.magi2_experts import (
+        Magi2ExpertSource,
+    )
+    from toolkit.accelerator import get_accelerator
+    from toolkit.config_modules import ModelConfig
+    from toolkit.paths import MODELS_PATH
+    from toolkit.util.get_model import get_model_class
+
+    rel = Magi2Model._DIT_FILE
+    candidates = [os.path.join(MODELS_PATH, rel),
+                  os.path.join(MODELS_PATH, "diffusion_models", rel),
+                  os.path.join(MODELS_PATH, rel.rsplit("/", 1)[-1])]
+    dit = next((c for c in candidates if os.path.isfile(c)), None)
+    if dit is None:
+        summary["issues"].append("forward smoke: DiT absent under MODELS_PATH")
+        return
+
+    with open(os.path.join(paths.artifacts, "config.yaml")) as f:
+        cfg = yaml.safe_load(f)
+    proc = cfg["config"]["process"][0]
+    train = proc["train"]
+    mc = ModelConfig(**proc["model"])
+    model = get_model_class(mc)(
+        device=get_accelerator().device, model_config=mc,
+        dtype=str(train.get("dtype", "bf16")))
+    t0 = time.perf_counter()
+    model.load_transformer()
+    load_s = time.perf_counter() - t0
+    tr = model.model
+    dev = model.device_torch
+
+    # pull census via the shared tier (wrap once; every MoE shares it)
+    moe = next(m for m in tr.modules() if type(m).__name__ == "CoreMultiHeadMoE")
+    pulls = {"n": 0, "bytes": 0}
+    orig = moe.expert_source.load_expert
+
+    def counted(prefix, expert_id, device, **kw):
+        pulls["n"] += 1
+        pulls["bytes"] += 540 * 1024 + 36
+        return orig(prefix, expert_id, device, **kw)
+    moe.expert_source.load_expert = counted
+
+    Sv, Sa, St = 2 * 16 * 16, 16, 32
+    S = Sv + Sa + St
+    g = torch.Generator(device=dev).manual_seed(42)
+    x = torch.zeros(S, 5120, dtype=torch.float32, device=dev)
+    x[:Sv, :48] = torch.randn(Sv, 48, generator=g, device=dev) * 0.5
+    x[Sv:Sv + Sa, :64] = torch.randn(Sa, 64, generator=g, device=dev) * 0.5
+    x[Sv + Sa:, :] = torch.randn(St, 5120, generator=g, device=dev) * 0.02
+    mapping = torch.full((S,), Modality.TEXT, dtype=torch.int64, device=dev)
+    mapping[:Sv] = Modality.VIDEO
+    mapping[Sv:Sv + Sa] = Modality.AUDIO
+    coords = torch.zeros(S, 9, dtype=torch.float32, device=dev)
+    tv = torch.arange(Sv, device=dev)
+    coords[:Sv, 0] = (tv // 256).float()
+    coords[:Sv, 1] = ((tv % 256) // 16).float()
+    coords[:Sv, 2] = (tv % 16).float()
+    coords[:Sv, 3:6] = torch.tensor([2., 16., 16.], device=dev)
+    coords[:Sv, 6:9] = torch.tensor([2., 16., 16.], device=dev)
+    coords[Sv:Sv + Sa, 0] = torch.arange(Sa, device=dev).float() / 2
+    coords[Sv:Sv + Sa, 3:6] = torch.tensor([8., 1., 1.], device=dev)
+    coords[Sv:Sv + Sa, 6:9] = torch.tensor([8., 1., 1.], device=dev)
+    coords[Sv + Sa:, 3:6] = 1
+    coords[Sv + Sa:, 6:9] = 1
+    vh = VarlenHandler(
+        cu_seqlens_q=torch.tensor([0, S], dtype=torch.int32, device=dev),
+        cu_seqlens_k=torch.tensor([0, S], dtype=torch.int32, device=dev),
+        max_seqlen_q=S, max_seqlen_k=S)
+    with torch.no_grad():
+        t1 = time.perf_counter()
+        out1 = tr(x, coords, mapping, vh)
+        fwd_s = time.perf_counter() - t1
+        out2 = tr(x, coords, mapping, vh)
+    deterministic = bool(torch.equal(out1, out2))
+    finite = bool(torch.isfinite(out1.float()).all())
+    if not finite:
+        summary["issues"].append("forward smoke: non-finite output")
+    if not deterministic:
+        summary["issues"].append("forward smoke: outputs differ across runs")
+
+    # router decision-semantics regression on real weights (independent
+    # recomputation, not the module): biased selection + unbiased probs,
+    # route_norm sums, CSR determinism, ids sanity
+    H, E, DH = moe.num_heads, moe.num_experts, moe.d_head
+    S2 = 64
+    g2 = torch.Generator(device=dev).manual_seed(42)
+    xh = (torch.randn(S2, H, DH, generator=g2, device=dev) * 0.05).to(torch.bfloat16)
+    r2 = moe._route(xh)
+    probs2, ids2 = r2
+    logits = torch.einsum(
+        "shd,hed->hse", xh.float(),
+        moe.gate.view(H, E, DH).float())
+    bias = moe.router.expert_bias.view(H, E)
+    unb = torch.sigmoid(logits.gather(-1, ids2))
+    norm_u = unb / unb.abs().sum(-1, keepdim=True).clamp_min(1e-12)
+    d_unb = (probs2 / probs2.new_tensor(4.9) - norm_u).abs().max().item()
+    biased = unb + bias.unsqueeze(1).expand(H, S2, E).gather(-1, ids2)
+    norm_b = biased / biased.abs().sum(-1, keepdim=True).clamp_min(1e-12)
+    d_bias = (probs2 / probs2.new_tensor(4.9) - norm_b).abs().max().item()
+    sum_err = ((probs2.sum(-1) - 4.9).abs().max()).item()
+    ids_ok = bool(ids2.min() >= 0 and ids2.max() < E
+                  and ids2.shape[-1] == moe.topk
+                  and all(len(set(ids2[h, s].tolist())) == ids2.shape[-1]
+                          for h in range(H) for s in range(4)))
+    c1 = flash_mh_moe_global_sort(topk_probs=probs2.clone(),
+                                  topk_indices=ids2.clone(), num_experts=E)
+    c2 = flash_mh_moe_global_sort(topk_probs=probs2.clone(),
+                                  topk_indices=ids2.clone(), num_experts=E)
+    csr_det = all(torch.equal(a, b) for a, b in zip(c1, c2))
+    if d_unb > 1e-5:
+        summary["issues"].append(
+            f"router regression: probs off unbiased by {d_unb:.2e}")
+    if d_bias < 1e-3:
+        summary["issues"].append(
+            "router regression: probs indistinguishable from BIASED gather")
+    if not (ids_ok and csr_det and sum_err < 1e-3):
+        summary["issues"].append(
+            f"router regression: ids_ok={ids_ok} csr_det={csr_det} "
+            f"sum_err={sum_err:.2e}")
+
+    # expert row compute vs the independent reference on real bytes
+    ws_src = Magi2ExpertSource(dit)
+    P = "block.layers.20.mlp.moe_mlp"
+    one = ws_src.load_expert(P, 1537, "cpu")
+    deq_mism = 0
+    for b in ("W_gate", "W_up", "W_down"):
+        # load_expert returns the leading-row-dim-1 form; the dequant
+        # (and the reference) take one squeezed row
+        mine = _nvfp4_dequant_row(one[f"{b}"][0], one[f"{b}_bscale"][0],
+                                  one[f"{b}_scale"][0])
+        theirs = _independent_nvfp4_row_ref(one[f"{b}"][0],
+                                            one[f"{b}_bscale"][0],
+                                            one[f"{b}_scale"][0])
+        if not torch.equal(mine, theirs):
+            deq_mism += 1
+            summary["issues"].append(
+                f"forward smoke: dequant drift vs independent ref on {b}")
+
+    out = {"fwd_load_s": round(load_s, 1), "fwd_s": round(fwd_s, 1),
+           "fwd_pulls": pulls["n"],
+           "fwd_pull_gib": round(pulls["bytes"] / 2**30, 2),
+           "fwd_finite": int(finite),
+           "fwd_deterministic": int(deterministic),
+           "fwd_mean_abs": round(out1.float().abs().mean().item(), 4),
+           "fwd_dequant_mismatches": deq_mism,
+           "fwd_router_unbiased_err": round(d_unb, 9),
+           "fwd_router_biased_margin": round(d_bias, 6),
+           "fwd_router_sum_err": round(sum_err, 8),
+           "fwd_router_ids_ok": int(ids_ok), "fwd_csr_deterministic": int(csr_det)}
+    with open(os.path.join(paths.artifacts, "magi2_forward.json"), "w") as f:
         json.dump(out, f, indent=1)
     summary.update(out)
 
@@ -471,6 +690,9 @@ def _readback(paths, params, cfg_path, job_dir):
 
     if 3 in phases:
         _readback_experts(paths, summary)
+        mk = model.model_config.model_kwargs
+        if bool(mk.get("expert_forward_smoke", False)):
+            _readback_forward(paths, summary)
 
     out = os.path.join(paths.artifacts, "magi2_cache.json")
     os.makedirs(paths.artifacts, exist_ok=True)
@@ -514,7 +736,11 @@ def _parse(paths: RunPaths, params):
               "dit_static_gib", "dit_tier_gib", "dit_tier_keys",
               "readback_experts", "readback_tensors", "readback_mismatch",
               "row_fault_ms_p50", "row_fault_ms_max", "expert_fault_ms_p50",
-              "gpu_peak_mib", "rss_peak_mib"):
+              "gpu_peak_mib", "rss_peak_mib",
+              "fwd_load_s", "fwd_s", "fwd_pulls", "fwd_pull_gib",
+              "fwd_finite", "fwd_deterministic", "fwd_mean_abs",
+              "fwd_dequant_mismatches", "fwd_router_ids_ok",
+              "fwd_csr_deterministic"):
         out[k] = data.get(k)
     lat_dt = data.get("latent_dtypes") or []
     out["latent_fp16"] = data.get("videos_cached") if lat_dt == ["torch.float16"] else 0
