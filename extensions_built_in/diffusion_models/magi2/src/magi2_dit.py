@@ -23,7 +23,9 @@ verbatim; what is deliberately absent:
   fork trains one model per device; ``ep_size``/``cp_size`` are fixed to 1,
   so every EP/CP branch that was identity at world-size 1 is gone.
 * the Dynamo custom-op boundary + module registry used to make the producer's
-  torch.compile graph stabbable; re-add around kernels in T3 if needed.
+  torch.compile graph stabbable; the producer's @torch.compile wrappers are
+  dropped on import -- torch.compile is not a shipped optimization here
+  (bookend only), and the wrapped functions keep their verbatim math.
 * the MHC/RMSNorm Triton kernels -- the producer ships torch fallbacks for
   every one of them; the fallbacks ARE the math and are what we vendor.
   Triton variants are T3 optimizations, not correctness.
@@ -83,7 +85,6 @@ class Modality(IntEnum):
     TIME = 3
 
 
-@torch.compile
 def swiglu7(
     x, alpha: float = 1.702, limit: float = 7.0, out_dtype: torch.dtype | None = None
 ):
@@ -334,7 +335,6 @@ class MultiModalityRMSNorm(nn.Module):
             x, modality_dispatcher, target_dtype
         )
 
-    @torch.compile(dynamic=True, fullgraph=False)
     def _forward_multi_experts_torch_impl(
         self,
         x: torch.Tensor,
@@ -362,7 +362,6 @@ class MultiModalityRMSNorm(nn.Module):
     ) -> torch.Tensor:
         return self._forward_single_expert_torch_impl(x, target_dtype)
 
-    @torch.compile(dynamic=True, fullgraph=False)
     def _forward_single_expert_torch_impl(
         self, x: torch.Tensor, target_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
@@ -1345,16 +1344,23 @@ class CoreMultiHeadMoE(nn.Module):
             # Block scales must never hold uninitialized values (0x7F / 0xFF
             # are E4M3 NaN); registered non-persistent like the producer,
             # which means the loader assigns them explicitly from the
-            # checkpoint keys W_{gate,up,down}_bscale / _scale.
+            # checkpoint keys W_{gate,up,down}_bscale / _scale. Built on
+            # meta, not zero-filled CPU: init_empty_weights does not
+            # redirect register_buffer, so eager zeros here would pin
+            # ~180 MiB/layer (6.5 GiB across the model) of host memory that
+            # the loader then throws away; meta tensors cannot be read by
+            # accident and the loader's still-meta scan is the guarantee
+            # that none stay unassigned.
             self.register_buffer(
                 f"{name}_bscale",
-                torch.zeros(self.flatten_num_experts, d_in // 16, d_out,
-                            dtype=torch.uint8),
+                torch.empty(self.flatten_num_experts, d_in // 16, d_out,
+                            dtype=torch.uint8, device="meta"),
                 persistent=False,
             )
             self.register_buffer(
                 f"{name}_scale",
-                torch.zeros(self.flatten_num_experts, dtype=torch.float32),
+                torch.empty(self.flatten_num_experts, dtype=torch.float32,
+                            device="meta"),
                 persistent=False,
             )
 
@@ -1419,8 +1425,8 @@ class CoreMultiHeadMoE(nn.Module):
         no module state holds their (unmaterialized) meta storage -- then a
         whole-model ``.to(device)`` cannot materialize 56.95 GiB of
         uninitialized memory.
-        The residency tier / T3 kernel re-supplies rows via the expert
-        source. Returns bytes freed. ``gate`` and the router biases stay:
+        The offload tier (via the expert source) / T3 kernel re-supplies
+        rows. Returns bytes freed. ``gate`` and the router biases stay:
         predicting a hit needs them resident."""
         freed = 0
         for base in ("W_gate", "W_up", "W_down"):
@@ -1496,7 +1502,13 @@ class CoreMultiHeadMoE(nn.Module):
                 raise RuntimeError(
                     "magi2: detached tier has no expert_source attached; "
                     "nothing addresses this row")
-            return src.load_expert(prefix, row, device)
+            rows = src.load_expert(prefix, row, device)
+            # load_expert answers one-row units (leading dim 1); this
+            # consumer wants the bare 2-D row like the attached path
+            return {
+                k: (v[0] if v.dim() == 3 and v.shape[0] == 1 else v)
+                for k, v in rows.items()
+            }
         return {f"{b}{x}": getattr(self, f"{b}{x}")[row]
                 for b in bases for x in suffixes}
 
