@@ -1,0 +1,946 @@
+/* expert_io.cpp -- expert fault engine (C ABI core; see expert_engine.h).
+ *
+ * Batch model: a fault call expands (keys x rows) jobs into chunk-sized
+ * slabs and issues every read immediately (io_uring batch or the preadv
+ * worker pool). Each chunk's single H2D cudaMemcpyAsync goes to the
+ * caller's stream the moment that chunk's reads complete, so chunk k+1's
+ * reads overlap chunk k's DMA. The consumer thread owns submission and
+ * completion (single-consumer contract from the header); pool-backend
+ * reads execute on worker threads.
+ *
+ * Slabs are transfer staging: bytes are valid from the fault call that
+ * returned the handle until its ei_release. Nothing here implements
+ * retention, admission, or any residency policy across calls.
+ *
+ * Read scope is exact byte arithmetic the caller registered (row r of a
+ * region = [base_off + r*row_bytes, +row_bytes)); the engine parses no
+ * checkpoint headers and knows nothing about any particular model.
+ */
+#include "expert_engine.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <linux/io_uring.h>
+
+constexpr uint64_t kDefaultSlabBytes = 32ull << 20;
+constexpr int kDefaultRingDepth = 3;
+constexpr int kPoolWorkers = 8;
+constexpr unsigned kUringEntries = 1024;
+
+/* ------------------------------------------------------------------ */
+/* io_uring minimal wrapper (UAPI only, no liburing).                  */
+/* Fixed file; plain (unregistered) buffers: pinned staging pages are  */
+/* already non-movable, so IORING_REGISTER_BUFFERS saves nothing here;  */
+/* revisit under measurement if profiling says otherwise.              */
+/* ------------------------------------------------------------------ */
+struct Uring {
+    int fd = -1;
+    struct io_uring_sqe *sqes = nullptr;
+    struct io_uring_cqe *cqes = nullptr;
+    unsigned *sq_head = nullptr, *sq_tail = nullptr, *sq_ring_mask = nullptr,
+             *sq_array = nullptr;
+    unsigned *cq_head = nullptr, *cq_tail = nullptr, *cq_ring_mask = nullptr,
+             *cq_overflow = nullptr;
+    void *sq_mmap = nullptr, *cq_mmap = nullptr, *sqe_mmap = nullptr;
+    size_t sq_sz = 0, cq_sz = 0, sqe_sz = 0;
+    unsigned submitted = 0;  /* SQEs accepted by the kernel */
+
+    bool setup(unsigned entries) {
+        struct io_uring_params p;
+        memset(&p, 0, sizeof(p));
+        fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+        if (fd < 0) return false;
+        sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+        cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+        sqe_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+        sq_mmap = mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        if (sq_mmap == MAP_FAILED) { teardown(); return false; }
+        cq_mmap = mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+        if (cq_mmap == MAP_FAILED) { teardown(); return false; }
+        sqe_mmap = mmap(nullptr, sqe_sz, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+        if (sqe_mmap == MAP_FAILED) { teardown(); return false; }
+        sqes = static_cast<struct io_uring_sqe *>(sqe_mmap);
+        char *sqb = static_cast<char *>(sq_mmap);
+        char *cqb = static_cast<char *>(cq_mmap);
+        cqes = reinterpret_cast<struct io_uring_cqe *>(cqb + p.cq_off.cqes);
+        sq_head = reinterpret_cast<unsigned *>(sqb + p.sq_off.head);
+        sq_tail = reinterpret_cast<unsigned *>(sqb + p.sq_off.tail);
+        sq_ring_mask = reinterpret_cast<unsigned *>(sqb + p.sq_off.ring_mask);
+        sq_array = reinterpret_cast<unsigned *>(sqb + p.sq_off.array);
+        cq_head = reinterpret_cast<unsigned *>(cqb + p.cq_off.head);
+        cq_tail = reinterpret_cast<unsigned *>(cqb + p.cq_off.tail);
+        cq_ring_mask = reinterpret_cast<unsigned *>(cqb + p.cq_off.ring_mask);
+        cq_overflow = reinterpret_cast<unsigned *>(cqb + p.cq_off.overflow);
+        return true;
+    }
+
+    void teardown() {
+        if (sq_mmap) munmap(sq_mmap, sq_sz);
+        if (cq_mmap) munmap(cq_mmap, cq_sz);
+        if (sqe_mmap) munmap(sqe_mmap, sqe_sz);
+        sq_mmap = cq_mmap = sqe_mmap = nullptr;
+        sqes = nullptr;
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
+
+    bool register_fd(int file_fd) {
+        return (int)syscall(__NR_io_uring_register, fd, IORING_REGISTER_FILES,
+                            &file_fd, 1) == 0;
+    }
+
+    bool sq_full() const {
+        return *sq_tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE) >=
+               (unsigned)(*sq_ring_mask + 1);
+    }
+
+    bool queue_read(void *buf, unsigned len, long long off, uint64_t tag) {
+        if (sq_full()) return false;
+        unsigned tail = *sq_tail;
+        struct io_uring_sqe &sqe = sqes[tail & *sq_ring_mask];
+        memset(&sqe, 0, sizeof(sqe));
+        sqe.opcode = IORING_OP_READ;
+        sqe.flags = IOSQE_FIXED_FILE;
+        sqe.fd = 0;  /* index into the registered file table (size 1) */
+        sqe.off = off;
+        sqe.addr = reinterpret_cast<__u64>(buf);
+        sqe.len = len;
+        sqe.user_data = tag;
+        sq_array[tail & *sq_ring_mask] = tail;
+        __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    void kick() {
+        unsigned to_submit = *sq_tail - submitted;
+        if (!to_submit) return;
+        long r;
+        do {
+            r = syscall(__NR_io_uring_enter, fd, to_submit, 0u, 0, nullptr,
+                        (size_t)0);
+        } while (r < 0 && errno == EINTR);
+        if (r > 0) submitted += (unsigned)r;
+    }
+
+    /* Block for at least one completion; cb sees every CQE it consumes.
+     * false only when io_uring_enter failed outright. */
+    template <typename Fn>
+    bool reap_one_blocking(Fn cb) {
+        kick();
+        for (;;) {
+            unsigned head = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
+            unsigned tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            if (head != tail) {
+                cb(cqes[head & *cq_ring_mask]);
+                __atomic_store_n(cq_head, head + 1, __ATOMIC_RELEASE);
+                return true;
+            }
+            long r = syscall(__NR_io_uring_enter, fd, 0u, 1u,
+                             IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) return false;
+        }
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* chunks, slabs, jobs, source                                         */
+/* ------------------------------------------------------------------ */
+struct Slab {
+    void *host = nullptr;
+    void *dev = nullptr;  /* device mirror; GPU slabs only */
+    bool pinned = false;
+};
+
+struct Chunk {
+    Slab *slab = nullptr;
+    std::vector<EiEntry> entries;
+    std::atomic<int> pending{0};
+    bool is_gpu = false;
+    bool reads_done = false;
+    bool ev_done = false;   /* cpu chunks start done; gpu after event sync */
+    bool failed = false;
+    int err_code = EI_OK;
+    std::string err;
+    cudaEvent_t ev = nullptr;
+};
+
+/* One submitted read. Shared by both backends: uring completes via its
+ * CQE (tag = index into the batch job table), the pool via worker call. */
+struct JobCtx {
+    Chunk *chunk;
+    void *dst;
+    uint64_t len;
+    long long off;   /* file offset, for error strings */
+};
+
+struct EiSource {
+    int fd = -1;
+    std::string label;
+    std::vector<EiKeySpec> keys;
+    std::map<uint32_t, size_t> key_index;
+
+    int backend = EI_BACKEND_POOL;
+    uint64_t slab_bytes = kDefaultSlabBytes;
+    int ring_depth = kDefaultRingDepth;
+
+    Uring ring;
+
+    std::vector<Slab *> cpu_free, gpu_free;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<JobCtx *> jobq;  /* POOL backend work queue */
+    bool quit = false;
+    std::vector<std::thread> workers;
+
+    uint64_t next_handle = 1;
+    std::map<uint64_t, Chunk *> chunks;
+
+    int64_t *offs_pinned = nullptr;  /* CSR offsets D2H scratch */
+    size_t offs_cap = 0;
+};
+
+static std::string ename(EiSource *s, uint32_t key_id) {
+    auto it = s->key_index.find(key_id);
+    if (it == s->key_index.end()) return "key#" + std::to_string(key_id);
+    const char *n = s->keys[it->second].name;
+    return n ? std::string(n) : ("key#" + std::to_string(key_id));
+}
+
+/* Complete one read outcome on its chunk (shared by both backends).
+ * `ok` false with a prepared error string. Locks per mutation. */
+static void job_done(EiSource *s, JobCtx *j, bool ok, const std::string &err) {
+    std::lock_guard<std::mutex> lk(s->mu);
+    Chunk *c = j->chunk;
+    if (!ok && !c->failed) {
+        c->failed = true;
+        c->err_code = EI_ERR_IO;
+        c->err = err;
+    }
+    if (--c->pending == 0) c->reads_done = true;
+    s->cv.notify_all();
+}
+
+/* ---- slab pool ---- */
+static Slab *slab_take(EiSource *s, bool is_gpu) {
+    std::vector<Slab *> &fl = is_gpu ? s->gpu_free : s->cpu_free;
+    if (!fl.empty()) {
+        Slab *sl = fl.back();
+        fl.pop_back();
+        return sl;
+    }
+    Slab *sl = new Slab();
+    size_t sz = (size_t)s->slab_bytes;
+    if (is_gpu) {
+        if (cudaHostAlloc(&sl->host, sz, cudaHostAllocDefault) != cudaSuccess) {
+            delete sl;
+            return nullptr;
+        }
+        sl->pinned = true;
+        if (cudaMalloc(&sl->dev, sz) != cudaSuccess) {
+            cudaFreeHost(sl->host);
+            delete sl;
+            return nullptr;
+        }
+    } else {
+        sl->host = aligned_alloc(4096, (sz + 4095) / 4096 * 4096);
+        if (!sl->host) {
+            delete sl;
+            return nullptr;
+        }
+    }
+    return sl;
+}
+
+static void slab_give(EiSource *s, Slab *slab, bool is_gpu) {
+    std::vector<Slab *> &fl = is_gpu ? s->gpu_free : s->cpu_free;
+    if ((int)fl.size() >= s->ring_depth) {
+        if (is_gpu) {
+            cudaDeviceSynchronize();  /* may be freed from an arbitrary
+                                         thread (front-end GC); no DMA may
+                                         be in flight against these pages */
+            cudaFree(slab->dev);
+            cudaFreeHost(slab->host);
+        } else {
+            free(slab->host);
+        }
+        delete slab;
+    } else {
+        fl.push_back(slab);
+    }
+}
+
+/* ---- reads ---- */
+static bool read_job(EiSource *s, JobCtx *j, std::string &err) {
+    char *p = static_cast<char *>(j->dst);
+    uint64_t got = 0;
+    while (got < j->len) {
+        struct iovec iov{p + got, (size_t)(j->len - got)};
+        ssize_t n = preadv(s->fd, &iov, 1, j->off + (long long)got);
+        if (n == 0) {
+            err = "expert_io: " + s->label + ": EOF after " +
+                  std::to_string(got) + "/" + std::to_string(j->len) +
+                  " bytes at offset " + std::to_string(j->off);
+            return false;
+        }
+        if (n < 0) {
+            err = "expert_io: " + s->label + ": pread at offset " +
+                  std::to_string(j->off) + ": " + strerror(errno);
+            return false;
+        }
+        got += (uint64_t)n;
+    }
+    return true;
+}
+
+static void pool_worker(EiSource *s) {
+    for (;;) {
+        JobCtx *job = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(s->mu);
+            s->cv.wait(lk, [&] { return s->quit || !s->jobq.empty(); });
+            if (s->quit) return;
+            job = s->jobq.front();
+            s->jobq.pop_front();
+        }
+        std::string err;
+        bool ok = read_job(s, job, err);
+        job_done(s, job, ok, err);
+    }
+}
+
+/* Issue a chunk's H2D DMA (consumer thread; after its reads completed). */
+static bool chunk_dma(EiSource *s, Chunk *c, cudaStream_t stream, char *eb,
+               size_t ebn) {
+    if (!c->is_gpu) {
+        c->ev_done = true;
+        return true;
+    }
+    uint64_t used = 0;
+    for (auto &e : c->entries)
+        used = std::max(used, e.offset_in_slab + e.length);
+    if (used == 0) {
+        c->ev_done = true;
+        return true;
+    }
+    cudaError_t e1 = cudaMemcpyAsync(c->slab->dev, c->slab->host, used,
+                                     cudaMemcpyHostToDevice, stream);
+    if (e1 != cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: cudaMemcpyAsync: %s",
+                     s->label.c_str(), cudaGetErrorString(e1));
+        return false;
+    }
+    if (!c->ev) {
+        if (cudaEventCreateWithFlags(&c->ev, cudaEventDisableTiming) !=
+            cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: cudaEventCreate failed",
+                         s->label.c_str());
+            return false;
+        }
+    }
+    cudaError_t e2 = cudaEventRecord(c->ev, stream);
+    if (e2 != cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: cudaEventRecord: %s",
+                     s->label.c_str(), cudaGetErrorString(e2));
+        return false;
+    }
+    return true;
+}
+
+/* ---- batch core ---- */
+static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
+                   const uint64_t *rows, int n_rows, bool is_gpu,
+                   cudaStream_t stream, uint64_t *out_handles,
+                   int max_handles, int *n_out, char *eb, size_t ebn) {
+    *n_out = 0;
+    if (n_keys <= 0 || n_rows == 0) return EI_OK;
+    for (int i = 0; i < n_keys; i++) {
+        if (!s->key_index.count(key_ids[i])) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: unknown key_id %u",
+                         s->label.c_str(), key_ids[i]);
+            return EI_ERR_INVALID;
+        }
+    }
+    for (int i = 0; i < n_keys; i++) {
+        const EiKeySpec &ks = s->keys[s->key_index[key_ids[i]]];
+        if (ks.row_bytes > s->slab_bytes) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: key %s row_bytes %llu exceeds "
+                         "slab_bytes %llu",
+                         s->label.c_str(), ename(s, key_ids[i]).c_str(),
+                         (unsigned long long)ks.row_bytes,
+                         (unsigned long long)s->slab_bytes);
+            return EI_ERR_INVALID;
+        }
+        for (int r = 0; r < n_rows; r++) {
+            if (rows[r] >= ks.n_rows) {
+                if (eb && ebn)
+                    snprintf(eb, ebn,
+                             "expert_io: %s: row %llu out of range [0,%llu) "
+                             "for key %s",
+                             s->label.c_str(), (unsigned long long)rows[r],
+                             (unsigned long long)ks.n_rows,
+                             ename(s, key_ids[i]).c_str());
+                return EI_ERR_INVALID;
+            }
+        }
+    }
+
+    /* ---- plan chunks (keys outer, rows inner; packing order == entry
+     * order == job order, so dst derivation is exact) ---- */
+    std::vector<std::vector<EiEntry>> entries;
+    std::vector<uint64_t> used;
+    entries.emplace_back();
+    used.push_back(0);
+    for (int i = 0; i < n_keys; i++) {
+        const EiKeySpec &ks = s->keys[s->key_index[key_ids[i]]];
+        for (int r = 0; r < n_rows; r++) {
+            if (used.back() + ks.row_bytes > s->slab_bytes &&
+                used.back() > 0) {
+                entries.emplace_back();
+                used.push_back(0);
+            }
+            entries.back().push_back(
+                EiEntry{key_ids[i], rows[r], used.back(), ks.row_bytes});
+            used.back() += ks.row_bytes;
+        }
+    }
+    if ((int)entries.size() > max_handles) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: batch needs %zu slabs > max_handles %d",
+                     s->label.c_str(), entries.size(), max_handles);
+        return EI_ERR_FULL;
+    }
+
+    /* ---- bind slabs + chunks + jobs ---- */
+    std::vector<Chunk *> batch;
+    std::vector<JobCtx> jobs;
+    int rc = EI_OK;
+    std::string first_err;
+    for (size_t ci = 0; ci < entries.size(); ci++) {
+        Slab *sl = slab_take(s, is_gpu);
+        if (!sl) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: slab allocation failed (%s)",
+                         s->label.c_str(), is_gpu ? "pinned+device" : "aligned");
+            rc = EI_ERR_CUDA;
+            break;
+        }
+        Chunk *c = new Chunk();
+        c->slab = sl;
+        c->is_gpu = is_gpu;
+        c->ev_done = !is_gpu;
+        c->entries = std::move(entries[ci]);
+        size_t base = jobs.size();
+        for (auto &e : c->entries) {
+            const EiKeySpec &ks = s->keys[s->key_index[e.key_id]];
+            jobs.push_back(JobCtx{c, (char *)sl->host + e.offset_in_slab,
+                                  e.length,
+                                  (long long)(ks.base_off + e.row * ks.row_bytes)});
+        }
+        c->pending.store((int)(jobs.size() - base));
+        batch.push_back(c);
+    }
+
+    auto unwind = [&](bool leak_buffers) {
+        for (Chunk *c : batch) {
+            if (!leak_buffers) slab_give(s, c->slab, c->is_gpu);
+            if (c->ev) cudaEventDestroy(c->ev);
+            delete c;
+        }
+    };
+    if (rc != EI_OK) {
+        unwind(false);
+        return rc;
+    }
+
+    /* ---- issue all reads ---- */
+    bool poisoned = false;  /* kernel may still write our buffers */
+    if (s->backend == EI_BACKEND_URING) {
+        for (size_t ji = 0; ji < jobs.size() && !poisoned; ji++) {
+            JobCtx &j = jobs[ji];
+            while (!s->ring.queue_read(j.dst, (unsigned)j.len, j.off, ji)) {
+                s->ring.kick();
+                bool got = s->ring.reap_one_blocking(
+                    [&](struct io_uring_cqe &cqe) {
+                        JobCtx &cj = jobs[cqe.user_data];
+                        bool ok = cqe.res >= 0 && (uint64_t)cqe.res == cj.len;
+                        std::string err;
+                        if (!ok) {
+                            err = "expert_io: " + s->label + ": uring read " +
+                                  std::to_string(cj.len) + "B at offset " +
+                                  std::to_string(cj.off) + " returned " +
+                                  std::to_string(cqe.res) +
+                                  (cqe.res < 0 ? std::string(" (") +
+                                       strerror(-cqe.res) + ")"
+                                               : std::string(" (short)"));
+                        }
+                        job_done(s, &cj, ok, err);
+                    });
+                if (!got) {
+                    /* enter error: accepted reads may still land in our
+                     * buffers. Report loudly and LEAK the slabs (never
+                     * free memory the kernel might still write). */
+                    poisoned = true;
+                    std::lock_guard<std::mutex> lk(s->mu);
+                    for (JobCtx &jj : jobs) {
+                        Chunk *c = jj.chunk;
+                        if (!c->failed) {
+                            c->failed = true;
+                            c->err_code = EI_ERR_IO;
+                            c->err = "expert_io: " + s->label +
+                                     ": io_uring_enter: " + strerror(errno);
+                        }
+                    }
+                    s->cv.notify_all();
+                    break;
+                }
+            }
+        }
+        s->ring.kick();
+    } else {
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (auto &j : jobs) s->jobq.push_back(&j);
+        s->cv.notify_all();
+    }
+
+    /* ---- complete chunk by chunk; DMA as each chunk's reads land ---- */
+    bool abort = false;
+    for (size_t ci = 0; ci < batch.size() && !abort; ci++) {
+        Chunk *c = batch[ci];
+        if (s->backend == EI_BACKEND_URING) {
+            while (c->pending.load() > 0 && !c->failed) {
+                bool got = s->ring.reap_one_blocking(
+                    [&](struct io_uring_cqe &cqe) {
+                        JobCtx &cj = jobs[cqe.user_data];
+                        bool ok = cqe.res >= 0 && (uint64_t)cqe.res == cj.len;
+                        std::string err;
+                        if (!ok) {
+                            err = "expert_io: " + s->label + ": uring read " +
+                                  std::to_string(cj.len) + "B at offset " +
+                                  std::to_string(cj.off) + " returned " +
+                                  std::to_string(cqe.res) +
+                                  (cqe.res < 0 ? std::string(" (") +
+                                       strerror(-cqe.res) + ")"
+                                               : std::string(" (short)"));
+                        }
+                        job_done(s, &cj, ok, err);
+                    });
+                if (!got) {
+                    poisoned = true;
+                    std::lock_guard<std::mutex> lk(s->mu);
+                    if (!c->failed) {
+                        c->failed = true;
+                        c->err_code = EI_ERR_IO;
+                        c->err = "expert_io: " + s->label +
+                                 ": io_uring_enter: " + strerror(errno);
+                    }
+                    break;
+                }
+            }
+        } else {
+            std::unique_lock<std::mutex> lk(s->mu);
+            s->cv.wait(lk, [&] { return c->reads_done || c->failed; });
+        }
+        if (c->failed) {
+            abort = true;
+            rc = c->err_code;
+            if (first_err.empty()) first_err = c->err;
+            continue;  /* keep reaping the rest below */
+        }
+        if (!chunk_dma(s, c, stream, eb, ebn)) {
+            abort = true;
+            rc = EI_ERR_CUDA;
+        }
+    }
+    /* if we aborted, drain every remaining chunk so no worker/ring entry
+     * references freed jobs, then unwind everything */
+    if (abort) {
+        for (Chunk *c : batch) {
+            if (c->reads_done) continue;
+            if (s->backend == EI_BACKEND_URING) {
+                while (c->pending.load() > 0) {
+                    bool got = s->ring.reap_one_blocking(
+                        [&](struct io_uring_cqe &cqe) {
+                            JobCtx &cj = jobs[cqe.user_data];
+                            if (cj.chunk->pending.load() > 0)
+                                job_done(s, &cj, cj.chunk->failed,
+                                         cj.chunk->err);
+                        });
+                    if (!got) break;
+                }
+            } else {
+                std::unique_lock<std::mutex> lk(s->mu);
+                s->cv.wait(lk, [&] { return c->reads_done || c->failed; });
+            }
+        }
+        if (is_gpu)
+            cudaStreamSynchronize(stream);  /* no DMA may touch freed slabs */
+        unwind(poisoned);
+        if (eb && ebn && !first_err.empty())
+            snprintf(eb, ebn, "%s", first_err.c_str());
+        return rc;
+    }
+
+    /* ---- publish handles ---- */
+    for (size_t ci = 0; ci < batch.size(); ci++) {
+        uint64_t h = s->next_handle++;
+        std::lock_guard<std::mutex> lk(s->mu);
+        s->chunks[h] = batch[ci];
+        out_handles[ci] = h;
+    }
+    *n_out = (int)batch.size();
+    return EI_OK;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* public ABI                                                          */
+/* ------------------------------------------------------------------ */
+extern "C" {
+
+EiSource *ei_open(int fd, const char *file_label, const EiKeySpec *keys,
+                  int n_keys, int backend, uint64_t slab_bytes,
+                  int ring_depth, char *errbuf, size_t errbuf_len) {
+    if (fd < 0 || n_keys < 0 || (n_keys > 0 && !keys)) {
+        if (errbuf && errbuf_len)
+            snprintf(errbuf, errbuf_len, "expert_io: ei_open: bad arguments");
+        return nullptr;
+    }
+    EiSource *s = new EiSource();
+    s->fd = fd;
+    s->label = file_label ? file_label : "source";
+    s->slab_bytes = slab_bytes ? slab_bytes : kDefaultSlabBytes;
+    s->ring_depth = ring_depth > 0 ? ring_depth : kDefaultRingDepth;
+    uint64_t max_row = 0;
+    for (int i = 0; i < n_keys; i++) {
+        if (keys[i].row_bytes == 0 || keys[i].n_rows == 0) {
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len,
+                         "expert_io: %s: key %u has zero geometry",
+                         s->label.c_str(), keys[i].key_id);
+            delete s;
+            return nullptr;
+        }
+        max_row = std::max(max_row, keys[i].row_bytes);
+        s->keys.push_back(keys[i]);
+        if (!s->key_index.emplace(keys[i].key_id, s->keys.size() - 1).second) {
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len,
+                         "expert_io: %s: duplicate key_id %u",
+                         s->label.c_str(), keys[i].key_id);
+            delete s;
+            return nullptr;
+        }
+    }
+    if (s->slab_bytes < max_row) s->slab_bytes = max_row;
+
+    std::string reason;
+    if (backend != EI_BACKEND_POOL) {
+        if (s->ring.setup(kUringEntries)) {
+            if (s->ring.register_fd(fd)) {
+                s->backend = EI_BACKEND_URING;
+                reason = "io_uring_setup ok, entries=" +
+                         std::to_string(kUringEntries) + ", fixed file";
+            } else {
+                reason = std::string("IORING_REGISTER_FILES failed: ") +
+                         strerror(errno) + " -> preadv-pool";
+                s->ring.teardown();
+                s->backend = EI_BACKEND_POOL;
+            }
+        } else {
+            reason = std::string("io_uring_setup failed: ") + strerror(errno) +
+                     " -> preadv-pool";
+            s->backend = EI_BACKEND_POOL;
+        }
+        if (backend == EI_BACKEND_URING && s->backend != EI_BACKEND_URING) {
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len, "expert_io: %s: uring forced: %s",
+                         s->label.c_str(), reason.c_str());
+            delete s;
+            return nullptr;
+        }
+    } else {
+        s->backend = EI_BACKEND_POOL;
+        reason = "pool requested by caller";
+    }
+    printf("[expert_io] %s: backend=%s (%s)\n", s->label.c_str(),
+           s->backend == EI_BACKEND_URING ? "uring" : "preadv-pool",
+           reason.c_str());
+    fflush(stdout);
+
+    if (s->backend == EI_BACKEND_POOL) {
+        for (int i = 0; i < kPoolWorkers; i++)
+            s->workers.emplace_back(pool_worker, s);
+    }
+    return s;
+}
+
+int ei_add_keys(EiSource *s, const EiKeySpec *keys, int n_keys, char *eb,
+                size_t ebn) {
+    if (!s || n_keys < 0 || (n_keys > 0 && !keys)) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: ei_add_keys: bad arguments",
+                     s ? s->label.c_str() : "none");
+        return EI_ERR_INVALID;
+    }
+    std::lock_guard<std::mutex> lk(s->mu);
+    uint64_t max_row = 0;
+    for (int i = 0; i < n_keys; i++) {
+        if (keys[i].row_bytes == 0 || keys[i].n_rows == 0) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: key %u has zero geometry",
+                         s->label.c_str(), keys[i].key_id);
+            return EI_ERR_INVALID;
+        }
+        if (s->key_index.count(keys[i].key_id)) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: duplicate key_id %u",
+                         s->label.c_str(), keys[i].key_id);
+            return EI_ERR_INVALID;
+        }
+        max_row = std::max(max_row, keys[i].row_bytes);
+        s->keys.push_back(keys[i]);
+        s->key_index.emplace(keys[i].key_id, s->keys.size() - 1);
+    }
+    if (max_row > s->slab_bytes) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: key row_bytes %llu exceeds slab_bytes "
+                     "%llu (slabs are fixed after open; a row must fault "
+                     "whole)",
+                     s->label.c_str(), (unsigned long long)max_row,
+                     (unsigned long long)s->slab_bytes);
+        return EI_ERR_INVALID;
+    }
+    return EI_OK;
+}
+
+void ei_close(EiSource *s) {
+    if (!s) return;
+    if (!s->workers.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(s->mu);
+            s->quit = true;
+        }
+        s->cv.notify_all();
+        for (auto &t : s->workers) t.join();
+    }
+    for (auto &kv : s->chunks) {
+        Chunk *c = kv.second;
+        if (c->is_gpu) cudaDeviceSynchronize();  /* no in-flight DMA at free */
+        slab_give(s, c->slab, c->is_gpu);
+        if (c->ev) cudaEventDestroy(c->ev);
+        delete c;
+    }
+    s->chunks.clear();
+    for (Slab *sl : s->cpu_free) {
+        free(sl->host);
+        delete sl;
+    }
+    for (Slab *sl : s->gpu_free) {
+        cudaFree(sl->dev);
+        cudaFreeHost(sl->host);
+        delete sl;
+    }
+    if (s->offs_pinned) cudaFreeHost(s->offs_pinned);
+    s->ring.teardown();
+    delete s;
+}
+
+int ei_fault_to_cpu(EiSource *s, const uint32_t *key_ids, int n_keys,
+                    const uint64_t *rows, int n_rows, uint64_t *out_handles,
+                    int max_handles, int *n_out, char *eb, size_t ebn) {
+    if (!s || !key_ids || !rows || !out_handles || !n_out)
+        return EI_ERR_INVALID;
+    return fault_expanded(s, key_ids, n_keys, rows, n_rows, false, nullptr,
+                          out_handles, max_handles, n_out, eb, ebn);
+}
+
+int ei_fault_to_gpu(EiSource *s, const uint32_t *key_ids, int n_keys,
+                    const uint64_t *rows, int n_rows, void *cuda_stream,
+                    uint64_t *out_handles, int max_handles, int *n_out,
+                    char *eb, size_t ebn) {
+    if (!s || !key_ids || !rows || !out_handles || !n_out)
+        return EI_ERR_INVALID;
+    return fault_expanded(s, key_ids, n_keys, rows, n_rows, true,
+                          (cudaStream_t)cuda_stream, out_handles, max_handles,
+                          n_out, eb, ebn);
+}
+
+int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
+                      const void *expert_offsets_dev, int64_t n_experts,
+                      const uint32_t *key_ids, int n_keys, void *cuda_stream,
+                      uint64_t *out_handles, int max_handles, int *n_out,
+                      char *eb, size_t ebn) {
+    if (!s || !expert_offsets_dev || n_experts <= 0 || !key_ids ||
+        !out_handles || !n_out)
+        return EI_ERR_INVALID;
+    (void)gather_ids_dev;  /* reserved for the kernel-side contract */
+    cudaStream_t stream = (cudaStream_t)cuda_stream;
+    size_t need = (size_t)(n_experts + 1);
+    if (s->offs_cap < need) {
+        if (s->offs_pinned) cudaFreeHost(s->offs_pinned);
+        s->offs_pinned = nullptr;
+        s->offs_cap = 0;
+        if (cudaHostAlloc((void **)&s->offs_pinned, need * sizeof(int64_t),
+                          cudaHostAllocDefault) != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: CSR scratch alloc failed",
+                         s->label.c_str());
+            return EI_ERR_CUDA;
+        }
+        s->offs_cap = need;
+    }
+    cudaError_t e1 = cudaMemcpyAsync(
+        s->offs_pinned, expert_offsets_dev, need * sizeof(int64_t),
+        cudaMemcpyDeviceToHost, stream);
+    cudaError_t e2 = cudaStreamSynchronize(stream);
+    if (e1 != cudaSuccess || e2 != cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: CSR offsets D2H: %s",
+                     s->label.c_str(),
+                     cudaGetErrorString(e1 != cudaSuccess ? e1 : e2));
+        return EI_ERR_CUDA;
+    }
+    std::vector<uint64_t> rows;
+    for (int64_t i = 0; i < n_experts; i++)
+        if (s->offs_pinned[i + 1] > s->offs_pinned[i])
+            rows.push_back((uint64_t)i);
+    if (rows.empty()) {
+        *n_out = 0;
+        return EI_OK;
+    }
+    return fault_expanded(s, key_ids, n_keys, rows.data(), (int)rows.size(),
+                          true, stream, out_handles, max_handles, n_out, eb,
+                          ebn);
+}
+
+int ei_wait(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
+    if (!s) return EI_ERR_INVALID;
+    Chunk *c = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        auto it = s->chunks.find(handle);
+        if (it == s->chunks.end()) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: unknown handle %llu",
+                         s->label.c_str(), (unsigned long long)handle);
+            return EI_ERR_INVALID;
+        }
+        c = it->second;
+        if (c->failed) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", c->err.c_str());
+            return c->err_code;
+        }
+    }
+    if (c->is_gpu && !c->ev_done) {
+        if (!c->ev) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: handle has no DMA event",
+                         s->label.c_str());
+            return EI_ERR_CUDA;
+        }
+        cudaError_t e = cudaEventSynchronize(c->ev);  /* lock-free: single
+                                                        consumer per handle */
+        if (e != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: cudaEventSynchronize: %s",
+                         s->label.c_str(), cudaGetErrorString(e));
+            return EI_ERR_CUDA;
+        }
+        std::lock_guard<std::mutex> lk(s->mu);
+        c->ev_done = true;
+    }
+    return EI_OK;
+}
+
+int ei_release(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
+    if (!s) return EI_ERR_INVALID;
+    std::lock_guard<std::mutex> lk(s->mu);
+    auto it = s->chunks.find(handle);
+    if (it == s->chunks.end()) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: unknown handle %llu",
+                     s->label.c_str(), (unsigned long long)handle);
+        return EI_ERR_INVALID;
+    }
+    Chunk *c = it->second;
+    if (c->is_gpu && c->ev && !c->ev_done) {
+        /* Free-list reuse must not race the in-flight H2D copy: block
+         * until this chunk's DMA completes. A front-end tensor deleter
+         * may land here without an explicit ei_wait. */
+        cudaError_t e = cudaEventSynchronize(c->ev);
+        if (e != cudaSuccess) {
+            fprintf(stderr, "expert_io: %s: ei_release event sync: %s\n",
+                    s->label.c_str(), cudaGetErrorString(e));
+            c->failed = true;
+            c->err_code = EI_ERR_CUDA;
+        } else {
+            c->ev_done = true;
+        }
+    }
+    slab_give(s, c->slab, c->is_gpu);
+    if (c->ev) cudaEventDestroy(c->ev);
+    delete c;
+    s->chunks.erase(it);
+    return EI_OK;
+}
+
+int ei_handle_info(EiSource *s, uint64_t handle, void **host_ptr,
+                   void **dev_ptr, int *is_gpu, const EiEntry **entries,
+                   int *n_entries, char *eb, size_t ebn) {
+    if (!s) return EI_ERR_INVALID;
+    std::lock_guard<std::mutex> lk(s->mu);
+    auto it = s->chunks.find(handle);
+    if (it == s->chunks.end()) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: unknown handle %llu",
+                     s->label.c_str(), (unsigned long long)handle);
+        return EI_ERR_INVALID;
+    }
+    Chunk *c = it->second;
+    if (host_ptr) *host_ptr = c->slab->host;
+    if (dev_ptr) *dev_ptr = c->slab->dev;
+    if (is_gpu) *is_gpu = c->is_gpu ? 1 : 0;
+    if (entries) *entries = c->entries.data();
+    if (n_entries) *n_entries = (int)c->entries.size();
+    return EI_OK;
+}
+
+const char *ei_backend_name(EiSource *s) {
+    if (!s) return "none";
+    return s->backend == EI_BACKEND_URING ? "uring" : "preadv-pool";
+}
+
+}  /* extern "C" */

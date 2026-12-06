@@ -1,0 +1,143 @@
+/* expert_engine.h -- C ABI of the expert fault engine.
+ *
+ * Batched, row-addressable reads of packed checkpoint regions ("expert
+ * rows") into transfer slabs, with one DMA per slab onto the GPU. The
+ * core links no Python and no torch: the Python front-end (expert_io/
+ * __init__.py + expert_io_py.cpp) and a future C++ router call the same
+ * symbols. All addresses the ABI passes or returns are raw pointers.
+ *
+ * ABI note: the approved design (plans/expert_io_engine.md) named
+ * ei_open/ei_fault_from_csr/ei_fault_to_cpu/ei_wait/ei_release.
+ * ei_fault_to_gpu (explicit job set to device, for single-expert
+ * on-demand faults) and ei_handle_info (slab byte layout, needed by
+ * every front-end to address delivered bytes) are implementation
+ * plumbing of those same five responsibilities, not new policy.
+ *
+ * Threading: one EiSource is driven by a single consumer thread
+ * (the training forward loop); calls are not re-entrant across
+ * threads on the same source. ei_wait may only be called for
+ * handles obtained from the same source.
+ *
+ * Failure discipline: every short read, submission error, or CUDA
+ * error is recorded on the source and reported (non-EI_OK + message
+ * naming file/offset/shortfall) from the call that detects it or
+ * from ei_wait for asynchronous legs. Nothing is silently retried,
+ * skipped, or zero-filled.
+ */
+#ifndef EXPERT_ENGINE_H
+#define EXPERT_ENGINE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct EiSource EiSource;
+
+/* One addressable tensor region registered with the source. Row r of
+ * the region sits at [base_off, base_off + row_bytes) -- the caller
+ * computes base_off from its header metadata (safetensors
+ * data_start + data_offsets[0]); the engine parses no headers. */
+typedef struct {
+    uint32_t key_id;    /* caller-chosen id, used in jobs and entries */
+    const char *name;   /* informational: appears in error strings only */
+    uint64_t base_off;  /* absolute file offset of row 0 */
+    uint64_t row_bytes; /* bytes of one row */
+    uint64_t n_rows;    /* leading-dim bound; rows >= n_rows are rejected */
+} EiKeySpec;
+
+/* One delivered (key,row) run inside a slab. */
+typedef struct {
+    uint32_t key_id;
+    uint64_t row;
+    uint64_t offset_in_slab; /* start of this region inside the slab */
+    uint64_t length;         /* bytes (== row_bytes of the key) */
+} EiEntry;
+
+/* backend: EI_BACKEND_AUTO probes uring then falls to the preadv pool
+ * (the choice + reason prints once at ei_open); the forced values are
+ * test entry points so a harness can exercise each backend explicitly. */
+#define EI_BACKEND_AUTO 0
+#define EI_BACKEND_URING 1
+#define EI_BACKEND_POOL 2
+
+#define EI_OK 0
+#define EI_ERR_INVALID (-2) /* bad argument: unknown key, row out of range */
+#define EI_ERR_IO (-3)      /* short read / submission / errno from the fd */
+#define EI_ERR_CUDA (-4)    /* CUDA runtime error (staging or CSR readback) */
+#define EI_ERR_FULL (-5)    /* batch needs more slabs than the pool holds */
+
+/* slab_bytes / ring_depth: transfer-staging sizing (chunk bytes per slab,
+ * pool depth per class). 0 selects implementation defaults. Slabs are
+ * staging, never a cache: bytes are valid only between the fault call
+ * that returned the handle and its ei_release. */
+EiSource *ei_open(int fd, const char *file_label,
+                  const EiKeySpec *keys, int n_keys,
+                  int backend, uint64_t slab_bytes, int ring_depth,
+                  char *errbuf, size_t errbuf_len);
+void ei_close(EiSource *src);
+
+/* Register additional key regions after open (front-ends discover
+ * geometry lazily, per layer). Duplicate key_id or zero geometry is
+ * rejected loudly. Reads never started against a key share nothing with
+ * it, so growth is safe with no in-flight quiesce. */
+int ei_add_keys(EiSource *src, const EiKeySpec *keys, int n_keys,
+                char *errbuf, size_t errbuf_len);
+
+/* Fault rows x keys as one batch into host slabs. No CUDA contact on
+ * this path (buffers are page-aligned, not pinned). jobs = every
+ * (key_ids[i], rows[j]) pair, keys outer. Returns n_out handles;
+ * entries describe placement inside each slab. */
+int ei_fault_to_cpu(EiSource *src, const uint32_t *key_ids, int n_keys,
+                    const uint64_t *rows, int n_rows,
+                    uint64_t *out_handles, int max_handles, int *n_out,
+                    char *errbuf, size_t errbuf_len);
+
+/* Same job expansion onto the GPU: fill pinned staging slabs, then one
+ * cudaMemcpyAsync H2D per slab on cuda_stream, event-recorded. */
+int ei_fault_to_gpu(EiSource *src, const uint32_t *key_ids, int n_keys,
+                    const uint64_t *rows, int n_rows, void *cuda_stream,
+                    uint64_t *out_handles, int max_handles, int *n_out,
+                    char *errbuf, size_t errbuf_len);
+
+/* CSR form of a router release: reads expert_offsets_dev
+ * (n_experts + 1 int64 device pointers, flash_mh_moe_global_sort
+ * contract) on cuda_stream, and faults every expert id with nonzero
+ * count across key_ids onto the GPU. gather_ids_dev is accepted for
+ * the future kernel-side contract; the engine does not dereference it
+ * and NULL is valid until it does. */
+int ei_fault_from_csr(EiSource *src, const void *gather_ids_dev,
+                      const void *expert_offsets_dev, int64_t n_experts,
+                      const uint32_t *key_ids, int n_keys,
+                      void *cuda_stream,
+                      uint64_t *out_handles, int max_handles, int *n_out,
+                      char *errbuf, size_t errbuf_len);
+
+/* Block until every read (and, for GPU slabs, the DMA event) completed.
+ * Propagates asynchronous errors once, loudly. */
+int ei_wait(EiSource *src, uint64_t handle, char *errbuf, size_t errbuf_len);
+
+/* Return a slab to its pool. For GPU slabs this blocks until the chunk's
+ * DMA event completes, so a front-end may release from a context where
+ * ei_wait was not called explicitly (e.g. a tensor-deleter path);
+ * ei_wait remains the error-reporting call. */
+int ei_release(EiSource *src, uint64_t handle, char *errbuf, size_t errbuf_len);
+
+/* Slab descriptor: host_ptr is the staging base (always), dev_ptr the
+ * device mirror (GPU slabs, NULL for cpu), entries/n_entries the placed
+ * (key,row) runs. Valid from the fault call until ei_release. */
+int ei_handle_info(EiSource *src, uint64_t handle, void **host_ptr,
+                   void **dev_ptr, int *is_gpu,
+                   const EiEntry **entries, int *n_entries,
+                   char *errbuf, size_t errbuf_len);
+
+/* "uring" or "preadv-pool" -- the backend actually selected. */
+const char *ei_backend_name(EiSource *src);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* EXPERT_ENGINE_H */
