@@ -56,6 +56,14 @@ _SFT_DTYPES = {
     "F8_E5M2": torch.float8_e5m2,
 }
 
+# bytes per element per safetensors header dtype -- element_size() answers
+# from this table instead of building a dummy tensor per call; derived from
+# _SFT_DTYPES so the two tables cannot drift
+_SFT_ELEM_SIZES = {
+    name: torch.tensor([], dtype=dt).element_size()
+    for name, dt in _SFT_DTYPES.items()
+}
+
 # public header record: dtype is the safetensors format string ("F8_E4M3"
 # etc.), data_offsets are (start, end) within the data section — the same
 # tuple the library's get_tensor_meta answers with.
@@ -171,8 +179,7 @@ class WeightSource:
 
     def element_size(self, key: str) -> int:
         """Bytes per element of one tensor, from its header dtype."""
-        return torch.tensor([], dtype=_SFT_DTYPES[self.tensor_meta(key).dtype]
-                            ).element_size()
+        return _SFT_ELEM_SIZES[self.tensor_meta(key).dtype]
 
     # -- reading --------------------------------------------------------
 
@@ -193,14 +200,13 @@ class WeightSource:
             return t
         return t.to(self._canon(device))
 
-    def _pread_full(self, fd: int, size: int, offset: int, what: str) -> bytes:
-        """Read EXACTLY ``size`` bytes at ``offset``, looping: a single
-        pread(2) returns at most MAX_RW_COUNT (2**31-2048) bytes, so one
-        call silently truncates any tensor over 2 GiB. readv into the
-        bytearray's view fills it directly, with no second transient
-        copy of a multi-GB buffer."""
-        buf = bytearray(size)
-        view = memoryview(buf)
+    def _pread_into(self, fd: int, view, offset: int, what: str) -> None:
+        """Fill EXACTLY ``len(view)`` writable bytes at ``offset``, looping:
+        a single pread(2) returns at most MAX_RW_COUNT (2**31-2048) bytes,
+        so one call silently truncates any range over 2 GiB. readv fills
+        the caller's buffer in place -- no second transient copy of a
+        multi-GB buffer. Shared by the whole-tensor and row paths."""
+        size = len(view)
         got = 0
         while got < size:
             n = os.preadv(fd, [view[got:]], offset + got)
@@ -209,19 +215,22 @@ class WeightSource:
                     f"pread: {what}: EOF after {got}/{size} bytes at "
                     f"offset {offset} (truncated file?)")
             got += n
-        return bytes(buf)
 
     def _read_tensor(self, key: str) -> torch.Tensor:
-        """Whole-tensor read: one exact range, pread(2) on the plain fd,
-        wrapped at shipped dtype and shape. No mmap, no library heap."""
+        """Whole-tensor read: one exact range, pread(2) on the plain fd
+        straight into one writable bytearray, wrapped at shipped dtype and
+        shape. frombuffer takes the bytearray without a copy, so the
+        caller's .to(device) is the only full-size copy past the kernel.
+        No mmap, no library heap."""
         meta = self.tensor_meta(key)
         start, end = meta.data_offsets
         self._ensure_covered()
         size = end - start
-        raw = self._pread_full(self._row_fd(), size,
-                               self.data_start + start, f"get: {key}")
+        buf = bytearray(size)
+        self._pread_into(self._row_fd(), memoryview(buf),
+                         self.data_start + start, f"get: {key}")
         dtype = _SFT_DTYPES[meta.dtype]
-        return torch.frombuffer(bytearray(raw), dtype=dtype).reshape(meta.shape)
+        return torch.frombuffer(buf, dtype=dtype).reshape(meta.shape)
 
     def get_rows(self, key: str, rows, device) -> torch.Tensor:
         """Fault SELECTED ROWS of a leading-indexable tensor onto ``device``.
@@ -229,8 +238,11 @@ class WeightSource:
         ``rows`` is a slice or a sequence of row indices along dim 0. The
         row bytes are contiguous, so this reads only ``len(rows)`` ranges
         with exact-offset pread(2) on a plain fd -- no whole-tensor
-        staging, no mmap of the checkpoint. A truncated file fails loud
-        before any row read (one-time header-coverage gate).
+        staging, no mmap of the checkpoint. Each row is pread straight
+        into its slot in the destination tensor (one kernel fill per row,
+        no per-row host buffer), so the .to(device) is the only full-size
+        copy. A truncated file fails loud before any row read (one-time
+        header-coverage gate).
         Same bytes and dtype as ``get(key)[rows]``. This is the primitive
         the magi2 expert tier addresses with: expert id IS the row index,
         so a router hit costs one row read, not a tensor read."""
@@ -251,20 +263,17 @@ class WeightSource:
         row_elems = 1
         for d in shape[1:]:
             row_elems *= d
-        row_bytes = row_elems * self.element_size(key)
+        row_bytes = row_elems * _SFT_ELEM_SIZES[meta.dtype]
         base = self.data_start + meta.data_offsets[0]
         dtype = _SFT_DTYPES[meta.dtype]
         out = torch.empty(len(idx), *shape[1:], dtype=dtype)
         if idx:
             fd = self._row_fd()
+            dest = memoryview(out.view(torch.uint8).flatten().numpy())
             for i, r in enumerate(idx):
-                raw = os.pread(fd, row_bytes, base + r * row_bytes)
-                if len(raw) != row_bytes:
-                    raise OSError(
-                        f"get_rows: {key} row {r}: short read "
-                        f"({len(raw)}/{row_bytes} bytes)")
-                out[i] = torch.frombuffer(bytearray(raw), dtype=dtype).reshape(
-                    shape[1:])
+                self._pread_into(fd, dest[i * row_bytes:(i + 1) * row_bytes],
+                                 base + r * row_bytes,
+                                 f"get_rows: {key} row {r}")
         if device is not None:
             out = out.to(self._canon(device))
         return out
