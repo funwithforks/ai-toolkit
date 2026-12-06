@@ -278,6 +278,143 @@ class WeightSource:
             out = out.to(self._canon(device))
         return out
 
+    # -- batched expert faults (toolkit/util/expert_io engine) ---------
+    #
+    # The engine is the sanctioned batched read path: one call faults N
+    # rows x M keys, reads go through io_uring (or a preadv pool), and the
+    # GPU copy is one cudaMemcpyAsync per staging chunk. get_rows stays
+    # for single-tensor consumers. Both answer identical bytes.
+
+    def _engine(self):
+        eng = getattr(self, "_ei_engine", None)
+        if eng is None:
+            from toolkit.util import expert_io
+            eng = expert_io.Engine(self._row_fd(),
+                                   os.path.basename(self.file_path), "auto")
+            self._ei_engine = eng
+        return eng
+
+    def _engine_register(self, key: str):
+        """Register one expert key's geometry; returns
+        (key_id, meta, row_bytes)."""
+        meta = self.tensor_meta(key)
+        if not meta.shape:
+            raise ValueError(f"fault: {key} is a scalar, has no rows")
+        row_elems = 1
+        for d in meta.shape[1:]:
+            row_elems *= d
+        row_bytes = row_elems * _SFT_ELEM_SIZES[meta.dtype]
+        base_off = self.data_start + meta.data_offsets[0]
+        key_id = self._engine().ensure_key(key, base_off, row_bytes,
+                                           meta.shape[0])
+        return key_id, meta, row_bytes
+
+    def fault(self, keys, rows, device):
+        """One batched engine fault: every (key, row) pair, all reads
+        issued together, delivered as {key: [tensor per row]}.
+
+        Keys and rows arrive as ``get_rows`` accepts them (str/list;
+        int/list/slice, negatives and slice bounds resolved against the
+        leading dim). Every key in one batch must share that leading
+        dimension -- expert-row sets (codes + block scales + global
+        scale per projection) do by construction; a mix that doesn't
+        raises ValueError. Returned tensors are identical in shape,
+        dtype, and bytes to ``get_rows(key, [row], device)`` per row.
+        CUDA tensors are stream-ordered on the current stream of
+        ``device`` at call time; they keep their staging slab alive
+        until freed."""
+        if isinstance(keys, str):
+            keys = [keys]
+        keys = list(keys)
+        if not keys or rows is None or (not isinstance(rows, slice)
+                                        and len(rows) == 0):
+            raise ValueError("fault: empty keys or rows")
+        regs = [self._engine_register(k) for k in keys]
+        n0 = regs[0][1].shape[0]
+        for k, (_kid, meta, _rb) in zip(keys, regs):
+            if meta.shape[0] != n0:
+                raise ValueError(
+                    f"fault: batch keys must share the leading dim "
+                    f"({keys[0]}={n0}, {k}={meta.shape[0]})")
+        if isinstance(rows, slice):
+            req_rows = list(range(*rows.indices(n0)))
+        else:
+            req_rows = [int(x) for x in rows]
+        resolved = [r + n0 if r < 0 else r for r in req_rows]
+        for r in resolved:
+            if not 0 <= r < n0:
+                raise IndexError(
+                    f"fault: row {r} out of range [0, {n0})")
+        key_ids = [r[0] for r in regs]
+        eng = self._engine()
+        dev = self._canon(device) if device is not None else None
+        if dev is not None and dev.type == "cuda":
+            import torch
+            stream = torch.cuda.current_stream(dev).cuda_stream
+            triples = eng.fault(key_ids, sorted(set(resolved)), True,
+                                int(stream))
+        else:
+            triples = eng.fault(key_ids, sorted(set(resolved)), False, 0)
+        by_key: dict = {kid: {} for kid in key_ids}
+        for kid, row, t in triples:
+            by_key[kid][row] = t
+        out = {}
+        for k, (kid, meta, _rb) in zip(keys, regs):
+            dtype = _SFT_DTYPES[meta.dtype]
+            out[k] = [by_key[kid][r].view(dtype)
+                      .reshape([1] + meta.shape[1:]) for r in resolved]
+        return out
+
+    def fault_from_csr(self, keys, gather_ids, expert_offsets, device):
+        """One call per MoE layer from the router's CSR output: faults
+        every expert row with nonzero count across ``keys`` onto
+        ``device``. Returns {key: {row: tensor}}.
+
+        dtype/shape violations raise immediately (engine contract matches
+        flash_mh_moe_global_sort: int32 (T,) gather ids, long (E+1,) CSR
+        offsets); no silent cast. Device pointers are read on the current
+        stream of ``device``."""
+        import torch
+        if isinstance(keys, str):
+            keys = [keys]
+        keys = list(keys)
+        if not keys or device is None:
+            raise ValueError("fault_from_csr: keys and a device are required")
+        if (not isinstance(gather_ids, torch.Tensor)
+                or not isinstance(expert_offsets, torch.Tensor)):
+            raise TypeError("fault_from_csr: expected torch tensors")
+        if gather_ids.dtype != torch.int32 or gather_ids.ndim != 1:
+            raise TypeError("fault_from_csr: gather_ids must be int32 (T,)")
+        if expert_offsets.dtype != torch.long or expert_offsets.ndim != 1:
+            raise TypeError(
+                "fault_from_csr: expert_offsets must be long (E+1,)")
+        n_experts = expert_offsets.numel() - 1
+        if n_experts <= 0:
+            raise ValueError("fault_from_csr: expert_offsets too short")
+        if int(expert_offsets[-1]) != gather_ids.numel():
+            raise ValueError(
+                f"fault_from_csr: CSR tail {int(expert_offsets[-1])} != "
+                f"gather_ids length {gather_ids.numel()}")
+        dev = self._canon(device)
+        if dev.type != "cuda":
+            raise ValueError("fault_from_csr: a cuda device is required")
+        regs = [self._engine_register(k) for k in keys]
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        triples = self._engine().fault_csr([r[0] for r in regs],
+                                           expert_offsets.data_ptr(),
+                                           n_experts, int(stream))
+        by_key: dict = {}
+        for kid, row, t in triples:
+            by_key.setdefault(kid, {})[row] = t
+        out = {}
+        for (k, (kid, meta, _rb)) in zip(keys, regs):
+            dtype = _SFT_DTYPES[meta.dtype]
+            rows_d = {}
+            for row, t in by_key.get(kid, {}).items():
+                rows_d[row] = t.view(dtype).reshape([1] + meta.shape[1:])
+            out[k] = rows_d
+        return out
+
     def materialize(self, device, *, allow_cpu: bool = False) -> dict:
         """Read the whole file with every tensor on ``device``.
 

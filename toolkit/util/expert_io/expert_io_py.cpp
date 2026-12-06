@@ -1,0 +1,205 @@
+/* expert_io_py.cpp -- thin pybind front-end over the expert fault engine.
+ *
+ * All fault logic lives in the extern "C" core (expert_io.cpp); this file
+ * only converts torch tensors <-> raw pointers and lifetimes. The deleter
+ * on delivered tensors holds the slab reference, so bytes stay valid as
+ * long as any tensor from the batch is alive; the slab returns to the
+ * engine's pool when the last one dies.
+ */
+#include <torch/extension.h>
+
+#include <cuda_runtime.h>
+
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <atomic>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "expert_engine.h"
+
+namespace py = pybind11;
+
+#define EI_ABI_VERSION "ei-abi-1"
+
+namespace {
+
+struct HandleRef {
+    EiSource *src;
+    uint64_t handle;
+    std::shared_ptr<std::atomic<int>> refs;
+};
+
+class Engine {
+  public:
+    Engine(int fd, const std::string &label, const std::string &backend,
+           uint64_t slab_bytes, int ring_depth) {
+        int b = backend == "uring"   ? EI_BACKEND_URING
+                : backend == "pool"  ? EI_BACKEND_POOL
+                                     : EI_BACKEND_AUTO;
+        char eb[512];
+        src_ = ei_open(fd, label.c_str(), nullptr, 0, b, slab_bytes,
+                       ring_depth, eb, sizeof(eb));
+        if (!src_) {
+            throw std::runtime_error(eb);
+        }
+    }
+    Engine(const Engine &) = delete;
+    Engine &operator=(const Engine &) = delete;
+    ~Engine() {
+        if (src_) ei_close(src_);
+    }
+
+    uint32_t ensure_key(const std::string &name, uint64_t base_off,
+                        uint64_t row_bytes, uint64_t n_rows) {
+        auto it = ids_.find(name);
+        if (it != ids_.end()) {
+            const EiKeySpec &ks = geoms_[it->second];
+            if (ks.base_off != base_off || ks.row_bytes != row_bytes ||
+                ks.n_rows != n_rows) {
+                throw std::runtime_error(
+                    "expert_io: registered geometry differs from request "
+                    "for " + name);
+            }
+            return it->second;
+        }
+        uint32_t id = static_cast<uint32_t>(geoms_.size());
+        names_.push_back(std::make_unique<std::string>(name));
+        EiKeySpec ks{id, names_.back()->c_str(), base_off, row_bytes, n_rows};
+        char eb[512];
+        if (ei_add_keys(src_, &ks, 1, eb, sizeof(eb)) != EI_OK) {
+            throw std::runtime_error(eb);
+        }
+        geoms_.push_back(ks);
+        ids_[name] = id;
+        return id;
+    }
+
+    /* returns [(key_id, row, uint8 1-D tensor)] */
+    py::list fault(const std::vector<uint32_t> &key_ids,
+                   const std::vector<uint64_t> &rows, bool gpu,
+                   int64_t stream) {
+        uint64_t handles[1024];
+        int nh = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = gpu
+                     ? ei_fault_to_gpu(src_, key_ids.data(), (int)key_ids.size(),
+                                       rows.data(), (int)rows.size(),
+                                       (void *)(intptr_t)stream, handles, 1024,
+                                       &nh, eb, sizeof(eb))
+                     : ei_fault_to_cpu(src_, key_ids.data(), (int)key_ids.size(),
+                                       rows.data(), (int)rows.size(), handles,
+                                       1024, &nh, eb, sizeof(eb));
+        }
+        if (rc != EI_OK) {
+            throw std::runtime_error(eb);
+        }
+        return deliver(handles, nh, eb);
+    }
+
+    /* CSR form: offsets device pointer, engine derives active rows */
+    py::list fault_csr(const std::vector<uint32_t> &key_ids,
+                       int64_t offsets_dev_ptr, int64_t n_experts,
+                       int64_t stream) {
+        uint64_t handles[1024];
+        int nh = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = ei_fault_from_csr(src_, nullptr, (void *)(intptr_t)offsets_dev_ptr,
+                                   n_experts, key_ids.data(),
+                                   (int)key_ids.size(),
+                                   (void *)(intptr_t)stream, handles, 1024, &nh,
+                                   eb, sizeof(eb));
+        }
+        if (rc != EI_OK) {
+            throw std::runtime_error(eb);
+        }
+        return deliver(handles, nh, eb);
+    }
+
+    std::string backend_name() { return ei_backend_name(src_); }
+
+  private:
+    py::list deliver(uint64_t *handles, int nh, char *eb) {
+        py::list out;
+        for (int hi = 0; hi < nh; hi++) {
+            void *host = nullptr, *dev = nullptr;
+            int is_gpu = 0, ne = 0;
+            const EiEntry *en = nullptr;
+            if (ei_handle_info(src_, handles[hi], &host, &dev, &is_gpu, &en,
+                               &ne, eb, 1024) != EI_OK) {
+                throw std::runtime_error(eb);
+            }
+            if (ei_wait(src_, handles[hi], eb, 1024) != EI_OK) {
+                throw std::runtime_error(eb);
+            }
+            auto ref = std::make_shared<HandleRef>(
+                HandleRef{src_, handles[hi],
+                          std::make_shared<std::atomic<int>>(ne)});
+            for (int i = 0; i < ne; i++) {
+                void *base = is_gpu ? dev : host;
+                auto *addr = static_cast<char *>(base) + en[i].offset_in_slab;
+                auto refs = ref->refs;
+                EiSource *src = src_;
+                uint64_t h = handles[hi];
+                auto opts = torch::TensorOptions()
+                                .dtype(torch::kUInt8)
+                                .device(is_gpu ? torch::kCUDA : torch::kCPU,
+                                        is_gpu ? current_device() : -1);
+                torch::Tensor t = torch::from_blob(
+                    addr, {(int64_t)en[i].length},
+                    [refs, src, h](void *) {
+                        if (--(*refs) == 0) {
+                            char e2[512];
+                            if (ei_release(src, h, e2, sizeof(e2)) != EI_OK) {
+                                fprintf(stderr, "expert_io: slab release: %s\n",
+                                        e2);
+                            }
+                        }
+                    },
+                    opts);
+                out.append(py::make_tuple(en[i].key_id, en[i].row, t));
+            }
+        }
+        return out;
+    }
+
+    static int current_device() {
+        int d = 0;
+        cudaGetDevice(&d);
+        return d;
+    }
+
+    EiSource *src_ = nullptr;
+    std::vector<std::unique_ptr<std::string>> names_;
+    std::vector<EiKeySpec> geoms_;
+    std::unordered_map<std::string, uint32_t> ids_;
+};
+
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("abi_version", []() { return EI_ABI_VERSION; });
+    py::class_<Engine>(m, "Engine")
+        .def(py::init<int, const std::string &, const std::string &, uint64_t,
+                      int>(),
+             py::arg("fd"), py::arg("label"), py::arg("backend") = "auto",
+             py::arg("slab_bytes") = 0, py::arg("ring_depth") = 0)
+        .def("ensure_key", &Engine::ensure_key, py::arg("name"),
+             py::arg("base_off"), py::arg("row_bytes"), py::arg("n_rows"))
+        .def("fault", &Engine::fault, py::arg("key_ids"), py::arg("rows"),
+             py::arg("gpu"), py::arg("stream") = 0)
+        .def("fault_csr", &Engine::fault_csr, py::arg("key_ids"),
+             py::arg("offsets_dev_ptr"), py::arg("n_experts"),
+             py::arg("stream") = 0)
+        .def("backend_name", &Engine::backend_name);
+}
