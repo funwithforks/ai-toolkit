@@ -118,6 +118,7 @@ _METRICS = {
     "fwd_s": "packed synthetic forward seconds (first of two)",
     "fwd_pulls": "expert rows pulled across both forwards",
     "fwd_pull_gib": "GiB of expert rows pulled across both forwards",
+    "fwd_pull_s": "wall seconds inside load_expert across both forwards",
     "fwd_finite": "forward output all-finite (1=ok)",
     "fwd_deterministic": "two identical forwards agree bit-for-bit (1=ok)",
     "fwd_mean_abs": "mean |output| (determinism reference value)",
@@ -399,13 +400,16 @@ def _readback_forward(paths, summary):
 
     # pull census via the shared tier (wrap once; every MoE shares it)
     moe = next(m for m in tr.modules() if type(m).__name__ == "CoreMultiHeadMoE")
-    pulls = {"n": 0, "bytes": 0}
+    pulls = {"n": 0, "bytes": 0, "s": 0.0}
     orig = moe.expert_source.load_expert
 
     def counted(prefix, expert_id, device, **kw):
         pulls["n"] += 1
         pulls["bytes"] += 540 * 1024 + 36
-        return orig(prefix, expert_id, device, **kw)
+        t_pull = time.perf_counter()
+        r = orig(prefix, expert_id, device, **kw)
+        pulls["s"] += time.perf_counter() - t_pull
+        return r
     moe.expert_source.load_expert = counted
 
     Sv, Sa, St = 2 * 16 * 16, 16, 32
@@ -507,6 +511,7 @@ def _readback_forward(paths, summary):
     out = {"fwd_load_s": round(load_s, 1), "fwd_s": round(fwd_s, 1),
            "fwd_pulls": pulls["n"],
            "fwd_pull_gib": round(pulls["bytes"] / 2**30, 2),
+           "fwd_pull_s": round(pulls["s"], 1),
            "fwd_finite": int(finite),
            "fwd_deterministic": int(deterministic),
            "fwd_mean_abs": round(out1.float().abs().mean().item(), 4),
@@ -737,7 +742,7 @@ def _parse(paths: RunPaths, params):
               "readback_experts", "readback_tensors", "readback_mismatch",
               "row_fault_ms_p50", "row_fault_ms_max", "expert_fault_ms_p50",
               "gpu_peak_mib", "rss_peak_mib",
-              "fwd_load_s", "fwd_s", "fwd_pulls", "fwd_pull_gib",
+              "fwd_load_s", "fwd_s", "fwd_pulls", "fwd_pull_gib", "fwd_pull_s",
               "fwd_finite", "fwd_deterministic", "fwd_mean_abs",
               "fwd_dequant_mismatches", "fwd_router_ids_ok",
               "fwd_csr_deterministic"):
