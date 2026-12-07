@@ -42,17 +42,20 @@ class Engine {
                 : backend == "pool"  ? EI_BACKEND_POOL
                                      : EI_BACKEND_AUTO;
         char eb[512];
-        src_ = ei_open(fd, label.c_str(), nullptr, 0, b, slab_bytes,
-                       ring_depth, eb, sizeof(eb));
-        if (!src_) {
+        EiSource *raw = ei_open(fd, label.c_str(), nullptr, 0, b, slab_bytes,
+                                ring_depth, eb, sizeof(eb));
+        if (!raw) {
             throw std::runtime_error(eb);
         }
+        /* Shared ownership: tensors delivered by fault() release their
+         * slab through the source in their storage deleter, so the
+         * source must outlive every tensor it ever delivered (the
+         * header contract). The last owner runs ei_close. */
+        src_ = std::shared_ptr<void>(
+            raw, [](void *p) { ei_close(static_cast<EiSource *>(p)); });
     }
     Engine(const Engine &) = delete;
     Engine &operator=(const Engine &) = delete;
-    ~Engine() {
-        if (src_) ei_close(src_);
-    }
 
     uint32_t ensure_key(const std::string &name, uint64_t base_off,
                         uint64_t row_bytes, uint64_t n_rows) {
@@ -71,7 +74,7 @@ class Engine {
         names_.push_back(std::make_unique<std::string>(name));
         EiKeySpec ks{id, names_.back()->c_str(), base_off, row_bytes, n_rows};
         char eb[512];
-        if (ei_add_keys(src_, &ks, 1, eb, sizeof(eb)) != EI_OK) {
+        if (ei_add_keys(src(), &ks, 1, eb, sizeof(eb)) != EI_OK) {
             throw std::runtime_error(eb);
         }
         geoms_.push_back(ks);
@@ -90,11 +93,11 @@ class Engine {
         {
             py::gil_scoped_release rel;
             rc = gpu
-                     ? ei_fault_to_gpu(src_, key_ids.data(), (int)key_ids.size(),
+                     ? ei_fault_to_gpu(src(), key_ids.data(), (int)key_ids.size(),
                                        rows.data(), (int)rows.size(),
                                        (void *)(intptr_t)stream, handles, 1024,
                                        &nh, eb, sizeof(eb))
-                     : ei_fault_to_cpu(src_, key_ids.data(), (int)key_ids.size(),
+                     : ei_fault_to_cpu(src(), key_ids.data(), (int)key_ids.size(),
                                        rows.data(), (int)rows.size(), handles,
                                        1024, &nh, eb, sizeof(eb));
         }
@@ -114,7 +117,7 @@ class Engine {
         int rc;
         {
             py::gil_scoped_release rel;
-            rc = ei_fault_from_csr(src_, nullptr, (void *)(intptr_t)offsets_dev_ptr,
+            rc = ei_fault_from_csr(src(), nullptr, (void *)(intptr_t)offsets_dev_ptr,
                                    n_experts, key_ids.data(),
                                    (int)key_ids.size(),
                                    (void *)(intptr_t)stream, handles, 1024, &nh,
@@ -126,7 +129,7 @@ class Engine {
         return deliver(handles, nh, eb);
     }
 
-    std::string backend_name() { return ei_backend_name(src_); }
+    std::string backend_name() { return ei_backend_name(src()); }
 
   private:
     py::list deliver(uint64_t *handles, int nh, char *eb) {
@@ -135,21 +138,22 @@ class Engine {
             void *host = nullptr, *dev = nullptr;
             int is_gpu = 0, ne = 0;
             const EiEntry *en = nullptr;
-            if (ei_handle_info(src_, handles[hi], &host, &dev, &is_gpu, &en,
+            if (ei_handle_info(src(), handles[hi], &host, &dev, &is_gpu, &en,
                                &ne, eb, 1024) != EI_OK) {
                 throw std::runtime_error(eb);
             }
-            if (ei_wait(src_, handles[hi], eb, 1024) != EI_OK) {
+            if (ei_wait(src(), handles[hi], eb, 1024) != EI_OK) {
                 throw std::runtime_error(eb);
             }
+            EiSource *eng = src();
             auto ref = std::make_shared<HandleRef>(
-                HandleRef{src_, handles[hi],
+                HandleRef{eng, handles[hi],
                           std::make_shared<std::atomic<int>>(ne)});
             for (int i = 0; i < ne; i++) {
                 void *base = is_gpu ? dev : host;
                 auto *addr = static_cast<char *>(base) + en[i].offset_in_slab;
                 auto refs = ref->refs;
-                EiSource *src = src_;
+                auto owner = src_;  /* keeps the source alive with the slab */
                 uint64_t h = handles[hi];
                 auto opts = torch::TensorOptions()
                                 .dtype(torch::kUInt8)
@@ -157,10 +161,10 @@ class Engine {
                                         is_gpu ? current_device() : -1);
                 torch::Tensor t = torch::from_blob(
                     addr, {(int64_t)en[i].length},
-                    [refs, src, h](void *) {
+                    [refs, eng, h, owner](void *) {
                         if (--(*refs) == 0) {
                             char e2[512];
-                            if (ei_release(src, h, e2, sizeof(e2)) != EI_OK) {
+                            if (ei_release(eng, h, e2, sizeof(e2)) != EI_OK) {
                                 fprintf(stderr, "expert_io: slab release: %s\n",
                                         e2);
                             }
@@ -179,7 +183,9 @@ class Engine {
         return d;
     }
 
-    EiSource *src_ = nullptr;
+    std::shared_ptr<void> src_;  /* ei_close on last owner (tensors too) */
+
+    EiSource *src() const { return static_cast<EiSource *>(src_.get()); }
     std::vector<std::unique_ptr<std::string>> names_;
     std::vector<EiKeySpec> geoms_;
     std::unordered_map<std::string, uint32_t> ids_;
