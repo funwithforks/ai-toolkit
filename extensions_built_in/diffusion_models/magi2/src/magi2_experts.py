@@ -65,6 +65,14 @@ class Magi2ExpertSource:
 
     def __init__(self, file_path: str):
         self.file_path = file_path
+        # engine path (toolkit/util/expert_io): the holder sets this from
+        # model_kwargs before any forward; off means the sequential
+        # get_rows caller shape below. Unproven paths do not self-enable.
+        self.engine_enabled = False
+        # in-flight layer staging: {prefix: {(row, device_str): {name: tensor}}}
+        # tensors hold their slab references; release_layer drops the dict,
+        # bytes die with the last tensor. No cross-layer retention.
+        self._staged: dict = {}
         # pread standard (the WeightSource default): one library handle per
         # device, no mmap; expert rows are addressed straight from the file
         # at fetch time.
@@ -119,7 +127,21 @@ class Magi2ExpertSource:
         """All nine packed tensors of one expert (codes + block scales +
         global scales for gate/up/down) as single-row tensors, keyed by
         buffer name. This is the disk tier's fault unit: one
-        expert = one set of nine row faults, ~540 KiB total."""
+        expert = one set of nine row faults, ~540 KiB total.
+
+        With the engine enabled, a staged layer hit returns from the
+        prefetched slabs; a miss issues one batched engine fault for the
+        nine ranges. Without it, the sequential get_rows shape below."""
+        if self.engine_enabled:
+            hit = self._staged.get(moe_prefix, {}).get(
+                (int(expert_id), str(device)))
+            if hit is not None:
+                return dict(hit)
+            keys = [f"{moe_prefix}.{b}{x}"
+                    for b in _EXPERT_BASES for x in _EXPERT_SUFFIXES]
+            by_key = self._ws.fault(keys, [int(expert_id)], device)
+            return {f"{b}{x}": by_key[f"{moe_prefix}.{b}{x}"][0]
+                    for b in _EXPERT_BASES for x in _EXPERT_SUFFIXES}
         out: dict[str, torch.Tensor] = {}
         for base in _EXPERT_BASES:
             for suf in _EXPERT_SUFFIXES:
@@ -127,6 +149,30 @@ class Magi2ExpertSource:
                 out[name] = self.load_rows(
                     f"{moe_prefix}.{name}", [expert_id], device)
         return out
+
+    # -- layer staging (engine path; called by the MoE forward) ----------
+
+    def prefetch_layer(self, moe_prefix: str, rows, device) -> None:
+        """Stage a layer's active experts with ONE batched engine fault.
+        Called by CoreMultiHeadMoE.forward once the router CSR has
+        deduplicated the set; bytes live in transfer slabs held by the
+        returned tensors until release_layer drops this dict."""
+        names = [f"{b}{x}" for b in _EXPERT_BASES for x in _EXPERT_SUFFIXES]
+        keys = [f"{moe_prefix}.{n}" for n in names]
+        rows_n = sorted({int(r) for r in rows})
+        if not rows_n:
+            return
+        by_key = self._ws.fault(keys, rows_n, device)
+        dev_tag = str(device)
+        staged = self._staged.setdefault(moe_prefix, {})
+        for i, r in enumerate(rows_n):
+            d = staged.setdefault((r, dev_tag), {})
+            for n in names:
+                d[n] = by_key[f"{moe_prefix}.{n}"][i]
+
+    def release_layer(self, moe_prefix: str) -> None:
+        """Drop the layer's staging references (end of one row loop)."""
+        self._staged.pop(moe_prefix, None)
 
     # -- fit decision ------------------------------------------------------
 

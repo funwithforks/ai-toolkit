@@ -1565,7 +1565,22 @@ class CoreMultiHeadMoE(nn.Module):
             topk_indices=topk_indices,
             num_experts=self.num_experts,
         )
+        # engine path (model_kwargs expert_engine): stage the layer's
+        # deduplicated active set with ONE batched fault before the row
+        # loop; load_expert hits these slabs. Bytes are per-layer
+        # staging, dropped at the loop boundary -- not residency.
+        src = self.expert_source
+        engine = (getattr(self, "experts_detached", False)
+                  and src is not None
+                  and getattr(src, "engine_enabled", False))
+        if engine:
+            counts = expert_offsets[1:] - expert_offsets[:-1]
+            active = counts.nonzero().flatten().tolist()
+            if active:
+                src.prefetch_layer(self.expert_prefix, active, x_heads.device)
         out = self._expert_apply(x_heads, gather_ids, probs, expert_offsets)
+        if engine:
+            src.release_layer(self.expert_prefix)
         return out.reshape(-1, self.num_heads * self.d_head)
 
 

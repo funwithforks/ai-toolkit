@@ -482,6 +482,18 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         expert_offload = bool(
             self.model_config.model_kwargs.get("expert_offload", False))
         source.refuse_if_no_fit(self.device_torch, want_resident=not expert_offload)
+        # tier read path: model code owns the choice (owner ruling 2026-12-06:
+        # model_kwargs, not env var; per-model opt-in/opt-out is the owner's
+        # call at implementation). Default is the shipped legacy loop until
+        # the paired A/B (plans/expert_io_engine_tasks.md T5) earns the
+        # engine as the measured-best default. The choice prints its reason.
+        use_engine = bool(
+            self.model_config.model_kwargs.get("expert_engine", False))
+        source.engine_enabled = use_engine
+        self.print_and_status_update(
+            f" - expert tier path: "
+            f"{'engine (expert_io)' if use_engine else 'legacy get_rows loop'}"
+            f" (model_kwargs expert_engine={str(use_engine).lower()})")
 
         with init_empty_weights():
             transformer = Magi2Transformer(
