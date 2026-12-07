@@ -140,6 +140,7 @@ _METRICS = {
     "bwd_grad_nonlora_count": "grad-bearing params outside LoRA A/B (must be 0)",
     "bwd_lora_grad_fraction": "attached A/B params that collected grad (1.0)",
     "bwd_bwd_s": "backward wall seconds (recorded, not gated)",
+    "route_calls": "routing-trace lines printed by real training steps (count)",
 }
 
 
@@ -1048,7 +1049,45 @@ def _parse(paths: RunPaths, params):
         pass
     out["gpu_peak_mib"] = gpu_peak
     out["rss_peak_mib"] = rss_peak
+    _routing_trace(paths, out)
     return out
+
+
+def _routing_trace(paths, out):
+    """Per-step routing census printed by the REAL training step
+    (Magi2Model.get_noise_prediction prints one 'magi2 route <json>'
+    line per grad-enabled forward: call number, dataset item paths,
+    and per-MoE-layer active-expert bitmaps as base64 -- bit i set
+    means expert row i was routed that call; rows per layer are
+    num_heads * num_experts, head-major). Extracted to
+    artifacts/routing_trace.jsonl verbatim; a malformed line counts
+    into issues (loud, never silently dropped). Nothing here re-runs
+    the model -- the data is written down where it is computed."""
+    PRE = "magi2 route "
+    lines = []
+    try:
+        with open(paths.stdout) as f:
+            for ln in f:
+                i = ln.find(PRE)
+                if i >= 0:
+                    lines.append(ln[i + len(PRE):].strip())
+    except FileNotFoundError:
+        pass
+    out["route_calls"] = len(lines)
+    if not lines:
+        return
+    os.makedirs(paths.artifacts, exist_ok=True)
+    bad = 0
+    with open(os.path.join(paths.artifacts, "routing_trace.jsonl"), "w") as f:
+        for ln in lines:
+            try:
+                json.loads(ln)
+            except ValueError:
+                bad += 1
+                continue
+            f.write(ln + "\n")
+    if bad:
+        out["issues"] = (out.get("issues") or 0) + bad
 
 
 _kit = TrainerKit(

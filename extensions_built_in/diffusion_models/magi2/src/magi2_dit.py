@@ -1291,6 +1291,16 @@ def _swiglu7(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return g * torch.sigmoid(1.702 * g) * (u + 1.0)
 
 
+# Per-step routing census collector. The training forward sets
+# {"data": {}} before calling the transformer and each traced
+# CoreMultiHeadMoE layer writes its active-row bitmap (1 bit per
+# H*E rows) into it; Magi2Model.get_noise_prediction prints the
+# accumulated dict as one JSON line per step (base64 bitmaps), which
+# the runtool suite decodes to artifacts/routing_trace.jsonl. None
+# outside a traced call (grader arms, sampling passes stay silent).
+_ROUTE_COLLECTOR: dict = {"data": None}
+
+
 class _ExpertLayerFn(torch.autograd.Function):
     """One autograd node per MoE layer's routed expert loop.
 
@@ -1620,6 +1630,20 @@ class CoreMultiHeadMoE(nn.Module):
         # would sync the device thousands of times per forward
         offs = expert_offsets.tolist()
         active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]
+        data = _ROUTE_COLLECTOR["data"]
+        if data is not None:
+            # active rows are already on host; one bitmap per layer per step
+            bm = bytearray((len(offs) - 1 + 7) // 8)
+            for e in active:
+                bm[e >> 3] |= 1 << (e & 7)
+            key = getattr(self, "expert_prefix", None)
+            if not key:
+                order = _ROUTE_COLLECTOR.setdefault("order", {})
+                key = order.get(id(self))
+                if key is None:
+                    key = f"moe_layer{len(order)}"
+                    order[id(self)] = key
+            data[key] = bytes(bm)
         y = torch.zeros(S, self.num_heads, DH, dtype=torch.float32,
                         device=device)
         for e in active:

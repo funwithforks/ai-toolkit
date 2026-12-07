@@ -538,7 +538,32 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             time_channel_dim=packing.TIME_CHANNEL_DIM,
         )
 
-        out = tr(x, coords, mapping, vh, tts)  # [S, max(video,audio)] fp32 velocity
+        # per-step routing census (owner 2026-12-07: expert ids per step
+        # per dataset item, recorded in the real step, never re-run):
+        # capture the layers' active-row bitmaps and print one JSON line.
+        # The grad-enabled guard keeps sampling passes and grader arms
+        # silent; call == optimizer step while gradient_accumulation is 1.
+        from .src.magi2_dit import _ROUTE_COLLECTOR
+        trace = torch.is_grad_enabled()
+        _ROUTE_COLLECTOR["data"] = {} if trace else None
+        try:
+            out = tr(x, coords, mapping, vh, tts)  # [S, max(video,audio)] fp32 velocity
+        finally:
+            layers = _ROUTE_COLLECTOR["data"]
+            _ROUTE_COLLECTOR["data"] = None
+        if trace and layers is not None:
+            import base64
+            import json
+            self._route_call = getattr(self, "_route_call", 0) + 1
+            print("magi2 route " + json.dumps({
+                "call": self._route_call,
+                "items": [getattr(fi, "path", None)
+                          for fi in (batch.file_items if batch is not None
+                                     else [])],
+                "layers": {k: base64.b64encode(v).decode()
+                           for k, v in layers.items()},
+            }, separators=(",", ":")))
+
 
         video_pred = (
             out[:Sv, :cfg.video_in_channels]
