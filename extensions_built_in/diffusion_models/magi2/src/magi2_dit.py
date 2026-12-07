@@ -1351,6 +1351,16 @@ class _ExpertLayerFn(torch.autograd.Function):
                     y_e, (x_leaf, p_leaf), gy[tok, head_id, :])
                 grad_x[:, head_id, :].index_add_(0, tok, gx)
                 grad_p[s0:s1] = gp
+        # the engine tier: release the hold the recompute forward of this
+        # layer took, now that the row loop has consumed the staged slabs.
+        # Keys on the module (the engine runs this backward on the original
+        # node's ctx, not the recompute's), guarded like _row_bytes' supply
+        # check so resident and engine-off modes are not touched.
+        src = getattr(moe, "expert_source", None)
+        if (getattr(moe, "experts_detached", False)
+                and src is not None
+                and getattr(src, "engine_enabled", False)):
+            src.release_held(moe.expert_prefix)
         return (None, grad_x.to(x_heads.dtype), None,
                 grad_p.to(probs.dtype), None)
 
@@ -1665,14 +1675,23 @@ class CoreMultiHeadMoE(nn.Module):
         engine = (getattr(self, "experts_detached", False)
                   and src is not None
                   and getattr(src, "engine_enabled", False))
+        in_backward = False
         if engine:
+            # a forward at graph-task id >= 0 is the checkpointing recompute
+            # running inside the backward pass; hold its staged rows so this
+            # layer's _ExpertLayerFn.backward consumes them from the slabs
+            # instead of re-faulting every row from disk. The initial
+            # forward and the no_grad arms run at id -1 and keep the
+            # release-at-loop-boundary flow.
+            in_backward = torch._C._current_graph_task_id() != -1
             counts = expert_offsets[1:] - expert_offsets[:-1]
             active = counts.nonzero().flatten().tolist()
             if active:
-                src.prefetch_layer(self.expert_prefix, active, x_heads.device)
+                src.prefetch_layer(self.expert_prefix, active, x_heads.device,
+                                   hold=in_backward)
         out = _ExpertLayerFn.apply(self, x_heads, gather_ids, probs,
                                    expert_offsets)
-        if engine:
+        if engine and not in_backward:
             src.release_layer(self.expert_prefix)
         return out.reshape(-1, self.num_heads * self.d_head)
 

@@ -86,6 +86,10 @@ class Magi2ExpertSource:
         # tensors hold their slab references; release_layer drops the dict,
         # bytes die with the last tensor. No cross-layer retention.
         self._staged: dict = {}
+        # prefixes whose staging release_layer must not drop: a hold is
+        # released by its consumer through release_held, not at the
+        # forward loop boundary.
+        self._held: set = set()
         # pread standard (the WeightSource default): one library handle per
         # device, no mmap; expert rows are addressed straight from the file
         # at fetch time.
@@ -238,11 +242,20 @@ class Magi2ExpertSource:
 
     # -- layer staging (engine path; called by the MoE forward) ----------
 
-    def prefetch_layer(self, moe_prefix: str, rows, device) -> None:
+    def prefetch_layer(self, moe_prefix: str, rows, device,
+                       hold: bool = False) -> None:
         """Stage a layer's active experts with ONE batched engine fault.
         Called by CoreMultiHeadMoE.forward once the router CSR has
         deduplicated the set; bytes live in transfer slabs held by the
-        returned tensors until release_layer drops this dict."""
+        returned tensors until release_layer drops this dict.
+
+        The prefix's staging dict is replaced wholesale, never merged
+        into, so a hold left over from an earlier step cannot survive
+        into the new one. ``hold=True`` records the prefix as held:
+        release_layer then no-ops on it and the consumer drops it via
+        release_held once its row loop has consumed the slabs. The hold
+        governs transfer-slab lifetime only (consumer-released, keyed by
+        prefix); it is not component residency."""
         lay = self._blob_layout()
         if lay is not None:
             names = [f["name"] for f in lay["fields"]]
@@ -256,19 +269,38 @@ class Magi2ExpertSource:
             return
         by_key = self._ws.fault(keys, rows_n, device)
         dev_tag = str(device)
-        staged = self._staged.setdefault(moe_prefix, {})
+        staged: dict = {}
         if lay is not None:
             for i, r in enumerate(rows_n):
                 staged[(r, dev_tag)] = self._blob_fields(
                     by_key[f"{moe_prefix}.{BLOB_LEAF}"][i], lay)
         else:
             for i, r in enumerate(rows_n):
-                d = staged.setdefault((r, dev_tag), {})
-                for n in names:
-                    d[n] = by_key[f"{moe_prefix}.{n}"][i]
+                staged[(r, dev_tag)] = {
+                    n: by_key[f"{moe_prefix}.{n}"][i] for n in names}
+        self._staged[moe_prefix] = staged
+        if hold:
+            self._held.add(moe_prefix)
+        else:
+            # a fresh unheld stage supersedes any hold still outstanding
+            # for this prefix (a step that died between recompute and
+            # its backward), so a stale mark cannot pin the set forever
+            self._held.discard(moe_prefix)
 
     def release_layer(self, moe_prefix: str) -> None:
-        """Drop the layer's staging references (end of one row loop)."""
+        """Drop the layer's staging references (end of one row loop).
+        A held prefix is left in place: its consumer owns the release
+        through release_held."""
+        if moe_prefix in self._held:
+            return
+        self._staged.pop(moe_prefix, None)
+
+    def release_held(self, moe_prefix: str) -> None:
+        """Release a hold and drop the layer's staging references. The
+        consumer of a held prefetch calls this once its row loop is
+        done; a no-op when the prefix holds nothing, so it is safe to
+        call unconditionally."""
+        self._held.discard(moe_prefix)
         self._staged.pop(moe_prefix, None)
 
     # -- fit decision ------------------------------------------------------
