@@ -112,6 +112,8 @@ _METRICS = {
     "dit_tier_gib": "expert tier split per the real header (GiB)",
     "dit_tier_keys": "expert tier key count (36 MoE layers x 9 tensors = 324)",
     "readback_experts": "random experts byte-graded vs WeightSource.get(key)[rows]",
+    "blob_oracle_fields": "blob-slot field compares vs the frag9 file (blob runs)",
+    "blob_oracle_mismatch": "blob oracle byte mismatches (blob runs)",
     "readback_tensors": "expert tensors compared on real bytes",
     "readback_mismatch": "byte-equality failures (must be 0)",
     "row_fault_ms_p50": "median cold single-row get_rows read (ms)",
@@ -217,12 +219,19 @@ def _readback_experts(paths, summary):
             f"({candidates[0]}); the load run never completed the download")
         return
     src = Magi2ExpertSource(dit)
-    if len(src.expert_keys()) != 324:
+    _lay = src._blob_layout()
+    if _lay is not None:
+        want_keys = len(_lay["layer_prefixes"])
+        want_tier_gib = (want_keys * _lay["n_rows"]
+                         * _lay["slot_bytes"]) / 2**30
+    else:
+        want_keys = 324  # 36 MoE layers x 9 packed tensors
+        want_tier_gib = 56.95  # header forensic of the released file
+    if len(src.expert_keys()) != want_keys:
         summary["issues"].append(
-            f"expert tier key count {len(src.expert_keys())} != 324 "
-            "(36 MoE layers x 9 packed tensors)")
+            f"expert tier key count {len(src.expert_keys())} != {want_keys}")
     # byte split measured from the released file's safetensors header
-    for name, got, want in (("experts", src.expert_bytes, 56.95),
+    for name, got, want in (("experts", src.expert_bytes, want_tier_gib),
                             ("static", src.static_bytes, 9.95)):
         if abs(got / 2**30 - want) > 0.15:
             summary["issues"].append(
@@ -393,6 +402,13 @@ def _readback_forward(paths, summary):
     with open(os.path.join(paths.artifacts, "config.yaml")) as f:
         cfg = yaml.safe_load(f)
     proc = cfg["config"]["process"][0]
+    tp = (proc["model"].get("model_kwargs") or {}).get("transformer_path")
+    if tp:
+        if not os.path.isfile(tp):
+            summary["issues"].append(
+                f"forward smoke: transformer_path {tp} not on disk")
+            return
+        dit = tp  # grade the file the run actually loaded
     train = proc["train"]
     mc = ModelConfig(**proc["model"])
     model = get_model_class(mc)(
@@ -512,6 +528,7 @@ def _readback_forward(paths, summary):
 
     # expert row compute vs the independent reference on real bytes
     ws_src = Magi2ExpertSource(dit)
+    ws_src.engine_enabled = True  # batched on-demand faults; layout-aware
     P = "block.layers.20.mlp.moe_mlp"
     one = ws_src.load_expert(P, 1537, "cpu")
     deq_mism = 0
@@ -528,7 +545,44 @@ def _readback_forward(paths, summary):
             summary["issues"].append(
                 f"forward smoke: dequant drift vs independent ref on {b}")
 
+    # blob-vs-frag9 byte oracle: when the run loaded an expert-major
+    # file, re-fetch sampled experts through the blob slot path and
+    # byte-grade every field against the frag9 source file read through
+    # the untouched get_rows path (cross-file, cross-primitive check)
+    import random as _rnd
+    _lay = ws_src._blob_layout()
+    blob_oracle = blob_bmis = None
+    if _lay is not None:
+        sib = dit.replace("_expertmajor.safetensors", ".safetensors")
+        if sib == dit or not os.path.isfile(sib):
+            summary["issues"].append(
+                f"blob run: frag9 oracle sibling absent ({sib}); refusing "
+                "to grade a blob without its cross-file byte oracle")
+        else:
+            from toolkit.util.weight_source import WeightSource as _WS
+            refw = _WS.open(sib)
+            blob_oracle, blob_bmis = 0, 0
+            _r = _rnd.Random(42)
+            for layer in _r.sample(range(2, 38), 4):
+                pfx = f"block.layers.{layer}.mlp.moe_mlp"
+                for e in _r.sample(range(3072), 3):
+                    slot = ws_src.load_expert(pfx, e, "cpu")
+                    for f in _lay["fields"]:
+                        want = refw.get_rows(f"{pfx}.{f['name']}", [e],
+                                             "cpu")
+                        got = slot[f["name"]]
+                        blob_oracle += 1
+                        if (got.shape != want.shape
+                                or got.dtype != want.dtype
+                                or not torch.equal(got, want)):
+                            blob_bmis += 1
+                            summary["issues"].append(
+                                f"blob oracle: {pfx} row {e} field "
+                                f"{f['name']} differs from frag9 source")
+
     out = {"fwd_load_s": round(load_s, 1), "fwd_s": round(fwd_s, 1),
+           "blob_oracle_fields": blob_oracle,
+           "blob_oracle_mismatch": blob_bmis,
            "fwd_pulls": pulls["n"],
            "fwd_pull_gib": round(pulls["bytes"] / 2**30, 2),
            "fwd_pull_s": round(pulls["s"], 1),
@@ -760,6 +814,7 @@ def _parse(paths: RunPaths, params):
               "te_fixed",
               "dit_static_gib", "dit_tier_gib", "dit_tier_keys",
               "readback_experts", "readback_tensors", "readback_mismatch",
+              "blob_oracle_fields", "blob_oracle_mismatch",
               "row_fault_ms_p50", "row_fault_ms_max", "expert_fault_ms_p50",
               "gpu_peak_mib", "rss_peak_mib",
               "fwd_load_s", "fwd_s", "fwd_pulls", "fwd_pull_gib", "fwd_pull_s",
