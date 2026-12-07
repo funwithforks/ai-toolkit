@@ -128,7 +128,7 @@ struct Uring {
         sqe.addr = reinterpret_cast<__u64>(buf);
         sqe.len = len;
         sqe.user_data = tag;
-        sq_array[tail & *sq_ring_mask] = tail;
+        sq_array[tail & *sq_ring_mask] = tail & *sq_ring_mask;
         __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
         return true;
     }
