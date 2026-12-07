@@ -482,18 +482,20 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         expert_offload = bool(
             self.model_config.model_kwargs.get("expert_offload", False))
         source.refuse_if_no_fit(self.device_torch, want_resident=not expert_offload)
-        # tier read path: model code owns the choice (owner ruling 2026-12-06:
-        # kwargs channel; default flipped to engine after the paired desktop
-        # A/B -- pull 120.1->76.2 s, forward -17%, bit-identical output).
-        # The sequential get_rows loop stays available via
-        # expert_engine=false; the owner keeps it unmarked for now.
+        # tier read path: model code owns the choice (owner ruling
+        # 2026-12-06: kwargs channel; engine is the shipped default after
+        # the owner-approved paired desktop A/B). The sequential get_rows
+        # loop stays available via expert_engine=false; the owner keeps it
+        # unmarked for now.
         use_engine = bool(
             self.model_config.model_kwargs.get("expert_engine", True))
         source.engine_enabled = use_engine
         self.print_and_status_update(
             f" - expert tier path: "
             f"{'engine (expert_io)' if use_engine else 'legacy get_rows loop'}"
-            f" (model_kwargs expert_engine={str(use_engine).lower()})")
+            f" (model_kwargs expert_engine={str(use_engine).lower()}); "
+            f"file layout={source.layout} "
+            f"({'aitk_expert_layout metadata present' if source.layout == 'blob' else 'no layout metadata, nine tensors per layer'})")
 
         with init_empty_weights():
             transformer = Magi2Transformer(
@@ -541,12 +543,15 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         for dotted, t in sorted(named_all, key=lambda nt: is_expert_key(nt[0])):
             if dotted in consumed:
                 continue
+            if expert_offload and is_expert_key(dotted):
+                # tier-addressed: the offload read path (source/layer
+                # staging) owns these bytes; per-name file keys are not
+                # required to exist (expert-major blobs hold the rows)
+                continue
             if dotted not in file_keys:
                 raise FileNotFoundError(
                     f"magi2: model tensor {dotted!r} has no key in "
                     f"{os.path.basename(dit_path)}")
-            if expert_offload and is_expert_key(dotted):
-                continue
             _assign(dotted, source._ws.get(dotted, dev))
             consumed.add(dotted)
             resident_experts += int(is_expert_key(dotted))

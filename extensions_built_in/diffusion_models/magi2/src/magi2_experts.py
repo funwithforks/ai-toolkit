@@ -27,9 +27,12 @@ resident load cannot fit the detected card.
 
 from __future__ import annotations
 
+import json
+import os
+
 import torch
 
-from toolkit.util.weight_source import WeightSource
+from toolkit.util.weight_source import _SFT_DTYPES, WeightSource
 
 # The expert code/scale tensors inside each CoreMultiHeadMoE. ``gate`` and
 # ``router.expert_bias*`` are NOT here: the router must stay resident
@@ -39,14 +42,24 @@ from toolkit.util.weight_source import WeightSource
 _EXPERT_BASES = ("W_gate", "W_up", "W_down")
 _EXPERT_SUFFIXES = ("", "_bscale", "_scale")
 
+# leaf name of the expert-major blob tensor written by
+# tools/repack_magi2_experts.py (see plans/expert_repack_blob.md); the
+# loader's static/expert split MUST treat it as tier-side, or a 1.7 GiB
+# blob per layer would be materialized as a "static" tensor
+BLOB_LEAF = "EXPERT_BLOB"
+
 
 def is_expert_key(key: str) -> bool:
     """True for the tiered per-expert-row tensors (codes + block + global
-    scales). Matches ``block.layers.N.mlp.moe_mlp.{W_gate,W_up,W_down}
-    [_bscale|_scale]`` and leaves the router gate/bias resident."""
+    scales, or the packed expert-major blob). Matches
+    ``block.layers.N.mlp.moe_mlp.{W_gate,W_up,W_down}[_bscale|_scale]``
+    and ``...moe_mlp.EXPERT_BLOB``; leaves the router gate/bias
+    resident."""
     if ".moe_mlp." not in key:
         return False
     leaf = key.rsplit(".", 1)[-1]
+    if leaf == BLOB_LEAF:
+        return True
     return any(leaf == f"{base}{suf}"
                for base in _EXPERT_BASES for suf in _EXPERT_SUFFIXES)
 
@@ -110,6 +123,72 @@ class Magi2ExpertSource:
             self._keys = [k for k in list(self._ws.keys()) if is_expert_key(k)]
         return self._keys
 
+    # -- layout detection (frag9 = nine tensors per layer; blob = one
+    # expert-major tensor per layer; see plans/expert_repack_blob.md) --
+
+    def _blob_layout(self):
+        if not hasattr(self, "_blob_lay"):
+            self._blob_lay = self._parse_blob_layout()
+        return self._blob_lay
+
+    def _parse_blob_layout(self):
+        meta = self._ws._open_handle("cpu").metadata()
+        raw = (meta or {}).get("aitk_expert_layout")
+        if raw is None:
+            return None
+        try:
+            lay = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"magi2: {os.path.basename(self.file_path)} has an "
+                f"aitk_expert_layout metadata entry that is not valid "
+                f"JSON: {e}") from e
+        for k in ("align", "n_rows", "total_row_bytes", "slot_bytes",
+                  "fields", "layer_prefixes"):
+            if k not in lay:
+                raise ValueError(f"magi2: blob layout missing {k!r}")
+        if lay["slot_bytes"] != -(-lay["total_row_bytes"] // lay["align"]) \
+                * lay["align"]:
+            raise ValueError(
+                f"magi2: blob layout slot_bytes {lay['slot_bytes']} is not "
+                f"total_row_bytes {lay['total_row_bytes']} rounded to "
+                f"align {lay['align']}")
+        off = 0
+        for f in lay["fields"]:
+            if f["offset"] != off:
+                raise ValueError(
+                    f"magi2: blob field {f['name']} offset {f['offset']} "
+                    f"!= packed position {off}")
+            off += f["length"]
+        if off != lay["total_row_bytes"]:
+            raise ValueError(
+                f"magi2: blob field lengths sum {off} != total_row_bytes")
+        return lay
+
+    def _blob_fields(self, slot_tensor, lay) -> dict:
+        """Slice the nine one-row tensors out of one fetched slot (U8
+        views; no copy -- the slot's slab reference keeps the bytes
+        alive exactly as the nine-key contract does)."""
+        slot = slot_tensor.reshape(-1)  # fault hands [1, SLOT]; slice flat
+        out = {}
+        for f in lay["fields"]:
+            raw = slot[f["offset"]:f["offset"] + f["length"]]
+            out[f["name"]] = raw.view(
+                _SFT_DTYPES[f["dtype"]]).reshape([1] + f["shape"][1:])
+        return out
+
+    def expert_field_names(self) -> list[str]:
+        """The nine buffer names one expert row delivers (same order
+        for both layouts; layout metadata drives the blob side)."""
+        lay = self._blob_layout()
+        if lay is not None:
+            return [f["name"] for f in lay["fields"]]
+        return [f"{b}{x}" for b in _EXPERT_BASES for x in _EXPERT_SUFFIXES]
+
+    @property
+    def layout(self) -> str:
+        return "blob" if self._blob_layout() is not None else "frag9"
+
     # -- faults (what the offload-mode row supply / T3 kernel calls) -----
 
     def load_rows(self, key: str, rows, device) -> torch.Tensor:
@@ -130,13 +209,20 @@ class Magi2ExpertSource:
         expert = one set of nine row faults, ~540 KiB total.
 
         With the engine enabled, a staged layer hit returns from the
-        prefetched slabs; a miss issues one batched engine fault for the
-        nine ranges. Without it, the sequential get_rows shape below."""
+        prefetched slabs; a miss issues one batched engine fault (one
+        slot read on the blob layout, nine ranges on frag9). Without
+        the engine, the sequential get_rows shape below."""
         if self.engine_enabled:
             hit = self._staged.get(moe_prefix, {}).get(
                 (int(expert_id), str(device)))
             if hit is not None:
                 return dict(hit)
+            lay = self._blob_layout()
+            if lay is not None:
+                blob_key = f"{moe_prefix}.{BLOB_LEAF}"
+                by_key = self._ws.fault([blob_key], [int(expert_id)],
+                                        device)
+                return self._blob_fields(by_key[blob_key][0], lay)
             keys = [f"{moe_prefix}.{b}{x}"
                     for b in _EXPERT_BASES for x in _EXPERT_SUFFIXES]
             by_key = self._ws.fault(keys, [int(expert_id)], device)
@@ -157,18 +243,29 @@ class Magi2ExpertSource:
         Called by CoreMultiHeadMoE.forward once the router CSR has
         deduplicated the set; bytes live in transfer slabs held by the
         returned tensors until release_layer drops this dict."""
-        names = [f"{b}{x}" for b in _EXPERT_BASES for x in _EXPERT_SUFFIXES]
-        keys = [f"{moe_prefix}.{n}" for n in names]
+        lay = self._blob_layout()
+        if lay is not None:
+            names = [f["name"] for f in lay["fields"]]
+            keys = [f"{moe_prefix}.{BLOB_LEAF}"]
+        else:
+            names = [f"{b}{x}" for b in _EXPERT_BASES
+                     for x in _EXPERT_SUFFIXES]
+            keys = [f"{moe_prefix}.{n}" for n in names]
         rows_n = sorted({int(r) for r in rows})
         if not rows_n:
             return
         by_key = self._ws.fault(keys, rows_n, device)
         dev_tag = str(device)
         staged = self._staged.setdefault(moe_prefix, {})
-        for i, r in enumerate(rows_n):
-            d = staged.setdefault((r, dev_tag), {})
-            for n in names:
-                d[n] = by_key[f"{moe_prefix}.{n}"][i]
+        if lay is not None:
+            for i, r in enumerate(rows_n):
+                staged[(r, dev_tag)] = self._blob_fields(
+                    by_key[f"{moe_prefix}.{BLOB_LEAF}"][i], lay)
+        else:
+            for i, r in enumerate(rows_n):
+                d = staged.setdefault((r, dev_tag), {})
+                for n in names:
+                    d[n] = by_key[f"{moe_prefix}.{n}"][i]
 
     def release_layer(self, moe_prefix: str) -> None:
         """Drop the layer's staging references (end of one row loop)."""
