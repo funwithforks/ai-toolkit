@@ -71,6 +71,12 @@ _MARKERS = {
         r"(?P<tier_gib>[\d.]+) GiB row-fetchable",
     "magi2_dit_resident":
         r"transformer resident: (?P<tensors>\d+) tensors (?P<gib>[\d.]+) GiB",
+    # tier read path selection (holder print) and the engine's backend
+    # probe line; expect exactly one presence each per forward-bearing run
+    "expert_engine_path":
+        r"expert tier path: (?P<path>engine \(expert_io\)|legacy get_rows loop)",
+    "expert_io_backend":
+        r"\[expert_io\] .*: backend=(?P<backend>uring|preadv-pool)",
     # presence of either of these is a FAIL
     "audio_err": r"Error caching audio latents (?P<file>\S+): (?P<err>.+)",
     "window_stale": r"video cache predates the audio sidecar pass",
@@ -411,6 +417,20 @@ def _readback_forward(paths, summary):
         pulls["s"] += time.perf_counter() - t_pull
         return r
     moe.expert_source.load_expert = counted
+
+    # engine path moves the actual disk time into the batched layer
+    # prefetch; time it into the same accumulator so fwd_pull_s measures
+    # the pull work on both arms (legacy: inside load_expert; engine:
+    # inside prefetch_layer plus the staged-lookup calls)
+    if hasattr(moe.expert_source, "prefetch_layer"):
+        orig_pf = moe.expert_source.prefetch_layer
+
+        def counted_pf(prefix, rows, device, **kw):
+            t_pull = time.perf_counter()
+            r = orig_pf(prefix, rows, device, **kw)
+            pulls["s"] += time.perf_counter() - t_pull
+            return r
+        moe.expert_source.prefetch_layer = counted_pf
 
     Sv, Sa, St = 2 * 16 * 16, 16, 32
     S = Sv + Sa + St
