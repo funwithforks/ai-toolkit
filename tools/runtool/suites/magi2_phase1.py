@@ -133,6 +133,13 @@ _METRICS = {
     "fwd_dequant_mismatches": "row dequant vs independent reference (must be 0)",
     "fwd_router_ids_ok": "router ids pass sanity shape/range/uniqueness (1=ok)",
     "fwd_csr_deterministic": "CSR sort reproducible (1=ok)",
+    # -- backward/census sub-arm (model_kwargs expert_backward_smoke) --
+    "bwd_loss_finite": "video+audio loss terms finite (1=ok)",
+    "bwd_audio_terms": "audio pred/target present and MSE computed (1=ok)",
+    "bwd_grad_param_count": "parameters with grad after one backward (>0)",
+    "bwd_grad_nonlora_count": "grad-bearing params outside LoRA A/B (must be 0)",
+    "bwd_lora_grad_fraction": "attached A/B params that collected grad (1.0)",
+    "bwd_bwd_s": "backward wall seconds (recorded, not gated)",
 }
 
 
@@ -599,6 +606,191 @@ def _readback_forward(paths, summary):
     summary.update(out)
 
 
+def _readback_backward(paths, summary):
+    """Grader-side backward/census sub-arm (model_kwargs
+    expert_backward_smoke): load the transformer through the real path,
+    attach the LoRA network in the trainer's call shape (BaseSDTrainProcess
+    :2936-2938 freeze/cast then Network construction/apply/prepare_grad_etc),
+    run ONE grad-enabled forward + backward on a real cached dataset item
+    through Magi2Model.get_noise_prediction, and grade the gradient census.
+
+    The loss formulas are the trainer's own (flow target
+    ``(noise - latents).detach()`` -- SDTrainer.py:1142-1144; audio MSE with
+    ``audio_loss_multiplier`` -- SDTrainer.py:1527-1532), recomputed here
+    independently of the model under test. The arm grades CENSUS properties:
+    every grad-bearing parameter is an attached LoRA A/B parameter
+    (``bwd_grad_nonlora_count`` must be 0), the attached set collected grads
+    (``bwd_lora_grad_fraction`` 1.0), and both loss terms are finite.
+    ``bwd_bwd_s`` is recorded, never gated."""
+    import random
+    import time
+
+    import yaml
+
+    from toolkit.config_modules import NetworkConfig
+    from toolkit.lora_special import LoRASpecialNetwork
+    from toolkit.prompt_utils import get_torch_dtype
+
+    with open(os.path.join(paths.artifacts, "config.yaml")) as f:
+        cfg = yaml.safe_load(f)
+    proc = cfg["config"]["process"][0]
+    train = proc["train"]
+    seed = int(cfg["config"].get("seed", 42))
+    torch.manual_seed(seed)
+    random.seed(seed)
+
+    model, datasets, _train, _phases = _model_and_datasets(
+        os.path.join(paths.artifacts, "config.yaml"))
+    model.load_transformer()
+    model.noise_scheduler = model.get_train_scheduler()
+    device = model.device_torch
+    dtype = get_torch_dtype(train.get("dtype", "bf16"))
+    tr = model.model
+    # trainer order: cast to train dtype, freeze the base (2936-2938)
+    tr.to(device, dtype=dtype)
+    tr.requires_grad_(False)
+    tr.eval()
+
+    # attach in the trainer's call shape (BaseSDTrainProcess:2970-3078)
+    mc = model.model_config
+    nc = NetworkConfig(**(proc.get("network") or {}))
+    network = LoRASpecialNetwork(
+        text_encoder=None,
+        unet=tr,
+        lora_dim=nc.linear,
+        multiplier=1.0,
+        alpha=nc.linear_alpha,
+        train_unet=True,
+        train_text_encoder=False,
+        conv_lora_dim=nc.conv,
+        conv_alpha=nc.conv_alpha,
+        is_sdxl=mc.is_xl or mc.is_ssd,
+        is_v2=mc.is_v2,
+        is_v3=mc.is_v3,
+        is_pixart=mc.is_pixart,
+        is_auraflow=mc.is_auraflow,
+        is_flux=mc.is_flux,
+        is_lumina2=mc.is_lumina2,
+        is_ssd=mc.is_ssd,
+        is_vega=mc.is_vega,
+        dropout=nc.dropout,
+        use_text_encoder_1=mc.use_text_encoder_1,
+        use_text_encoder_2=mc.use_text_encoder_2,
+        use_bias=False,
+        is_lorm=False,
+        network_config=nc,
+        network_type=nc.type,
+        transformer_only=nc.transformer_only,
+        is_transformer=model.is_transformer,
+        base_model=model,
+        # the trainer wires the model's container whitelist here
+        # (BaseSDTrainProcess:2984-2985); without it the default
+        # ["Transformer2DModel"] finds zero candidates
+        target_lin_modules=model.target_lora_modules,
+    )
+    network.force_to(device, dtype=dtype)
+    model.network = network
+    network._update_torch_multiplier()
+    network.apply_to(None, tr, False, True)
+    network.prepare_grad_etc(None, tr)
+    # train as shipped: the run config sets train.gradient_checkpointing
+    # (suite policy); the arm mirrors it so the held-slab recompute path
+    # is the graded path
+    tr.enable_gradient_checkpointing()
+
+    # one real item through the identity layer (same caches the run trained on)
+    ds = datasets[0]
+    # grader process: the phase-1/2 caching passes ran in the trainer's
+    # process, so the per-item cache-completeness flags are unset here.
+    # Complete them from disk the same readers _readback grades with --
+    # file existence answers, never mtimes or directory scans.
+    for it in ds.file_list:
+        if not it.is_latent_cached and os.path.exists(it.get_latent_path()):
+            it.is_latent_cached = True
+        if not it.is_text_embedding_cached:
+            variant = it.get_embed_variant('caption')
+            if (variant is not None
+                    and getattr(variant, 'path', None)
+                    and os.path.exists(variant.path)):
+                it.is_text_embedding_cached = True
+    got = ds[0]
+    items = got if isinstance(got, list) else [got]
+    from toolkit.data_loader import dto_collation
+    batch = dto_collation(items)
+    batch.latents = batch.latents.to(device, dtype=dtype)
+
+    noise = torch.randn_like(batch.latents)
+    timesteps = torch.tensor([500.0], device=device)
+    x_t = model.add_noise(batch.latents, noise, timesteps)
+    embeds = batch.prompt_embeds.clone().detach().to(device, dtype=dtype)
+
+    # the trainer's step runs inside the network context (SDTrainer.py:1919)
+    # which sets is_active; outside it the LoRA forwards short-circuit to
+    # org_forward and the graph never forms
+    with network:
+        pred = model.get_noise_prediction(
+            latent_model_input=x_t,
+            timestep=timesteps,
+            text_embeddings=embeds,
+            batch=batch,
+        )
+        target = (noise - batch.latents).detach()
+        loss_img = torch.nn.functional.mse_loss(
+            pred.float(), target.float(), reduction="mean")
+        audio_pred = pred.get("audio") if hasattr(pred, "get") else None
+        audio_target = pred.get("audio_target") if hasattr(pred, "get") else None
+        audio_loss = None
+        if audio_pred is not None and audio_target is not None:
+            audio_loss = torch.nn.functional.mse_loss(
+                audio_pred.float(), audio_target.float(), reduction="mean")
+            audio_loss = audio_loss * float(
+                train.get("audio_loss_multiplier", 1.0))
+            total = loss_img + audio_loss
+        else:
+            total = loss_img
+
+        finite = bool(torch.isfinite(loss_img).item()) and bool(
+            torch.isfinite(total).item())
+        if not finite:
+            summary["issues"].append("backward smoke: non-finite loss")
+
+        t_bwd = time.perf_counter()
+        total.backward()
+        bwd_s = time.perf_counter() - t_bwd
+
+    # Attached A/B params live on the NETWORK object (apply_to registers
+    # each lora via add_module on the network); the transformer keeps only
+    # base params, all of which must stay grad-free.
+    lora_named = [n for n, _ in network.named_parameters()]
+    base_named = list(tr.named_parameters())
+    base_with_grad = [n for n, p in base_named if p.grad is not None]
+    lora_with = [n for n, p in network.named_parameters() if p.grad is not None]
+    total_grads = len(lora_with) + len(base_with_grad)
+
+    summary["bwd_loss_finite"] = int(finite)
+    summary["bwd_audio_terms"] = int(audio_loss is not None
+                                     and torch.isfinite(audio_loss).item())
+    summary["bwd_grad_param_count"] = total_grads
+    summary["bwd_grad_nonlora_count"] = len(base_with_grad)
+    summary["bwd_lora_grad_fraction"] = (
+        round(len(lora_with) / len(lora_named), 4) if lora_named else 0.0)
+    summary["bwd_bwd_s"] = round(bwd_s, 2)
+    # negative-shape guard: a grad on any base param is an issue, never a
+    # warning (silent pass on a wrong census is the failure mode)
+    if base_with_grad:
+        summary["issues"].append(
+            f"backward census: {len(base_with_grad)} base-param grads, "
+            f"e.g. {base_with_grad[:5]}")
+    if not lora_named:
+        summary["issues"].append("backward census: no LoRA params attached")
+    if total_grads == 0:
+        summary["issues"].append("backward census: no grads collected")
+    if lora_named and len(lora_with) != len(lora_named):
+        summary["issues"].append(
+            f"backward census: {len(lora_named) - len(lora_with)} attached "
+            "A/B params collected no grad")
+
+
 def _readback(paths, params, cfg_path, job_dir):
     """Grade what the run left on disk, from a fresh process (reader-vs-
     cache; inside the encoding process it would only grade that process's
@@ -772,6 +964,8 @@ def _readback(paths, params, cfg_path, job_dir):
         mk = model.model_config.model_kwargs
         if bool(mk.get("expert_forward_smoke", False)):
             _readback_forward(paths, summary)
+        if bool(mk.get("expert_backward_smoke", False)):
+            _readback_backward(paths, summary)
 
     out = os.path.join(paths.artifacts, "magi2_cache.json")
     os.makedirs(paths.artifacts, exist_ok=True)
@@ -795,6 +989,12 @@ def _spawn(paths, params, manifest, cfg_path, job_dir):
     try:
         _readback(paths, params, cfg_path, job_dir)
     except Exception as e:  # noqa: BLE001
+        import traceback
+        tb = traceback.format_exc()
+        # the traceback rides the record: without it the wrapper reduces a
+        # graded failure to one exception line and post-mortems guess
+        with open(os.path.join(paths.artifacts, "readback_traceback.txt"), "w") as f:
+            f.write(tb)
         with open(os.path.join(paths.artifacts, "magi2_cache.json"), "w") as f:
             json.dump({"clips": None, "issues": [f"readback failed: {e}"]}, f)
     return rc
@@ -820,7 +1020,10 @@ def _parse(paths: RunPaths, params):
               "fwd_load_s", "fwd_s", "fwd_pulls", "fwd_pull_gib", "fwd_pull_s",
               "fwd_finite", "fwd_deterministic", "fwd_mean_abs",
               "fwd_dequant_mismatches", "fwd_router_ids_ok",
-              "fwd_csr_deterministic"):
+              "fwd_csr_deterministic",
+              "bwd_loss_finite", "bwd_audio_terms", "bwd_grad_param_count",
+              "bwd_grad_nonlora_count", "bwd_lora_grad_fraction",
+              "bwd_bwd_s"):
         out[k] = data.get(k)
     lat_dt = data.get("latent_dtypes") or []
     out["latent_fp16"] = data.get("videos_cached") if lat_dt == ["torch.float16"] else 0
