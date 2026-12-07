@@ -57,6 +57,7 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from toolkit.models.v2._mixin import OstrisModelMixin
 
@@ -741,7 +742,12 @@ class MHCHandler:
         phi_fused: torch.Tensor,
     ) -> MHCTensorTuple:
         self._check_flatten_mstream_shape(x)
-        h_fused = torch.matmul(norm_fn(x).to(self.dtype), phi_fused)
+        # use-site upcast (H3 convention): the h-fusion matmul computes in
+        # the handler's fp32 regardless of a whole-model train-dtype cast,
+        # matching the precision this checkpoint's numbers were trained at;
+        # the parameter keeps its stored dtype.
+        h_fused = torch.matmul(
+            norm_fn(x).to(self.dtype), phi_fused.to(self.dtype))
         h_pre, h_post, h_res = torch.split(
             h_fused, [self.n, self.n, self.n * self.n], dim=-1
         )
@@ -1223,7 +1229,6 @@ class CoreMultiHeadMoEConfig:
     score_func: str = "sigmoid"
     route_norm: bool = True
     route_scale: float = 1.0
-    recompute_once_in_bwd: bool = True
 
 
 _E2M1_VALUES = [0.0, .5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -1284,6 +1289,70 @@ def _swiglu7(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     g = gate.clamp(max=7.0)
     u = up.clamp(min=-7.0, max=7.0)
     return g * torch.sigmoid(1.702 * g) * (u + 1.0)
+
+
+class _ExpertLayerFn(torch.autograd.Function):
+    """One autograd node per MoE layer's routed expert loop.
+
+    The eager loop's graph would save every row's dequantized bf16
+    operands (~22.5 MB/row) until backward, which no activation
+    checkpointing can fix -- recompute rebuilds the whole segment before
+    consuming it (measured: OOM at ~1362 active rows on the 32 GB
+    desktop). This node saves only the CSR triple and the inputs;
+    backward re-runs ``CoreMultiHeadMoE._expert_row_math`` per active row
+    (row bytes via the same tier supply, so the engine serves the
+    re-pull) and differentiates the identical aten math against local
+    leaves. Gradient agreement with autograd-through-the-loop is then
+    structural, not claimed. Frozen packed experts make weight grads
+    impossible by construction (owner: LoRA focus, dgrad-only); grads
+    flow to x_heads and the router probs only.
+
+    Under ``torch.no_grad`` this behaves exactly as the bare loop
+    (autograd disables the node), which is why the grader-side forward
+    arm keeps its bytes.
+    """
+
+    @staticmethod
+    def forward(ctx, moe, x_heads, gather_ids, probs, expert_offsets):
+        y = moe._expert_apply(x_heads, gather_ids, probs, expert_offsets)
+        ctx.moe = moe
+        ctx.save_for_backward(x_heads, gather_ids, probs, expert_offsets)
+        return y
+
+    @staticmethod
+    def backward(ctx, gy):
+        moe = ctx.moe
+        x_heads, gather_ids, probs, expert_offsets = ctx.saved_tensors
+        E, DH = moe.num_experts, moe.d_head
+        S = x_heads.size(0)
+        device = x_heads.device
+        gy = gy.float()
+        grad_x = torch.zeros(S, moe.num_heads, DH, dtype=torch.float32,
+                             device=device)
+        grad_p = torch.zeros(probs.shape, dtype=torch.float32,
+                             device=device)
+        # one host read of the CSR per layer, matching the forward loop
+        offs = expert_offsets.tolist()
+        active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]
+        # the autograd engine runs this callback under no_grad; the local
+        # recompute-and-differentiate needs grad recording explicitly
+        # re-enabled
+        with torch.enable_grad():
+            for e in active:
+                head_id = e // E
+                s0, s1 = offs[e], offs[e + 1]
+                tok = gather_ids[s0:s1].long()
+                wb = moe._row_bytes(e, device)
+                x_leaf = x_heads[tok, head_id, :].float().detach() \
+                    .requires_grad_(True)
+                p_leaf = probs[s0:s1].float().detach().requires_grad_(True)
+                y_e = moe._expert_row_math(x_leaf, wb, p_leaf)
+                gx, gp = torch.autograd.grad(
+                    y_e, (x_leaf, p_leaf), gy[tok, head_id, :])
+                grad_x[:, head_id, :].index_add_(0, tok, gx)
+                grad_p[s0:s1] = gp
+        return (None, grad_x.to(x_heads.dtype), None,
+                grad_p.to(probs.dtype), None)
 
 
 class CoreMultiHeadMoE(nn.Module):
@@ -1526,36 +1595,59 @@ class CoreMultiHeadMoE(nn.Module):
         down GEMM, probability weighting (already route_scale-multiplied
         by the router), and an fp32 scatter-add.
 
+        Called through ``_ExpertLayerFn`` so the dequantized operands are
+        genuinely transient: the autograd node keeps no graph references
+        into them (backward re-runs ``_expert_row_math`` per row and
+        differentiates locally -- recompute, not retention).
+
         The grouped-launch / native-OMMA kernel pass replaces this loop
         (T3 proper). Persistent or whole-layer dequantized bf16 state
         remains forbidden; the packed tier bytes stay file-exact."""
         E, DH = self.num_experts, self.d_head
         S = x_heads.size(0)
         device = x_heads.device
-        counts = expert_offsets[1:] - expert_offsets[:-1]
-        active = counts.nonzero().flatten().tolist()
+        # CSR reads are taken to host once per layer: per-row int() reads
+        # would sync the device thousands of times per forward
+        offs = expert_offsets.tolist()
+        active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]
         y = torch.zeros(S, self.num_heads, DH, dtype=torch.float32,
                         device=device)
         for e in active:
             head_id = e // E
-            s0 = int(expert_offsets[e])
-            s1 = int(expert_offsets[e + 1])
+            s0, s1 = offs[e], offs[e + 1]
             tok = gather_ids[s0:s1].long()
             p = probs[s0:s1].float()
             wb = self._row_bytes(e, device)
             x = x_heads[tok, head_id, :].float()
-            wg = _nvfp4_dequant_row(wb["W_gate"], wb["W_gate_bscale"],
-                                    wb["W_gate_scale"])
-            wu = _nvfp4_dequant_row(wb["W_up"], wb["W_up_bscale"],
-                                    wb["W_up_scale"])
-            gate_acc = x @ wg.float()
-            up_acc = x @ wu.float()
-            hidden = _swiglu7(gate_acc, up_acc).to(torch.bfloat16)
-            wd = _nvfp4_dequant_row(wb["W_down"], wb["W_down_bscale"],
-                                    wb["W_down_scale"])
-            y_e = hidden.float() @ wd.float()           # [m, DH] fp32
-            y[:, head_id, :].index_add_(0, tok, y_e * p[:, None])
+            y_e = self._expert_row_math(x, wb, p)
+            y[:, head_id, :].index_add_(0, tok, y_e)
         return y.to(x_heads.dtype)
+
+    def _expert_row_math(
+        self,
+        x: torch.Tensor,
+        wb: dict,
+        p: torch.Tensor,
+    ) -> torch.Tensor:
+        """One active row's compute group -- the single source of truth for
+        the expert math, used by the forward loop and (recomputed per row)
+        by ``_ExpertLayerFn.backward``. ``x`` [m, d_head] float, ``wb`` the
+        nine packed tensors, ``p`` [m] row probabilities. Dequants feed the
+        GEMMs as constants; fp32 gate/up GEMMs, swiglu7 fp32, bf16 hidden
+        into the fp32 down GEMM, probability weighting. Returns y_e
+        [m, d_head] fp32 (weighted, not yet scattered)."""
+        wg = _nvfp4_dequant_row(wb["W_gate"], wb["W_gate_bscale"],
+                                wb["W_gate_scale"])
+        wu = _nvfp4_dequant_row(wb["W_up"], wb["W_up_bscale"],
+                                wb["W_up_scale"])
+        gate_acc = x @ wg.float()
+        up_acc = x @ wu.float()
+        hidden = _swiglu7(gate_acc, up_acc).to(torch.bfloat16)
+        wd = _nvfp4_dequant_row(wb["W_down"], wb["W_down_bscale"],
+                                wb["W_down_scale"])
+        y_e = hidden.float() @ wd.float()           # [m, DH] fp32
+        return y_e * p[:, None]
+
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_heads = x.view(-1, self.num_heads, self.d_head)
@@ -1578,7 +1670,8 @@ class CoreMultiHeadMoE(nn.Module):
             active = counts.nonzero().flatten().tolist()
             if active:
                 src.prefetch_layer(self.expert_prefix, active, x_heads.device)
-        out = self._expert_apply(x_heads, gather_ids, probs, expert_offsets)
+        out = _ExpertLayerFn.apply(self, x_heads, gather_ids, probs,
+                                   expert_offsets)
         if engine:
             src.release_layer(self.expert_prefix)
         return out.reshape(-1, self.num_heads * self.d_head)
@@ -1776,13 +1869,19 @@ class PreAdapter(nn.Module):
         output_x = torch.zeros(
             x.shape[0], self.adapter_dim, device=x.device, dtype=torch.float32
         )
+        # embedder inputs follow the embedder's current weight dtype (the
+        # trainer casts all float params to the train dtype at setup); a
+        # no-op while the shipped fp32 mix is intact. Results join the fp32
+        # buffer with the PostAdapter idiom (output .to(fp32)) so the block
+        # input and the time-token write keep the shipped dtype.
         if text_idx.numel() > 0:
             output_x.index_copy_(
                 0,
                 text_idx,
                 self.text_embedder(
                     x.index_select(0, text_idx)[:, : self.config.text_in_channels]
-                ),
+                    .to(self.text_embedder.weight.dtype)
+                ).to(output_x.dtype),
             )
         if audio_idx.numel() > 0:
             output_x.index_copy_(
@@ -1790,7 +1889,8 @@ class PreAdapter(nn.Module):
                 audio_idx,
                 self.audio_embedder(
                     x.index_select(0, audio_idx)[:, : self.config.audio_in_channels]
-                ),
+                    .to(self.audio_embedder.weight.dtype)
+                ).to(output_x.dtype),
             )
         if video_idx.numel() > 0:
             output_x.index_copy_(
@@ -1798,7 +1898,8 @@ class PreAdapter(nn.Module):
                 video_idx,
                 self.video_embedder(
                     x.index_select(0, video_idx)[:, : self.config.video_in_channels]
-                ),
+                    .to(self.video_embedder.weight.dtype)
+                ).to(output_x.dtype),
             )
         return output_x, rope
 
@@ -2133,6 +2234,11 @@ class TransformerLayer(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self, model_config: ArchConfig) -> None:
         super().__init__()
+        # trainer contract: jobs/process/BaseSDTrainProcess.py:2900-2907
+        # dispatches enable/disable_gradient_checkpointing on the model;
+        # the flag lives here so the layer loop can branch per layer
+        # (krea2 mmdit.py precedent, non-reentrant).
+        self.gradient_checkpointing = False
         self.layers = nn.ModuleList(
             [TransformerLayer(model_config, i) for i in range(model_config.num_layers)]
         )
@@ -2147,7 +2253,17 @@ class TransformerBlock(nn.Module):
         x = x.to(torch.bfloat16)
         x = modality_dispatcher._permute(x)
         for layer in self.layers:
-            x = layer(x, rope, varlen_handler, modality_dispatcher)
+            if self.gradient_checkpointing and torch.is_grad_enabled():
+                x = checkpoint(
+                    layer,
+                    x,
+                    rope,
+                    varlen_handler,
+                    modality_dispatcher,
+                    use_reentrant=False,
+                )
+            else:
+                x = layer(x, rope, varlen_handler, modality_dispatcher)
         x = modality_dispatcher._inv_permute(x)
         return x
 
@@ -2196,9 +2312,10 @@ class Magi2Transformer(nn.Module, OstrisModelMixin):
     the file too -- the fork's loader assigns them explicitly (T2).
 
     Mixed bf16/fp32/uint8 precision is the trained state (same policy as
-    H3's transformer): ``aitk_cast_on_load=False`` and the holder sets
-    ``aitk_is_quantized`` so ``aitk_post_load`` keeps everything as shipped
-    and only places the module."""
+    H3's transformer): ``aitk_cast_on_load=False`` keeps everything as
+    shipped at load and only places the module; there is no
+    ``aitk_is_quantized`` marker (no OstrisLinear modules -- see the
+    holder's ``_transformer_pre_post_load``)."""
 
     aitk_cast_on_load = False
 
@@ -2224,6 +2341,38 @@ class Magi2Transformer(nn.Module, OstrisModelMixin):
         self.pre_adapter = PreAdapter(adapter_config)
         self.post_adapter = PostAdapter(adapter_config)
         self.block = TransformerBlock(model_config)
+
+    # -- trainer contract (krea2/mageflow convention) -----------------------
+
+    @property
+    def device(self) -> torch.device:
+        # offload mode leaves the packed expert parameters on meta storage;
+        # the answer comes from genuinely resident parameters (the static
+        # trunk), never from a meta ghost
+        for p in self.parameters():
+            if p.device.type != "meta":
+                return p.device
+        raise RuntimeError(
+            "magi2: Magi2Transformer has no resident parameters to derive "
+            "a device from")
+
+    @property
+    def dtype(self) -> torch.dtype:
+        # working dtype of the block stack (the trunk the trainer casts);
+        # read off the layers so the shipped fp32 adapters cannot report a
+        # stale precision to the predict_noise dtype guard
+        for p in self.block.layers[0].parameters():
+            if p.device.type != "meta" and p.is_floating_point():
+                return p.dtype
+        raise RuntimeError(
+            "magi2: Magi2Transformer block stack has no resident float "
+            "parameters to derive a dtype from")
+
+    def enable_gradient_checkpointing(self):
+        self.block.gradient_checkpointing = True
+
+    def disable_gradient_checkpointing(self):
+        self.block.gradient_checkpointing = False
 
     def initialize_for_skip_load(self) -> None:
         _initialize_magi2_skip_load_weights(self)

@@ -27,6 +27,7 @@ something else.
 """
 
 import os
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -35,6 +36,9 @@ from toolkit.models.phased_load import PhasedLoadMixin
 
 from .src import packing
 from .src.magi2_caption import normalize_prompt
+
+if TYPE_CHECKING:
+    from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
 
 # CJK isolation pre-tokenizer, the release trainer's exact ranges
 # (vendor qwen35.py:237-246): these codepoints split as single characters
@@ -420,6 +424,139 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 )
             embeds.append(rows.to(torch.bfloat16))
         return AdvancedPromptEmbeds(text_embeds=embeds)
+
+    # -- training forward ------------------------------------------------------
+
+    def get_noise_prediction(
+        self,
+        latent_model_input: torch.Tensor,   # [1, 48, T, h, w], trainer-noised x_t
+        timestep: torch.Tensor,             # [1] on the 0..1000 flowmatch grid
+        text_embeddings,                    # AdvancedPromptEmbeds, [St, 5120] per item
+        batch: "DataLoaderBatchDTO" = None,
+        **kwargs,
+    ):
+        """Packed single-sample forward for the trainer, in the model's own
+        coordinate/modality/time layout.
+
+        Conventions (producer ``train/batch.py``, fork-derived and validated
+        against the live trainer, not producer authority): x_t is
+        ``(1-sigma)x0 + sigma*noise`` with a SHARED sigma for both streams,
+        and the model output IS the velocity ``noise - x0`` -- the same
+        orientation as the trainer's flow target (``SDTrainer.py:1142-1144``),
+        so no sign flip here and no ``get_loss_target`` on this class.
+        The video stream arrives already noised by the trainer
+        (``BaseSDTrainProcess.py:1726`` + ``add_noise``); the audio x0
+        (cached sidecar rows, or live-encoded) is noised here with the
+        per-step shared audio noise riding the latents DTO so every pass
+        of a step sees one soundtrack (H3 idiom). Silent/no-audio items
+        carry no audio rows and return the plain video tensor; datasets
+        with ``do_audio`` truly set are a data-side concern
+        (``_remove_file_items`` / do_audio:false), never gated here.
+        B > 1 (multi-segment varlen packing) is a later card and raises."""
+        from toolkit.dto import DTO
+
+        if latent_model_input.shape[0] != 1:
+            raise NotImplementedError(
+                "magi2: packed multi-segment varlen training (B>1) is a "
+                "later card; run batch_size 1")
+        device = self.device_torch
+        tr = self.model
+        cfg = tr.post_adapter.config
+        sigma = timestep.reshape(-1)[:1].to(device, torch.float32) / 1000.0
+
+        video_t = latent_model_input[0].to(device, torch.float32)
+        if video_t.shape[0] != cfg.video_in_channels:
+            raise ValueError(
+                f"magi2: expected {cfg.video_in_channels}-channel video "
+                f"latents, got shape {tuple(video_t.shape)}")
+        _, T, h, w = video_t.shape
+
+        embeds = text_embeddings.text_embeds
+        txt = embeds[0] if isinstance(embeds, list) else embeds
+        txt = txt.to(device, torch.float32)
+        if txt.dim() != 2 or (txt.shape[0] > 0
+                              and txt.shape[1] != cfg.text_in_channels):
+            raise ValueError(
+                f"magi2: expected text rows [St, {cfg.text_in_channels}], "
+                f"got shape {tuple(txt.shape)}")
+
+        # -- audio stream (shared-noise idiom from H3) ----------------------
+        raw_audio = None
+        audio_noise = None
+        num_frames = getattr(batch, "num_frames", None) if batch is not None else None
+        do_audio = (
+            batch is not None
+            and getattr(batch, "dataset_config", None) is not None
+            and batch.dataset_config.do_audio
+            and int(num_frames or 1) > 1  # images never pick up a soundtrack
+        )
+        if do_audio:
+            expected = packing.audio_row_count(int(num_frames))
+            if batch.audio_latents is not None:
+                raw_audio = batch.audio_latents
+            elif batch.audio_data is not None:
+                raw_audio = self.encode_audio(batch.audio_data)
+            else:
+                raise RuntimeError(
+                    "magi2: a do_audio item reached training with neither "
+                    "cached audio latents nor waveform data; the phase-1 "
+                    "audio pass owns the cache and the live-encode fallback")
+            raw_audio = raw_audio.to(device, torch.float32)
+            if raw_audio.dim() == 2:
+                raw_audio = raw_audio.unsqueeze(0)
+            if raw_audio.shape[1] > expected:
+                raw_audio = raw_audio[:, :expected]
+            elif raw_audio.shape[1] < expected:
+                raw_audio = torch.nn.functional.pad(
+                    raw_audio, (0, 0, 0, expected - raw_audio.shape[1]))
+            audio_noise = (
+                batch.latents.get("audio_noise")
+                if isinstance(batch.latents, DTO) else None)
+            if (audio_noise is not None
+                    and tuple(audio_noise.shape) == tuple(raw_audio.shape)):
+                audio_noise = audio_noise.to(device, torch.float32)
+            else:
+                audio_noise = torch.randn_like(raw_audio)
+                if isinstance(batch.latents, DTO):
+                    # rides the latents DTO so on-the-fly encodes are not
+                    # repeated per pass of the step
+                    batch.latents = DTO(
+                        batch.latents, audio=raw_audio, audio_noise=audio_noise)
+            sa = sigma.view(-1, 1, 1)
+            audio_t = (1.0 - sa) * raw_audio + sa * audio_noise
+        else:
+            audio_t = None
+
+        (x, coords, mapping, vh, tts), (Sv, Sa, _St) = packing.build_stream_inputs(
+            video_t,
+            None if audio_t is None else audio_t[0],
+            txt,
+            sigma,
+            video_channels=cfg.video_in_channels,
+            audio_channels=cfg.audio_in_channels,
+            text_channels=cfg.text_in_channels,
+            time_channel_dim=packing.TIME_CHANNEL_DIM,
+        )
+
+        out = tr(x, coords, mapping, vh, tts)  # [S, max(video,audio)] fp32 velocity
+
+        video_pred = (
+            out[:Sv, :cfg.video_in_channels]
+            .reshape(T, h, w, cfg.video_in_channels)
+            .permute(3, 0, 1, 2)
+            .unsqueeze(0)
+            .contiguous()
+        )
+        if audio_t is None:
+            return video_pred
+        audio_pred = out[Sv:Sv + Sa, :cfg.audio_in_channels]
+        audio_target = (audio_noise - raw_audio).detach()
+        return DTO(
+            video_pred,
+            audio=audio_pred,
+            audio_target=audio_target,
+            audio_sigma=sigma,
+        )
 
     # -- transformer (phase 3) -----------------------------------------------------
 
