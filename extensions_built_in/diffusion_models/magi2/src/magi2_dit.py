@@ -1332,6 +1332,13 @@ class _ExpertLayerFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gy):
         moe = ctx.moe
+        if moe.expert_apply_path == "kernel":
+            # the forward dispatch already refuses grad-enabled kernel runs
+            # with a named reason; this is the contract enforced at its true
+            # boundary -- no mixed forward-kernel/backward-loop path exists
+            raise RuntimeError(
+                "magi2: kernel backward not landed (kernel pass card T6) -- "
+                "the row loop does not serve the kernel arm's backward")
         x_heads, gather_ids, probs, expert_offsets = ctx.saved_tensors
         E, DH = moe.num_experts, moe.d_head
         S = x_heads.size(0)
@@ -1466,6 +1473,16 @@ class CoreMultiHeadMoE(nn.Module):
         # set by the holder when the tier is active; None in resident mode
         # (consumers must fail loud on None, never assume disk access)
         self.expert_source = None
+        # expert-apply path carrier: the holder reads model_kwargs
+        # expert_kernel once (Magi2Model._load_transformer) and assigns this
+        # on every module -- single source of truth for BOTH the forward
+        # (_expert_apply) and the backward recompute (_ExpertLayerFn).
+        # 'kernel' = grouped nvfp4 tl.dot_scaled arm (cards T4/T5); 'loop' =
+        # interim shipped default; 'legacy' = loop over the get_rows supply
+        # (supply enforced at the holder read). The pre-load default is a
+        # placeholder: a module running forward without the holder
+        # assignment is a wiring bug.
+        self.expert_apply_path = "loop"
 
     # -- expert storage lifecycle (producer primitives, kept for the
     #    offload tier: storage-free keeps Parameter objects and any
@@ -1623,6 +1640,18 @@ class CoreMultiHeadMoE(nn.Module):
         The grouped-launch / native-OMMA kernel pass replaces this loop
         (T3 proper). Persistent or whole-layer dequantized bf16 state
         remains forbidden; the packed tier bytes stay file-exact."""
+        if self.expert_apply_path == "kernel":
+            # fail-loud interim contract (kernel pass T1): the kernel arm
+            # never silently serves from this loop. Card T4/T5 replace this
+            # raise; the backward guard in _ExpertLayerFn.backward is the
+            # named interim contract for grad-enabled runs (it fires the
+            # moment the kernel forward lands -- grad mode is disabled
+            # inside autograd.Function.forward, so checking it here would
+            # be dead code).
+            raise RuntimeError(
+                "magi2: grouped nvfp4 expert kernels not implemented yet "
+                "(kernel pass cards T4/T5) -- the kernel arm refuses to "
+                "fall back to the Python row loop")
         E, DH = self.num_experts, self.d_head
         S = x_heads.size(0)
         device = x_heads.device

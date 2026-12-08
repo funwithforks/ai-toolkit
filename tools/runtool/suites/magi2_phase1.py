@@ -44,10 +44,12 @@ import os
 
 import torch
 
-from ..registry import RunPaths
+from ..registry import Param, RunPaths
 from ..trainer_kit import TrainerKit, tag_metrics
 
 _VIDEO_EXT = (".mp4", ".mov", ".mkv", ".webm")
+
+_MK = "config.process[0].model.model_kwargs"
 
 _MARKERS = {
     # -- video leg (registry entries print their own load lines) --
@@ -77,6 +79,10 @@ _MARKERS = {
         r"expert tier path: (?P<path>engine \(expert_io\)|legacy get_rows loop)",
     "expert_io_backend":
         r"\[expert_io\] .*: backend=(?P<backend>uring|preadv-pool)",
+    # expert-apply path selection (holder print, kernel pass T1): graded
+    # like expert_engine_path; exactly one presence per model load
+    "expert_apply_path":
+        r"expert apply path: (?P<path>kernel|loop|legacy)",
     # presence of either of these is a FAIL
     "audio_err": r"Error caching audio latents (?P<file>\S+): (?P<err>.+)",
     "window_stale": r"video cache predates the audio sidecar pass",
@@ -141,6 +147,38 @@ _METRICS = {
     "bwd_lora_grad_fraction": "attached A/B params that collected grad (1.0)",
     "bwd_bwd_s": "backward wall seconds (recorded, not gated)",
     "route_calls": "routing-trace lines printed by real training steps (count)",
+    # -- kernel pass program surface (declared once at T1 so no later card
+    #    invents a metric; null on arms where the kernel is absent, never
+    #    fabricated) --
+    "fwd_tokens": "grader synthetic video token count for the forward arm",
+    "fwd_rows": "GEMM rows per forward (S x num_heads x top_k); kernel arm: "
+                "rows supplied by the kernels (pull accounting resolution, "
+                "fwd_pulls reads 0 there by design)",
+    "fwd_kernel_dequant_mismatches": "packed-operand decode oracle vs the "
+                                     "independent reference (must be 0)",
+    "fwd_kernel_equal": "kernel arm forward byte-equal to the loop arm "
+                        "(1/0, recorded not gated)",
+    "fwd_kernel_max_abs_diff": "kernel-vs-loop-arm forward max abs diff "
+                               "(recorded, not gated)",
+    "fwd_oracle_max_abs_diff": "kernel-vs-_scaled_mm-nvfp4-oracle max abs "
+                               "diff (recorded, not gated)",
+    "fwd_kernel_ms": "grouped-kernel GPU time summed over the forward (ms)",
+    "fwd_host_launches": "host launches per MoE layer (row-invariance line)",
+    "fwd_dev_syncs": "device syncs per MoE layer (row-invariance line)",
+    "fwd_prep_host_ops": "host-side aten ops in per-layer tile prep "
+                         "(measured, not assumed)",
+    "kernel_reentrant": "forward op twice on identical inputs is byte-identical "
+                        "and caller inputs unmutated (1)",
+    "bwd_grad_x_max_abs_diff": "kernel-arm input grad vs loop autograd "
+                               "(recorded, not gated)",
+    "bwd_grad_p_equal": "kernel-arm router-prob grads equal the loop arm "
+                        "(1/0, recorded)",
+    "bwd_weight_grad_count": "expert weight tensors carrying .grad after "
+                             "backward (must be 0)",
+    "steps_done": "training steps completed on step-run arms",
+    "loss_first": "first logged step loss on step-run arms",
+    "loss_last": "last logged step loss on step-run arms",
+    "step_s_mean": "mean seconds/step on step-run arms (progress line)",
 }
 
 
@@ -364,7 +402,7 @@ def _independent_nvfp4_row_ref(codes, bscale, scale):
     return w.to(torch.bfloat16)
 
 
-def _readback_forward(paths, summary):
+def _readback_forward(paths, summary, params=None):
     """Grader-side full-transformer forward on real bytes plus durable
     invariants for the pieces that were previously only proven in throwaway
     scripts: expert row compute vs an independently written dequant
@@ -456,7 +494,11 @@ def _readback_forward(paths, summary):
             return r
         moe.expert_source.prefetch_layer = counted_pf
 
-    Sv, Sa, St = 2 * 16 * 16, 16, 32
+    # grader token count: suite param drives the video leg so the
+    # row-invariance line can pair two token counts on one tree (kernel
+    # pass T1); 0/absent keeps the shipped 2x16x16 = 512-token synthetic
+    Sv = int((params or {}).get("fwd_tokens") or 2 * 16 * 16)
+    Sa, St = 16, 32
     S = Sv + Sa + St
     g = torch.Generator(device=dev).manual_seed(42)
     x = torch.zeros(S, 5120, dtype=torch.float32, device=dev)
@@ -591,6 +633,8 @@ def _readback_forward(paths, summary):
     out = {"fwd_load_s": round(load_s, 1), "fwd_s": round(fwd_s, 1),
            "blob_oracle_fields": blob_oracle,
            "blob_oracle_mismatch": blob_bmis,
+           "fwd_tokens": Sv,
+           "fwd_rows": S * H * moe.topk,
            "fwd_pulls": pulls["n"],
            "fwd_pull_gib": round(pulls["bytes"] / 2**30, 2),
            "fwd_pull_s": round(pulls["s"], 1),
@@ -964,7 +1008,7 @@ def _readback(paths, params, cfg_path, job_dir):
         _readback_experts(paths, summary)
         mk = model.model_config.model_kwargs
         if bool(mk.get("expert_forward_smoke", False)):
-            _readback_forward(paths, summary)
+            _readback_forward(paths, summary, params)
         if bool(mk.get("expert_backward_smoke", False)):
             _readback_backward(paths, summary)
 
@@ -998,6 +1042,16 @@ def _spawn(paths, params, manifest, cfg_path, job_dir):
             f.write(tb)
         with open(os.path.join(paths.artifacts, "magi2_cache.json"), "w") as f:
             json.dump({"clips": None, "issues": [f"readback failed: {e}"]}, f)
+        # the kernel arm's named raises are arm-contract failures, not
+        # grader hiccups: a requested-but-unimplemented kernel path must
+        # exit nonzero and never complete quietly on the loop (kernel pass
+        # T1 acceptance) -- the generic issues path would return the
+        # measured run's own rc
+        msg = str(e)
+        if ("kernel arm refuses" in msg
+                or "kernel backward not landed" in msg
+                or "expert_kernel=" in msg):
+            rc = 1
     return rc
 
 
@@ -1024,7 +1078,17 @@ def _parse(paths: RunPaths, params):
               "fwd_csr_deterministic",
               "bwd_loss_finite", "bwd_audio_terms", "bwd_grad_param_count",
               "bwd_grad_nonlora_count", "bwd_lora_grad_fraction",
-              "bwd_bwd_s"):
+              "bwd_bwd_s",
+              # kernel pass program surface (declared at T1; null until the
+              # cards that produce them land -- never fabricated)
+              "fwd_tokens", "fwd_rows", "fwd_kernel_dequant_mismatches",
+              "fwd_kernel_equal", "fwd_kernel_max_abs_diff",
+              "fwd_oracle_max_abs_diff", "fwd_kernel_ms",
+              "fwd_host_launches", "fwd_dev_syncs", "fwd_prep_host_ops",
+              "kernel_reentrant",
+              "bwd_grad_x_max_abs_diff", "bwd_grad_p_equal",
+              "bwd_weight_grad_count",
+              "steps_done", "loss_first", "loss_last", "step_s_mean"):
         out[k] = data.get(k)
     lat_dt = data.get("latent_dtypes") or []
     out["latent_fp16"] = data.get("videos_cached") if lat_dt == ["torch.float16"] else 0
@@ -1050,7 +1114,40 @@ def _parse(paths: RunPaths, params):
     out["gpu_peak_mib"] = gpu_peak
     out["rss_peak_mib"] = rss_peak
     _routing_trace(paths, out)
+    _step_progress(paths, out)
     return out
+
+
+def _step_progress(paths, out):
+    """Step-run training progress extraction (kernel pass T1 surface): the
+    magi2 loss_log.db rows are empty, so the stderr progress lines
+    ('NNN.NNs/it' + 'loss: X') are the step-time and loss evidence. First/
+    last loss and the mean step seconds on lines that carry both are
+    recorded; steps_done stays null until the training-grade card (T8)
+    pins the exact step-boundary form against real records -- never a
+    fabricated count."""
+    import re
+    pair = re.compile(r"loss[:= ]+([0-9][0-9.]*)[^\n]*?([0-9][0-9.]*)s/it")
+    solo_loss = re.compile(r"loss[:= ]+([0-9][0-9.]*)")
+    losses, rates = [], []
+    try:
+        with open(paths.stderr, errors="replace") as f:
+            for ln in f:
+                m = pair.search(ln)
+                if m:
+                    losses.append(float(m.group(1)))
+                    rates.append(float(m.group(2)))
+                    continue
+                m = solo_loss.search(ln)
+                if m:
+                    losses.append(float(m.group(1)))
+    except FileNotFoundError:
+        return
+    if losses:
+        out["loss_first"] = losses[0]
+        out["loss_last"] = losses[-1]
+    if rates:
+        out["step_s_mean"] = round(sum(rates) / len(rates), 2)
 
 
 def _routing_trace(paths, out):
@@ -1093,6 +1190,32 @@ def _routing_trace(paths, out):
 _kit = TrainerKit(
     namespace="MAGI2P1",
     module="tools.runtool.suites.magi2_phase1",
+    extra_params={
+        "expert_apply": Param(
+            "enum", default="loop", choices=("kernel", "loop", "legacy"),
+            desc="expert_kernel model kwarg: 'kernel' = grouped nvfp4 "
+                 "tl.dot_scaled arm (named-raise until kernel pass cards "
+                 "T4/T5 land; grad-enabled runs raise again until card T6); "
+                 "'loop' = interim Python row loop, the shipped default; "
+                 "'legacy' = loop over the get_rows supply (holder forces "
+                 "the engine off, explicit expert_engine=true conflicts)",
+        ),
+        "fwd_tokens": Param(
+            "int", default=0,
+            desc="grader synthetic video token count for the forward arm "
+                 "(0 = shipped 512 -> 560 rows with audio+text); lets the "
+                 "row-invariance line pair two token counts on one tree",
+        ),
+    },
+    switches={
+        "expert_apply": _MK + ".expert_kernel",
+    },
+    extra_flags=lambda params: [
+        *(["ea" + params["expert_apply"]]
+          if params.get("expert_apply", "loop") != "loop" else []),
+        *(["tok" + str(params["fwd_tokens"])]
+          if params.get("fwd_tokens") else []),
+    ],
     extra_markers=_MARKERS,
     parse=_parse,
     spawn_job=_spawn,

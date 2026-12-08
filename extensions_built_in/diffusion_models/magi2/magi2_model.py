@@ -658,6 +658,53 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             f" (model_kwargs expert_engine={str(use_engine).lower()}); "
             f"file layout={source.layout} "
             f"({'aitk_expert_layout metadata present' if source.layout == 'blob' else 'no layout metadata, nine tensors per layer'})")
+        # expert-apply path (kernel pass program, owner rulings 2026-12-08):
+        # model_kwargs channel only -- no env A/B hatch. One read here is the
+        # single source of truth; it is carried to every CoreMultiHeadMoE as
+        # expert_apply_path and governs BOTH the forward (_expert_apply) and
+        # the backward recompute (_ExpertLayerFn.backward). Unknown values
+        # raise; they never fall through to a default. The shipped default
+        # keeps the current state (the loop) until the owner flips it on the
+        # campaign evidence.
+        expert_kernel = str(
+            self.model_config.model_kwargs.get("expert_kernel", "loop"))
+        if expert_kernel not in ("kernel", "loop", "legacy"):
+            raise ValueError(
+                f"magi2: model_kwargs expert_kernel={expert_kernel!r} is not "
+                "one of 'kernel', 'loop', 'legacy' -- refusing to guess an "
+                "expert-apply path")
+        if expert_kernel == "legacy":
+            if not expert_offload:
+                raise ValueError(
+                    "magi2: expert_kernel='legacy' names the get_rows "
+                    "supply, which only exists in offload mode "
+                    "(expert_offload=false loads every expert tensor; the "
+                    "attached tensors serve the loop) -- refusing to "
+                    "silently downgrade to 'loop'")
+            if ("expert_engine" in self.model_config.model_kwargs
+                    and use_engine):
+                raise ValueError(
+                    "magi2: expert_kernel='legacy' (get_rows supply) "
+                    "conflicts with an explicit expert_engine=true -- "
+                    "refusing to arbitrate two channels over one choice")
+            source.engine_enabled = False
+        if expert_kernel == "kernel" and expert_offload \
+                and not source.engine_enabled:
+            raise ValueError(
+                "magi2: expert_kernel='kernel' needs a supply the tier "
+                "address table can address: engine-staged (expert_engine) "
+                "or attached resident tensors (expert_offload=false) -- "
+                "refusing to silently run the loop")
+        _path_reason = {
+            "kernel": "grouped nvfp4 tl.dot_scaled kernels (kernel pass "
+                      "cards T4/T5; interim arms raise with a named reason)",
+            "loop": "interim Python row loop -- shipped default until the "
+                    "owner flips on campaign evidence",
+            "legacy": "row-by-row WeightSource.get_rows supply, engine off",
+        }[expert_kernel]
+        self.print_and_status_update(
+            f" - expert apply path: {expert_kernel} "
+            f"(model_kwargs expert_kernel={expert_kernel!r}) -- {_path_reason}")
 
         with init_empty_weights():
             transformer = Magi2Transformer(
@@ -740,6 +787,15 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 f" - transformer resident: {len(consumed)} tensors "
                 f"{(source.static_bytes + source.expert_bytes) / 2**30:.2f} "
                 f"GiB ({resident_experts} expert tensors)")
+
+        # the selector reaches both call sites (forward _expert_apply and
+        # the _ExpertLayerFn.backward recompute) through this one attribute;
+        # the module-level default 'loop' is only a pre-load placeholder --
+        # a module that reaches forward without this assignment is a wiring
+        # bug, so the loop arms are the only states that exist at all
+        for _name, _moe in transformer.named_modules():
+            if isinstance(_moe, CoreMultiHeadMoE):
+                _moe.expert_apply_path = expert_kernel
 
         # strict-load stand-in: nothing of the file left unassigned and
         # nothing of the arch left on meta
