@@ -761,13 +761,70 @@ def _readback_kernels(paths, summary, params):
     src.release_layer(P)
     torch.cuda.empty_cache()
 
+    # -- T3 arms: the reserved gather_ids argument is live and validated;
+    # the CSR-delivered engine placement table must byte-match the
+    # sanctioned row units read through the untouched get_rows shape --
+    t3_fails = 0
+    P = "block.layers.20.mlp.moe_mlp"
+    keys9 = [f"{P}.{n}" for n in names]
+    rows_sel = [0, 1537, 3071]
+    E = 3072
+    counts = torch.zeros(E, dtype=torch.long, device=dev)
+    counts[rows_sel] = 1
+    offs = torch.zeros(E + 1, dtype=torch.long, device=dev)
+    offs[1:] = torch.cumsum(counts, 0)
+    gids = torch.tensor([7, 8, 9], dtype=torch.int32, device=dev)
+    ws = src._ws
+    for label, bad in (
+        ("gather_ids int64", lambda: ws.fault_from_csr_table(
+            keys9, gids.to(torch.int64), offs, dev)),
+        ("gather_ids length vs CSR tail", lambda: ws.fault_from_csr_table(
+            keys9, gids[:2], offs, dev)),
+        ("gather_ids on host", lambda: ws.fault_from_csr_table(
+            keys9, gids.cpu(), offs, dev)),
+        ("offsets wrong dtype", lambda: ws.fault_from_csr_table(
+            keys9, gids, offs.to(torch.int32), dev)),
+    ):
+        try:
+            bad()
+            t3_fails += 1
+            summary["issues"].append(f"t3: bad CSR fixture not refused: {label}")
+        except (TypeError, ValueError):
+            pass
+    table_csr, _rows_d, kid_map = ws.fault_from_csr_table(keys9, gids, offs, dev)
+    name_to_kid = {k.rsplit(".", 1)[-1]: kid for kid, k in kid_map.items()}
+    if int(table_csr.shape[0]) != len(rows_sel) * len(names):
+        t3_fails += 1
+        summary["issues"].append(
+            f"t3: csr table has {int(table_csr.shape[0])} entries, expected "
+            f"{len(rows_sel) * len(names)}")
+    addr_len = table_csr[:, 2:4].contiguous().to(dev)
+    for r in rows_sel:
+        direct = None
+        for f, name in enumerate(names):
+            kid = name_to_kid[name]
+            sel = ((table_csr[:, 0] == kid) & (table_csr[:, 1] == r)).nonzero()
+            if int(sel.shape[0]) != 1:
+                t3_fails += 1
+                summary["issues"].append(f"t3: csr entry count {r}/{name}")
+                continue
+            i = int(sel[0])
+            nbytes = int(addr_len[i, 1])
+            raw = KK.read_via_table(addr_len, i, nbytes)
+            if direct is None:
+                direct = src.load_expert(P, r, dev)
+            want = _u8(direct[name])
+            if nbytes != want.numel() or not torch.equal(raw, want):
+                t3_fails += 1
+                summary["issues"].append(f"t3: csr placement bytes differ {r}/{name}")
+
     summary["fwd_kernel_dequant_mismatches"] = mism
     ok = (mism == 0 and table_fails == 0 and swap_misses == 0
-          and refuse_misses == 0 and resident_mism == 0)
+          and refuse_misses == 0 and resident_mism == 0 and t3_fails == 0)
     print(f"magi2 kernel probe: {'convention-verified' if ok else 'failed'} "
           f"(decode mismatches={mism}, table fails={table_fails}, "
           f"swap blind spots={swap_misses}, refusals missed={refuse_misses}, "
-          f"resident drift={resident_mism})")
+          f"resident drift={resident_mism}, t3 fails={t3_fails})")
 
 
 def _readback_backward(paths, summary):

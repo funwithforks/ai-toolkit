@@ -24,7 +24,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-1"
+#define EI_ABI_VERSION "ei-abi-2"
 
 namespace {
 
@@ -107,21 +107,31 @@ class Engine {
         return deliver(handles, nh, eb);
     }
 
-    /* CSR form: offsets device pointer, engine derives active rows */
+    /* CSR form: offsets device pointer, engine derives active rows.
+     * gather_ids_dev_ptr: the router's (T,) int32 device tensor pointer,
+     * forwarded to the reserved ei_fault_from_csr argument (kernel pass
+     * T3): the engine accepts it and does not dereference it yet (see
+     * expert_engine.h), but the front-end contract now carries the real
+     * pointer so the kernel-side row-supply seam is live and the
+     * front-end validation is load-bearing. 0 passes NULL (legal until
+     * the engine dereferences). */
     py::list fault_csr(const std::vector<uint32_t> &key_ids,
                        int64_t offsets_dev_ptr, int64_t n_experts,
-                       int64_t stream) {
+                       int64_t stream, int64_t gather_ids_dev_ptr = 0) {
         uint64_t handles[1024];
         int nh = 0;
         char eb[1024];
         int rc;
         {
             py::gil_scoped_release rel;
-            rc = ei_fault_from_csr(src(), nullptr, (void *)(intptr_t)offsets_dev_ptr,
-                                   n_experts, key_ids.data(),
-                                   (int)key_ids.size(),
-                                   (void *)(intptr_t)stream, handles, 1024, &nh,
-                                   eb, sizeof(eb));
+            rc = ei_fault_from_csr(
+                src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
+                                          : nullptr,
+                (void *)(intptr_t)offsets_dev_ptr,
+                n_experts, key_ids.data(),
+                (int)key_ids.size(),
+                (void *)(intptr_t)stream, handles, 1024, &nh,
+                eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
@@ -129,10 +139,68 @@ class Engine {
         return deliver(handles, nh, eb);
     }
 
+    /* Engine-placement variants (kernel pass T3): same faults, plus the
+     * engine's own EiEntry table as [(key_id, row, address, byte_length)]
+     * -- addresses are dev_ptr/host_ptr + offset_in_slab, the authoritative
+     * placement the delivered tensors were built from. The tensors pin the
+     * slab lifetime exactly as in fault()/fault_csr(). */
+    py::tuple fault_table(const std::vector<uint32_t> &key_ids,
+                          const std::vector<uint64_t> &rows, bool gpu,
+                          int64_t stream) {
+        uint64_t handles[1024];
+        int nh = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = gpu
+                     ? ei_fault_to_gpu(src(), key_ids.data(), (int)key_ids.size(),
+                                       rows.data(), (int)rows.size(),
+                                       (void *)(intptr_t)stream, handles, 1024,
+                                       &nh, eb, sizeof(eb))
+                     : ei_fault_to_cpu(src(), key_ids.data(), (int)key_ids.size(),
+                                       rows.data(), (int)rows.size(), handles,
+                                       1024, &nh, eb, sizeof(eb));
+        }
+        if (rc != EI_OK) {
+            throw std::runtime_error(eb);
+        }
+        py::list entries;
+        py::list out = deliver(handles, nh, eb, &entries);
+        return py::make_tuple(entries, out);
+    }
+
+    py::tuple fault_csr_table(const std::vector<uint32_t> &key_ids,
+                              int64_t offsets_dev_ptr, int64_t n_experts,
+                              int64_t stream, int64_t gather_ids_dev_ptr) {
+        uint64_t handles[1024];
+        int nh = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = ei_fault_from_csr(
+                src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
+                                          : nullptr,
+                (void *)(intptr_t)offsets_dev_ptr,
+                n_experts, key_ids.data(),
+                (int)key_ids.size(),
+                (void *)(intptr_t)stream, handles, 1024, &nh,
+                eb, sizeof(eb));
+        }
+        if (rc != EI_OK) {
+            throw std::runtime_error(eb);
+        }
+        py::list entries;
+        py::list out = deliver(handles, nh, eb, &entries);
+        return py::make_tuple(entries, out);
+    }
+
     std::string backend_name() { return ei_backend_name(src()); }
 
   private:
-    py::list deliver(uint64_t *handles, int nh, char *eb) {
+    py::list deliver(uint64_t *handles, int nh, char *eb,
+                     py::list *entries_out = nullptr) {
         py::list out;
         for (int hi = 0; hi < nh; hi++) {
             void *host = nullptr, *dev = nullptr;
@@ -152,6 +220,14 @@ class Engine {
             for (int i = 0; i < ne; i++) {
                 void *base = is_gpu ? dev : host;
                 auto *addr = static_cast<char *>(base) + en[i].offset_in_slab;
+                if (entries_out != nullptr) {
+                    /* authoritative engine placement: (key_id, row,
+                     * address, byte length) -- the same address the
+                     * delivered tensor view was built from */
+                    entries_out->append(py::make_tuple(
+                        en[i].key_id, en[i].row,
+                        (int64_t)(uintptr_t)addr, (int64_t)en[i].length));
+                }
                 auto refs = ref->refs;
                 auto owner = src_;  /* keeps the source alive with the slab */
                 uint64_t h = handles[hi];
@@ -206,6 +282,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("gpu"), py::arg("stream") = 0)
         .def("fault_csr", &Engine::fault_csr, py::arg("key_ids"),
              py::arg("offsets_dev_ptr"), py::arg("n_experts"),
-             py::arg("stream") = 0)
+             py::arg("stream") = 0, py::arg("gather_ids_dev_ptr") = 0)
+        .def("fault_table", &Engine::fault_table, py::arg("key_ids"),
+             py::arg("rows"), py::arg("gpu"), py::arg("stream") = 0)
+        .def("fault_csr_table", &Engine::fault_csr_table, py::arg("key_ids"),
+             py::arg("offsets_dev_ptr"), py::arg("n_experts"),
+             py::arg("stream") = 0, py::arg("gather_ids_dev_ptr"))
         .def("backend_name", &Engine::backend_name);
 }

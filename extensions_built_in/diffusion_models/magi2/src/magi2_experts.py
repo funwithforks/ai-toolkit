@@ -86,6 +86,12 @@ class Magi2ExpertSource:
         # tensors hold their slab references; release_layer drops the dict,
         # bytes die with the last tensor. No cross-layer retention.
         self._staged: dict = {}
+        # engine placement tables for staged layers:
+        # {prefix: (int64 cpu [n,4] key_id,row,addr,len, {key_id: key})}
+        # -- the kernel pass T3 addressing source for layer_row_table;
+        # populated only by prefetch_layer (engine path), released with the
+        # staging dict.
+        self._staged_tables: dict = {}
         # prefixes whose staging release_layer must not drop: a hold is
         # released by its consumer through release_held, not at the
         # forward loop boundary.
@@ -267,7 +273,7 @@ class Magi2ExpertSource:
         rows_n = sorted({int(r) for r in rows})
         if not rows_n:
             return
-        by_key = self._ws.fault(keys, rows_n, device)
+        table, by_key, kid_map = self._ws.fault_table(keys, rows_n, device)
         dev_tag = str(device)
         staged: dict = {}
         if lay is not None:
@@ -279,6 +285,7 @@ class Magi2ExpertSource:
                 staged[(r, dev_tag)] = {
                     n: by_key[f"{moe_prefix}.{n}"][i] for n in names}
         self._staged[moe_prefix] = staged
+        self._staged_tables[moe_prefix] = (table, kid_map)
         if hold:
             self._held.add(moe_prefix)
         else:
@@ -294,6 +301,7 @@ class Magi2ExpertSource:
         if moe_prefix in self._held:
             return
         self._staged.pop(moe_prefix, None)
+        self._staged_tables.pop(moe_prefix, None)
 
     def release_held(self, moe_prefix: str) -> None:
         """Release a hold and drop the layer's staging references. The
@@ -302,6 +310,7 @@ class Magi2ExpertSource:
         call unconditionally."""
         self._held.discard(moe_prefix)
         self._staged.pop(moe_prefix, None)
+        self._staged_tables.pop(moe_prefix, None)
 
     # -- tier address table (kernel pass T2) --------------------------------
 
@@ -346,6 +355,18 @@ class Magi2ExpertSource:
                     keep.append(t)
         else:
             staged = self._staged.get(moe_prefix, {})
+            st = self._staged_tables.get(moe_prefix)
+            if st is None:
+                raise RuntimeError(
+                    f"magi2: layer_row_table: no engine placement table for "
+                    f"{moe_prefix}; prefetch_layer (engine path) must have "
+                    "staged this layer -- the table never triggers a fetch "
+                    "and there is no silent re-fault or pointer-guess path")
+            table, kid_map = st
+            name_to_kid = {k.rsplit(".", 1)[-1]: kid
+                           for kid, k in kid_map.items()}
+            placed = {(int(r), int(kid)): (int(a), int(l))
+                      for kid, r, a, l in table.tolist()}
             for r in rows_n:
                 hit = staged.get((r, dev_tag))
                 if hit is None:
@@ -355,9 +376,23 @@ class Magi2ExpertSource:
                         "deliver the bytes -- the table never triggers a "
                         "fetch and there is no silent re-fault path")
                 for n in names:
+                    placed_ent = placed.get((r, name_to_kid.get(n)))
+                    if placed_ent is None:
+                        raise RuntimeError(
+                            f"magi2: layer_row_table: engine table has no "
+                            f"entry for row {r} field {n} of {moe_prefix} "
+                            f"(key_id {name_to_kid.get(n)}) -- placement "
+                            "mismatch, refusing to address")
+                    addr, nbytes = placed_ent
                     t = hit[n]
-                    row_bytes = t.numel() * t.element_size()
-                    ent += [t.data_ptr(), row_bytes]
+                    tensor_bytes = t.numel() * t.element_size()
+                    if tensor_bytes != nbytes:
+                        raise RuntimeError(
+                            f"magi2: layer_row_table: engine length "
+                            f"{nbytes} != delivered tensor length "
+                            f"{tensor_bytes} for row {r} field {n} -- "
+                            "placement disagrees with delivery, refusing")
+                    ent += [addr, nbytes]
                     keep.append(t)
         table = torch.tensor(ent, dtype=torch.int64,
                              device=device).reshape(len(rows_n) * len(names), 2)
