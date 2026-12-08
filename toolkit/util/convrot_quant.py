@@ -1234,9 +1234,12 @@ def _int8_epilogue_op(
             f"got {rank2}"
         )
     if has_lora and epi_dot and kl >= 32:
-        # tl.dot needs K >= 32 on sm_120 (measured: triton AssertionError
-        # "K >= 32" when compiling with KL=16, despite the older note here
-        # claiming 16); smaller padded ranks keep the elementwise kernel.
+        # tl.dot needs K >= 32 for int8 operands on sm_120 (measured: triton
+        # AssertionError "K >= 32" when compiling this int8 epi-dot with
+        # KL=16, despite the older note here claiming 16; the gate is
+        # int8-specific -- bf16 tl.dot compiles at K=16, per probe
+        # .opencode/research/magi2-lowprec-gemm-capability-2026-12-08.md
+        # Q6, 2026-12-08); smaller padded ranks keep the elementwise kernel.
         block_r, block_n = 32, 128
         grid = (-(-m // block_r), -(-n // block_n))
         kernel_dot[grid](
