@@ -83,6 +83,9 @@ _MARKERS = {
     # like expert_engine_path; exactly one presence per model load
     "expert_apply_path":
         r"expert apply path: (?P<path>kernel|loop|legacy)",
+    # T2 kernel-probe verdict (grader prints exactly one)
+    "kernel_probe_verdict":
+        r"magi2 kernel probe: (?P<verdict>convention-verified|failed)",
     # presence of either of these is a FAIL
     "audio_err": r"Error caching audio latents (?P<file>\S+): (?P<err>.+)",
     "window_stale": r"video cache predates the audio sidecar pass",
@@ -651,6 +654,122 @@ def _readback_forward(paths, summary, params=None):
     summary.update(out)
 
 
+def _readback_kernels(paths, summary, params):
+    """Kernel pass T2 grader arms: tier-address table fidelity, the Triton
+    nvfp4 decode oracle bit-matched to the independently written reference
+    on real checkpoint bytes, nibble-swap discrimination control,
+    block-scale refusal fixtures (0x7F/0xFF E4M3 NaN and any sign-bit-set
+    byte), and the resident-supply compare (attached tensors vs staged
+    slabs, byte-identical through the same table interface). Prints exactly
+    one verdict line graded by the kernel_probe_verdict marker."""
+    from extensions_built_in.diffusion_models.magi2.magi2_model import Magi2Model
+    from extensions_built_in.diffusion_models.magi2.src import magi2_moe_kernels as KK
+    from extensions_built_in.diffusion_models.magi2.src.magi2_experts import (
+        Magi2ExpertSource,
+    )
+    from toolkit.accelerator import get_accelerator
+    from toolkit.paths import MODELS_PATH
+
+    rel = Magi2Model._DIT_FILE
+    candidates = [os.path.join(MODELS_PATH, rel),
+                  os.path.join(MODELS_PATH, "diffusion_models", rel),
+                  os.path.join(MODELS_PATH, rel.rsplit("/", 1)[-1])]
+    dit = next((c for c in candidates if os.path.isfile(c)), None)
+    if dit is None:
+        summary["issues"].append("kernel probe: DiT absent under MODELS_PATH")
+        print("magi2 kernel probe: failed")
+        return
+    dev = get_accelerator().device
+    src = Magi2ExpertSource(dit)
+    src.engine_enabled = True
+    names = src.expert_field_names()
+
+    def _u8(t):
+        t = t.reshape(-1)
+        return t if t.dtype is torch.uint8 else t.view(torch.uint8)
+
+    mism = 0          # decode oracle vs independent reference (must be 0)
+    table_fails = 0   # table-read bytes vs load_expert units (all nine)
+    swap_misses = 0   # swapped-nibble control must differ from reference
+    refuse_misses = 0  # poisoned bscale must raise the named refusal
+    resident_mism = 0  # attached-supply bytes vs staged-supply bytes
+
+    for layer in (2, 20, 37):
+        P = f"block.layers.{layer}.mlp.moe_mlp"
+        rows = [0, 1537, 3071]
+        src.prefetch_layer(P, rows, dev)
+        table, rows_n, fnames, keep = src.layer_row_table(P, rows, dev)
+        for i, r in enumerate(rows_n):
+            direct = src.load_expert(P, r, dev)
+            for f, name in enumerate(fnames):
+                nbytes = int(table[i * len(fnames) + f, 1])
+                raw = KK.read_via_table(table, i * len(fnames) + f, nbytes)
+                want = _u8(direct[name])
+                if nbytes != want.numel() or not torch.equal(raw, want):
+                    table_fails += 1
+                    summary["issues"].append(
+                        f"kernel probe: table fidelity row {r} field {name}")
+            for b in ("W_gate", "W_up", "W_down"):
+                codes = direct[f"{b}"][0] if direct[f"{b}"].dim() == 3 \
+                    else direct[f"{b}"]
+                bs = direct[f"{b}_bscale"][0] if direct[f"{b}_bscale"].dim() == 3 \
+                    else direct[f"{b}_bscale"]
+                sc = direct[f"{b}_scale"]
+                theirs = _independent_nvfp4_row_ref(codes, bs, sc)
+                mine = KK.decode_row(codes, bs, sc)
+                if not torch.equal(mine, theirs):
+                    mism += 1
+                    summary["issues"].append(
+                        f"kernel probe: decode drift layer {layer} row {r} {b}")
+                # discrimination control: pre-swapped nibbles must NOT
+                # reproduce the reference (the test can see a swap error)
+                swapped = ((codes & 15) << 4) | (codes >> 4)
+                if torch.equal(KK.decode_row(swapped, bs, sc), theirs):
+                    swap_misses += 1
+                    summary["issues"].append(
+                        f"kernel probe: swap control blind spot {b}")
+                for poison in (0x7F, 0xFF, 0x80, 0xC3):
+                    bs2 = bs.clone()
+                    bs2.view(-1)[7] = poison
+                    try:
+                        KK.decode_row(codes, bs2, sc)
+                        refuse_misses += 1
+                        summary["issues"].append(
+                            f"kernel probe: poisoned bscale {poison:#04x} "
+                            f"not refused (layer {layer} row {r} {b})")
+                    except ValueError:
+                        pass
+        src.release_layer(P)
+
+    # resident-supply compare: the same table interface over attached
+    # module tensors must return the identical bytes as the staged slabs
+    P = "block.layers.20.mlp.moe_mlp"
+    src.prefetch_layer(P, [1537], dev)
+    staged = src.load_expert(P, 1537, dev)
+    attached = {n: src._ws.get(f"{P}.{n}", dev) for n in names}
+    atable, _arows, _anames, akeep = src.layer_row_table(P, [1537], dev,
+                                                         attached=attached)
+    for f, name in enumerate(names):
+        nbytes = int(atable[f, 1])
+        raw = KK.read_via_table(atable, f, nbytes)
+        want = _u8(staged[name][0] if staged[name].dim() == 3
+                   else staged[name])
+        if nbytes != want.numel() or not torch.equal(raw, want):
+            resident_mism += 1
+            summary["issues"].append(f"kernel probe: resident-supply drift {name}")
+    del attached, akeep, keep
+    src.release_layer(P)
+    torch.cuda.empty_cache()
+
+    summary["fwd_kernel_dequant_mismatches"] = mism
+    ok = (mism == 0 and table_fails == 0 and swap_misses == 0
+          and refuse_misses == 0 and resident_mism == 0)
+    print(f"magi2 kernel probe: {'convention-verified' if ok else 'failed'} "
+          f"(decode mismatches={mism}, table fails={table_fails}, "
+          f"swap blind spots={swap_misses}, refusals missed={refuse_misses}, "
+          f"resident drift={resident_mism})")
+
+
 def _readback_backward(paths, summary):
     """Grader-side backward/census sub-arm (model_kwargs
     expert_backward_smoke): load the transformer through the real path,
@@ -1011,6 +1130,8 @@ def _readback(paths, params, cfg_path, job_dir):
             _readback_forward(paths, summary, params)
         if bool(mk.get("expert_backward_smoke", False)):
             _readback_backward(paths, summary)
+        if bool(params.get("kernel_probe", False)):
+            _readback_kernels(paths, summary, params)
 
     out = os.path.join(paths.artifacts, "magi2_cache.json")
     os.makedirs(paths.artifacts, exist_ok=True)
@@ -1206,6 +1327,13 @@ _kit = TrainerKit(
                  "(0 = shipped 512 -> 560 rows with audio+text); lets the "
                  "row-invariance line pair two token counts on one tree",
         ),
+        "kernel_probe": Param(
+            "bool", default=False,
+            desc="run the kernel pass T2 grader arms (tier-address table "
+                 "fidelity, decode oracle bit-match, nibble-swap "
+                 "discrimination control, bscale refusal fixtures, "
+                 "resident-vs-staged supply compare) in phase-3",
+        ),
     },
     switches={
         "expert_apply": _MK + ".expert_kernel",
@@ -1215,6 +1343,7 @@ _kit = TrainerKit(
           if params.get("expert_apply", "loop") != "loop" else []),
         *(["tok" + str(params["fwd_tokens"])]
           if params.get("fwd_tokens") else []),
+        *(["kprobe"] if params.get("kernel_probe") else []),
     ],
     extra_markers=_MARKERS,
     parse=_parse,

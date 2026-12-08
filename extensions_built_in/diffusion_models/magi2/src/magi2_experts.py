@@ -303,6 +303,72 @@ class Magi2ExpertSource:
         self._held.discard(moe_prefix)
         self._staged.pop(moe_prefix, None)
 
+    # -- tier address table (kernel pass T2) --------------------------------
+
+    def layer_row_table(self, moe_prefix: str, rows, device,
+                        attached: dict | None = None):
+        """Device int64 (row, field) -> (address, byte length) table: the
+        ONLY addressing interface the expert kernels see, tier-agnostic by
+        construction. Holds no policy: it never fetches, caches, or extends
+        any lifetime -- a missing staged row raises instead of re-faulting.
+
+        Supplies: engine-staged slab row units (the ``_staged`` entries
+        after ``prefetch_layer``), or the nine attached module tensors of
+        resident mode passed in ``attached`` (whole [E, ...] tensors; the
+        row address is header-derived stride arithmetic, never a constant).
+        Returns ``(table, rows_n, names, keepalive)`` -- keepalive pins the
+        tensors whose addresses the table carries; slabs stay owned by
+        ``_staged``/the module exactly as before."""
+        rows_n = sorted({int(r) for r in rows})
+        if not rows_n:
+            raise ValueError("magi2: layer_row_table called with no rows")
+        names = self.expert_field_names()
+        dev_tag = str(device)
+        ent: list[int] = []
+        keep: list[torch.Tensor] = []
+        if attached is not None:
+            if sorted(attached) != sorted(names):
+                raise ValueError(
+                    f"magi2: attached table supply must carry exactly the "
+                    f"nine tier fields; got {sorted(attached)}")
+            for r in rows_n:
+                if r < 0 or r >= self._E_from(attached[names[0]]):
+                    raise ValueError(
+                        f"magi2: row {r} outside the leading E axis")
+                for n in names:
+                    t = attached[n]
+                    if not t.is_cuda:
+                        raise ValueError(
+                            f"magi2: attached field {n} is not on device; "
+                            "the table addresses device bytes only")
+                    row_bytes = (t.numel() // t.shape[0]) * t.element_size()
+                    ent += [t.data_ptr() + r * row_bytes, row_bytes]
+                    keep.append(t)
+        else:
+            staged = self._staged.get(moe_prefix, {})
+            for r in rows_n:
+                hit = staged.get((r, dev_tag))
+                if hit is None:
+                    raise RuntimeError(
+                        f"magi2: layer_row_table: row {r} of {moe_prefix} "
+                        f"is not staged on {dev_tag}; prefetch_layer must "
+                        "deliver the bytes -- the table never triggers a "
+                        "fetch and there is no silent re-fault path")
+                for n in names:
+                    t = hit[n]
+                    row_bytes = t.numel() * t.element_size()
+                    ent += [t.data_ptr(), row_bytes]
+                    keep.append(t)
+        table = torch.tensor(ent, dtype=torch.int64,
+                             device=device).reshape(len(rows_n) * len(names), 2)
+        return table, rows_n, names, keep
+
+    @staticmethod
+    def _E_from(t: torch.Tensor) -> int:
+        if t.dim() == 0:
+            raise ValueError("magi2: attached tier field must have an E axis")
+        return t.shape[0]
+
     # -- fit decision ------------------------------------------------------
 
     def refuse_if_no_fit(self, device, *, want_resident: bool) -> None:
