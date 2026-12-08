@@ -1641,17 +1641,10 @@ class CoreMultiHeadMoE(nn.Module):
         (T3 proper). Persistent or whole-layer dequantized bf16 state
         remains forbidden; the packed tier bytes stay file-exact."""
         if self.expert_apply_path == "kernel":
-            # fail-loud interim contract (kernel pass T1): the kernel arm
-            # never silently serves from this loop. Card T4/T5 replace this
-            # raise; the backward guard in _ExpertLayerFn.backward is the
-            # named interim contract for grad-enabled runs (it fires the
-            # moment the kernel forward lands -- grad mode is disabled
-            # inside autograd.Function.forward, so checking it here would
-            # be dead code).
-            raise RuntimeError(
-                "magi2: grouped nvfp4 expert kernels not implemented yet "
-                "(kernel pass cards T4/T5) -- the kernel arm refuses to "
-                "fall back to the Python row loop")
+            # the kernel arm never serves from this loop (ruling B.2); it
+            # dispatches to its own implementation below
+            return self._expert_apply_kernel(x_heads, gather_ids, probs,
+                                             expert_offsets)
         E, DH = self.num_experts, self.d_head
         S = x_heads.size(0)
         device = x_heads.device
@@ -1659,20 +1652,7 @@ class CoreMultiHeadMoE(nn.Module):
         # would sync the device thousands of times per forward
         offs = expert_offsets.tolist()
         active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]
-        data = _ROUTE_COLLECTOR["data"]
-        if data is not None:
-            # active rows are already on host; one bitmap per layer per step
-            bm = bytearray((len(offs) - 1 + 7) // 8)
-            for e in active:
-                bm[e >> 3] |= 1 << (e & 7)
-            key = getattr(self, "expert_prefix", None)
-            if not key:
-                order = _ROUTE_COLLECTOR.setdefault("order", {})
-                key = order.get(id(self))
-                if key is None:
-                    key = f"moe_layer{len(order)}"
-                    order[id(self)] = key
-            data[key] = bytes(bm)
+        self._record_route_bitmap(offs, active)
         y = torch.zeros(S, self.num_heads, DH, dtype=torch.float32,
                         device=device)
         for e in active:
@@ -1685,6 +1665,117 @@ class CoreMultiHeadMoE(nn.Module):
             y_e = self._expert_row_math(x, wb, p)
             y[:, head_id, :].index_add_(0, tok, y_e)
         return y.to(x_heads.dtype)
+
+    def _record_route_bitmap(self, offs, active):
+        """Per-step routing census bitmap (one per layer per traced call);
+        shared by both expert-apply arms so the census never diverges by
+        path. No-op outside a traced call."""
+        data = _ROUTE_COLLECTOR["data"]
+        if data is None:
+            return
+        # active rows are already on host; one bitmap per layer per step
+        bm = bytearray((len(offs) - 1 + 7) // 8)
+        for e in active:
+            bm[e >> 3] |= 1 << (e & 7)
+        key = getattr(self, "expert_prefix", None)
+        if not key:
+            order = _ROUTE_COLLECTOR.setdefault("order", {})
+            key = order.get(id(self))
+            if key is None:
+                key = f"moe_layer{len(order)}"
+                order[id(self)] = key
+        data[key] = bytes(bm)
+
+    def _expert_apply_kernel(self, x_heads, gather_ids, probs,
+                             expert_offsets):
+        """Grouped nvfp4 expert path (kernel pass T4). ONE activation-quant
+        launch plus ONE grouped gate/up launch compute the transient hidden
+        operand natively on packed tier bytes through the address table --
+        no dequantized weight operand anywhere. The down projection and the
+        probability-weighted reduction stay on the row loop until card T5
+        replaces them with the grouped down kernel. Any kernel failure
+        raises; there is no fallback to the loop (ruling B.2)."""
+        from .magi2_moe_kernels import _check_err
+        E, DH = self.num_experts, self.d_head
+        HE = self.flatten_num_experts
+        NE = self.d_expert
+        S = x_heads.size(0)
+        device = x_heads.device
+        offs = expert_offsets.tolist()
+        active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]
+        self._record_route_bitmap(offs, active)
+        T = gather_ids.shape[0]
+        # _keep pins the delivered tensors across the launches (staged slabs
+        # are additionally held by the source until release_layer)
+        table, _keep = self._kernel_row_table(active, device)
+        rowmap = torch.full((HE,), -1, dtype=torch.int32, device=device)
+        if active:
+            rowmap[torch.tensor(active, dtype=torch.long,
+                                device=device)] = torch.arange(
+                len(active), dtype=torch.int32, device=device)
+        q = torch.empty(T, DH // 2, dtype=torch.uint8, device=device)
+        a_s = torch.empty(T, DH // 16, dtype=torch.uint8, device=device)
+        hidden = torch.empty(T, NE, dtype=torch.bfloat16, device=device)
+        err = torch.zeros(1, dtype=torch.int32, device=device)
+        variant = getattr(self, "expert_kernel_variant", "default")
+        torch.ops.magi2.moe_act_quant(x_heads, gather_ids, expert_offsets,
+                                      q, a_s, variant)
+        torch.ops.magi2.moe_gu_grouped(q, a_s, expert_offsets, table,
+                                       rowmap, hidden, err, variant,
+                                       len(active))
+        _check_err(err)
+        # down + probability-weighted reduction: interim row loop (T5
+        # replaces it); W_down dequants transiently exactly as the loop
+        y = torch.zeros(S, self.num_heads, DH, dtype=torch.float32,
+                        device=device)
+        for e in active:
+            head_id = e // E
+            s0, s1 = offs[e], offs[e + 1]
+            tok = gather_ids[s0:s1].long()
+            p = probs[s0:s1].float()
+            wb = self._row_bytes(e, device)
+            wd = _nvfp4_dequant_row(wb["W_down"], wb["W_down_bscale"],
+                                    wb["W_down_scale"])
+            y_e = hidden[s0:s1].float() @ wd.float()
+            y[:, head_id, :].index_add_(0, tok, y_e * p[:, None])
+        return y.to(x_heads.dtype)
+
+    def _kernel_row_table(self, active, device):
+        """The (row, field) -> (address, length) table the grouped kernels
+        address: engine placement (via the expert source) when detached,
+        derived stride arithmetic over the attached module tensors in
+        resident mode. Field order matches expert_field_names()
+        (gate, up, down x codes, bscale, scale)."""
+        bases = ("W_gate", "W_up", "W_down")
+        suffixes = ("", "_bscale", "_scale")
+        if getattr(self, "experts_detached", False):
+            src = self.expert_source
+            if src is None:
+                raise RuntimeError(
+                    "magi2: detached tier has no expert_source attached; "
+                    "nothing addresses this layer for the kernel arm")
+            table, _rows_n, _names, keep = src.layer_row_table(
+                self.expert_prefix, active, device)
+            return table, keep
+        ent: list[int] = []
+        keep: list[torch.Tensor] = []
+        for r in active:
+            for b in bases:
+                for x in suffixes:
+                    t = getattr(self, f"{b}{x}")
+                    if t is None or not t.is_cuda:
+                        raise RuntimeError(
+                            "magi2: resident kernel arm needs attached "
+                            f"device tensor {b}{x}; it is absent")
+                    row_bytes = (t.numel() // t.shape[0]) * t.element_size()
+                    ent += [t.data_ptr() + r * row_bytes, row_bytes]
+                    keep.append(t)
+        if not ent:
+            return (torch.zeros((0, 2), dtype=torch.int64, device=device),
+                    keep)
+        return (torch.tensor(ent, dtype=torch.int64,
+                             device=device).reshape(len(active) * 9, 2),
+                keep)
 
     def _expert_row_math(
         self,

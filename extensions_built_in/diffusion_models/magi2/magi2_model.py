@@ -702,9 +702,21 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                     "owner flips on campaign evidence",
             "legacy": "row-by-row WeightSource.get_rows supply, engine off",
         }[expert_kernel]
+        # sweep variant: a named entry of the model-owned dispatch table
+        # (kernel pass T4); unknown names refuse at load, never at first
+        # launch and never by falling back to another card's tuning
+        expert_variant = str(
+            self.model_config.model_kwargs.get("expert_kernel_variant",
+                                               "default"))
+        if expert_kernel == "kernel":
+            from .src.magi2_moe_kernels import get_gu_config
+            get_gu_config(self.device_torch, expert_variant)
         self.print_and_status_update(
             f" - expert apply path: {expert_kernel} "
-            f"(model_kwargs expert_kernel={expert_kernel!r}) -- {_path_reason}")
+            f"(model_kwargs expert_kernel={expert_kernel!r}"
+            + (f", expert_kernel_variant={expert_variant!r}"
+               if expert_kernel == "kernel" else "")
+            + f") -- {_path_reason}")
 
         with init_empty_weights():
             transformer = Magi2Transformer(
@@ -796,6 +808,7 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         for _name, _moe in transformer.named_modules():
             if isinstance(_moe, CoreMultiHeadMoE):
                 _moe.expert_apply_path = expert_kernel
+                _moe.expert_kernel_variant = expert_variant
 
         # strict-load stand-in: nothing of the file left unassigned and
         # nothing of the arch left on meta

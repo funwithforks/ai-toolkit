@@ -310,3 +310,329 @@ def read_via_table(table: torch.Tensor, idx: int, n_bytes: int) -> torch.Tensor:
     kernel = _get_table_probe_kernel()
     kernel[(1,)](table, idx, out, n_bytes, BLOCK=BLOCK, num_warps=4)
     return out
+
+
+# ---------------------------------------------------------------------------
+# grouped gate/up GEMM (kernel pass T4): ONE grouped launch per MoE layer
+# computing natively on packed NVFP4 bytes through the tier address table.
+# Both operands are e2m1 (the activation is quantized by the prep kernel
+# below): mixed e4m3-times-e2m1 dot_scaled forms fail the MLIR pipeline on
+# this build, so the activation operand format is not free-floating -- it is
+# a named field of the per-card config with the probe-fastest value shipped.
+# Weights never dequantize: bytes load -> nibble select (high = even column,
+# the magi2 tier contract) -> k-repack (low = even k, the dot_scaled operand
+# contract pinned by T2) -> MMA. Values leave e2m1 only inside tensor cores.
+# Determinism: fixed tile->(expert, m-block, n-block) mapping, ordered
+# accumulation; no atomics on data, none on the deferred err counter beyond
+# a single relaxed add per block.
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class GuCfg:
+    block_t: int
+    block_n: int
+    block_k: int
+    num_warps: int
+    num_stages: int
+    activation_operand: str  # named field; shipped candidate "e2m1"
+
+
+_CARD_CONFIGS_SLOTS = {}  # (capability, shape_class, variant) -> GuCfg
+
+
+def get_gu_config(device, variant: str = "default") -> GuCfg:
+    cap = tuple(torch.cuda.get_device_capability(device))
+    cfg = _CARD_CONFIGS_SLOTS.get((cap, "gu", variant))
+    if cfg is None:
+        if variant != "default":
+            raise RuntimeError(
+                f"magi2: no gate/up dispatch entry for capability {cap} "
+                f"variant {variant!r}; sweep candidates are added here, "
+                "never guessed")
+        raise RuntimeError(
+            f"magi2: no gate/up dispatch entry for device capability {cap} "
+            "-- add one; the kernel path does not fall back")
+    return cfg
+
+
+# sm_120 sweep ladder (probe-verified forms; a win locks nothing in -- the
+# shipped pick is the owner's after the campaign record).
+_CARD_CONFIGS_SLOTS[((12, 0), "gu", "default")] = GuCfg(
+    block_t=64, block_n=128, block_k=64, num_warps=4, num_stages=3,
+    activation_operand="e2m1")
+_CARD_CONFIGS_SLOTS[((12, 0), "gu", "bkm128")] = GuCfg(
+    block_t=64, block_n=128, block_k=128, num_warps=4, num_stages=3,
+    activation_operand="e2m1")
+_CARD_CONFIGS_SLOTS[((12, 0), "gu", "bm128")] = GuCfg(
+    block_t=128, block_n=128, block_k=64, num_warps=4, num_stages=3,
+    activation_operand="e2m1")
+_CARD_CONFIGS_SLOTS[((12, 0), "gu", "bn64")] = GuCfg(
+    block_t=64, block_n=64, block_k=64, num_warps=4, num_stages=3,
+    activation_operand="e2m1")
+
+
+def _get_act_quant_kernel():
+    key = "act_quant"
+    k = _decode_kernel_cache.get(key)
+    if k is not None:
+        return k
+    _, tl = _import_triton()
+
+    @triton.jit
+    def act_quant_kernel(
+        x_ptr,        # bf16 [S, NH, D] activations
+        offs_ptr,     # int64 [HE+1] CSR expert offsets (flattened rows)
+        gid_ptr,      # int32 [T] gather ids (token rows, CSR order)
+        q_ptr,        # u8 [T, K/2]   out: packed e2m1 (low nibble = even k)
+        s_ptr,        # u8 [T, K/16]  out: e4m3 block scales
+        K: tl.constexpr, NH: tl.constexpr, NPER: tl.constexpr, D: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        mb = tl.program_id(1)
+        start = tl.load(offs_ptr + e)
+        end = tl.load(offs_ptr + e + 1)
+        m0 = start + mb * BLOCK_T
+        if m0 >= end:
+            return
+        # expert row id is head-major: head = e // num_experts_per_head
+        head = e // NPER
+        rows = m0 + tl.arange(0, BLOCK_T)
+        rmask = rows < end
+        tok = tl.load(gid_ptr + rows, mask=rmask, other=0).to(tl.int64)
+        rk = tl.arange(0, K)
+        x = tl.load(x_ptr + (tok * NH + head)[:, None] * D + rk[None, :],
+                    mask=rmask[:, None], other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(tl.reshape(x, (BLOCK_T, K // 16, 16))), axis=2)
+        q = tl.clamp(amax / 6.0, 1e-12, 448.0)      # e2m1 max 6, e4m3 max 448
+        sb = q.to(tl.float8e4nv)                     # RTNE, like the producer
+        sv = tl.where(sb.to(tl.float32) > 0, sb.to(tl.float32), 1e-12)
+        y = tl.reshape(x, (BLOCK_T, K // 16, 16)) / sv[:, :, None]
+        y = tl.reshape(y, (BLOCK_T, K))
+        ay = tl.abs(y)
+        code = tl.where(ay <= 0.25, 0,
+               tl.where(ay <= 0.75, 1,
+               tl.where(ay <= 1.25, 2,
+               tl.where(ay <= 1.75, 3,
+               tl.where(ay <= 2.5, 4,
+               tl.where(ay <= 3.5, 5,
+               tl.where(ay <= 5.0, 6, 7)))))))       # e2m1 magnitude grid
+        code = tl.where(y < 0, code | 8, code).to(tl.uint8)
+        lo, hi = tl.split(tl.reshape(code, (BLOCK_T, K // 2, 2)))
+        packed = lo | (hi << 4)                       # low nibble = even k
+        tl.store(q_ptr + rows[:, None] * (K // 2)
+                 + tl.arange(0, K // 2)[None, :], packed, mask=rmask[:, None])
+        tl.store(s_ptr + rows[:, None] * (K // 16)
+                 + tl.arange(0, K // 16)[None, :],
+                 sb.to(tl.uint8, bitcast=True), mask=rmask[:, None])
+
+    _decode_kernel_cache[key] = act_quant_kernel
+    return act_quant_kernel
+
+
+def _get_gu_kernel():
+    key = "gu_grouped"
+    k = _decode_kernel_cache.get(key)
+    if k is not None:
+        return k
+    _, tl = _import_triton()
+
+    @triton.jit
+    def gu_grouped_kernel(
+        q_ptr,          # u8 [T, K/2] packed activations (low = even k)
+        as_ptr,         # u8 [T, K/16] e4m3 activation block scales
+        offs_ptr,       # int64 [E+1] CSR expert offsets
+        table_ptr,      # i64 [n_staged*9, 2] engine placement (addr, len)
+        rowmap_ptr,     # i32 [E] staged row index, -1 if not staged
+        hidden_ptr,     # bf16 [T, NE] transient hidden operand (caller scratch)
+        err_ptr,        # i32 [1] deferred bad-bscale count
+        K: tl.constexpr, NE: tl.constexpr,   # 256, 1280
+        BLOCK_T: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        nb = tl.program_id(1)
+        start = tl.load(offs_ptr + e)
+        end = tl.load(offs_ptr + e + 1)
+        if start == end:
+            return
+        trow = tl.load(rowmap_ptr + e)
+        if trow < 0:
+            return
+        base = trow * 9
+        g_codes = tl.load(table_ptr + base * 2).to(tl.pointer_type(tl.uint8))
+        g_bs = tl.load(table_ptr + base * 2 + 2).to(tl.pointer_type(tl.uint8))
+        g_sc = tl.load(table_ptr + base * 2 + 4).to(tl.pointer_type(tl.float32))
+        u_codes = tl.load(table_ptr + (base + 3) * 2).to(tl.pointer_type(tl.uint8))
+        u_bs = tl.load(table_ptr + (base + 3) * 2 + 2).to(tl.pointer_type(tl.uint8))
+        u_sc = tl.load(table_ptr + (base + 3) * 2 + 4).to(tl.pointer_type(tl.float32))
+        n0 = nb * BLOCK_N
+        rn2 = n0 // 2 + tl.arange(0, BLOCK_N // 2)   # byte columns
+        rn = n0 + tl.arange(0, BLOCK_N)              # output columns
+        re = tl.arange(0, BLOCK_K // 2) * 2          # even k
+        ro = re + 1
+        rg16 = tl.arange(0, BLOCK_K // 16)
+        rkb = tl.arange(0, BLOCK_K // 2)
+        g_gs = tl.load(g_sc)                         # fp32 row global scales
+        u_gs = tl.load(u_sc)
+        for m0 in range(start, end, BLOCK_T):
+            rows = m0 + tl.arange(0, BLOCK_T)
+            rmask = rows < end
+            acc_g = tl.zeros((BLOCK_T, BLOCK_N), dtype=tl.float32)
+            acc_u = tl.zeros((BLOCK_T, BLOCK_N), dtype=tl.float32)
+            for k0 in range(0, K, BLOCK_K):
+                a = tl.load(q_ptr + rows[:, None] * (K // 2)
+                            + (k0 // 2 + rkb)[None, :],
+                            mask=rmask[:, None], other=0)
+                a_s = tl.load(as_ptr + rows[:, None] * (K // 16)
+                              + (k0 // 16 + rg16)[None, :],
+                              mask=rmask[:, None], other=0)
+                # tier bytes [K, N/2], high nibble = even column: for the
+                # even-k byte rows (eg) both column nibbles give w(2i, n);
+                # og gives w(2i+1, n). Interleave along N within each row,
+                # then k-repack for dot_scaled (low nibble = even k, T2).
+                eg = tl.load(g_codes + (k0 + re)[:, None] * (NE // 2)
+                             + rn2[None, :])
+                og = tl.load(g_codes + (k0 + ro)[:, None] * (NE // 2)
+                             + rn2[None, :])
+                wg = tl.interleave(eg >> 4, eg & 15) \
+                    | (tl.interleave(og >> 4, og & 15) << 4)
+                eu = tl.load(u_codes + (k0 + re)[:, None] * (NE // 2)
+                             + rn2[None, :])
+                ou = tl.load(u_codes + (k0 + ro)[:, None] * (NE // 2)
+                             + rn2[None, :])
+                wu = tl.interleave(eu >> 4, eu & 15) \
+                    | (tl.interleave(ou >> 4, ou & 15) << 4)
+                # block scales are tier [K/16, N]: tile [BN, BK/16] with
+                # stride N along the scale-group axis
+                bg = tl.load(g_bs + rn[:, None]
+                             + (k0 // 16 + rg16)[None, :] * NE)
+                bu = tl.load(u_bs + rn[:, None]
+                             + (k0 // 16 + rg16)[None, :] * NE)
+                bad = tl.sum(((bg & 0x80) != 0).to(tl.int32)
+                              + ((bu & 0x80) != 0).to(tl.int32)
+                              + ((bg & 0x7F) == 0x7F).to(tl.int32)
+                              + ((bu & 0x7F) == 0x7F).to(tl.int32))
+                tl.atomic_add(err_ptr, bad)
+                a_sf = a_s.to(tl.uint8, bitcast=True).to(
+                    tl.float8e4nv, bitcast=True)
+                acc_g = tl.dot_scaled(a, a_sf, "e2m1", wg,
+                                      bg.to(tl.uint8, bitcast=True).to(
+                                          tl.float8e4nv, bitcast=True),
+                                      "e2m1", acc_g)
+                acc_u = tl.dot_scaled(a, a_sf, "e2m1", wu,
+                                      bu.to(tl.uint8, bitcast=True).to(
+                                          tl.float8e4nv, bitcast=True),
+                                      "e2m1", acc_u)
+            gate = acc_g * g_gs
+            up = acc_u * u_gs
+            gc = tl.minimum(gate, 7.0)
+            uc = tl.clamp(up, -7.0, 7.0)
+            h = gc * tl.sigmoid(1.702 * gc) * (uc + 1.0)   # swiglu7 in fp32
+            tl.store(hidden_ptr + rows[:, None] * NE + rn[None, :],
+                     h.to(hidden_ptr.dtype.element_ty), mask=rmask[:, None])
+
+    _decode_kernel_cache[key] = gu_grouped_kernel
+    return gu_grouped_kernel
+
+
+# -- launchers (custom-op rails; fail loud, no fallback) -------------------
+
+_host_launches = {"count": 0, "syncs": 0}  # grader-side counter surface
+
+
+def reset_host_counters():
+    _host_launches["count"] = 0
+    _host_launches["syncs"] = 0
+
+
+def host_launch_stats():
+    return {"launches": _host_launches["count"],
+            "syncs": _host_launches["syncs"]}
+
+
+def _check_err(err):
+    _host_launches["syncs"] += 1
+    if int(err.item()) > 0:
+        raise ValueError(
+            "magi2: nvfp4 block-scale byte 0x7F/0xFF (E4M3 NaN) or signed "
+            "e4m3 reached the grouped loader -- tier/addressing fault, "
+            "refusing results")
+
+
+@torch.library.custom_op("magi2::moe_act_quant", mutates_args=("q", "scales"))
+def moe_act_quant(x_heads: torch.Tensor, gather_ids: torch.Tensor,
+                  expert_offsets: torch.Tensor, q: torch.Tensor,
+                  scales: torch.Tensor, variant: str) -> None:
+    if not _triton_available():
+        raise RuntimeError("magi2: triton unavailable, expert kernel arms refuse")
+    import torch as _t
+    K = q.shape[1] * 2
+    H = x_heads.shape[1]
+    D = x_heads.shape[2]
+    if D != K or x_heads.dtype is not _t.bfloat16:
+        raise ValueError("magi2 act_quant: bf16 [S,H,K] x and q [T,K/2] "
+                         "shape/dtype contract violated")
+    E = expert_offsets.numel() - 1
+    if gather_ids.dtype is not torch.int32 or expert_offsets.dtype is not torch.long:
+        raise ValueError("magi2 act_quant: CSR dtype contract violated "
+                         "(int32 (T,) gather ids, long (E+1,) offsets)")
+    cfg = get_gu_config(x_heads.device, variant)
+    T = gather_ids.shape[0]
+    kernel = _get_act_quant_kernel()
+    grid = (E, -(-T // cfg.block_t))
+    kernel[grid](x_heads, expert_offsets, gather_ids, q, scales,
+                 K=K, NH=H, NPER=E // H, D=D, BLOCK_T=cfg.block_t,
+                 num_warps=4, num_stages=2)
+    _host_launches["count"] += 1
+
+
+@moe_act_quant.register_fake
+def _moe_act_quant_fake(x_heads, gather_ids, expert_offsets, q, scales,
+                        variant):
+    return None
+
+
+@torch.library.custom_op("magi2::moe_gu_grouped", mutates_args=("hidden", "err"))
+def moe_gu_grouped(q: torch.Tensor, a_scales: torch.Tensor,
+                   expert_offsets: torch.Tensor, table: torch.Tensor,
+                   rowmap: torch.Tensor, hidden: torch.Tensor,
+                   err: torch.Tensor, variant: str,
+                   n_staged: int) -> None:
+    if not _triton_available():
+        raise RuntimeError("magi2: triton unavailable, expert kernel arms refuse")
+    T, K_half = q.shape
+    K = K_half * 2
+    TT, NE = hidden.shape
+    if T != TT or K != 256 or NE != 1280:
+        raise ValueError(
+            f"magi2 gu: unexpected geometry K={K} N={NE} (kernel pass T4 "
+            "implements the preview expert shape only)")
+    if table.dtype is not torch.int64 or table.shape[1] != 2:
+        raise ValueError("magi2 gu: tier table must be int64 [n,2] device")
+    if int(table.shape[0]) != 9 * n_staged:
+        raise RuntimeError(
+            f"magi2 gu: table entries {int(table.shape[0])} != 9 * staged "
+            f"rows {n_staged} -- placement state corrupted, refusing")
+    if int(rowmap.numel()) != int(expert_offsets.numel()) - 1:
+        raise RuntimeError(
+            "magi2 gu: rowmap width != expert count -- refusing")
+    E = expert_offsets.numel() - 1
+    cfg = get_gu_config(q.device, variant)
+    if cfg.block_k % 16 or K % cfg.block_k:
+        raise ValueError("magi2 gu: block_k must divide K and align the "
+                         "16-element scale group")
+    if cfg.block_n % 2 or NE % cfg.block_n:
+        raise ValueError("magi2 gu: block_n must divide N in byte pairs")
+    kernel = _get_gu_kernel()
+    grid = (E, NE // cfg.block_n)
+    kernel[grid](q, a_scales, expert_offsets, table, rowmap, hidden, err,
+                 K=K, NE=NE, BLOCK_T=cfg.block_t, BLOCK_N=cfg.block_n,
+                 BLOCK_K=cfg.block_k,
+                 num_warps=cfg.num_warps, num_stages=cfg.num_stages)
+    _host_launches["count"] += 1
+
+
+@moe_gu_grouped.register_fake
+def _moe_gu_grouped_fake(q, a_scales, expert_offsets, table, rowmap, hidden,
+                        err, variant, n_staged):
+    return None

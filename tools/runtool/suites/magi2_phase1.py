@@ -405,6 +405,100 @@ def _independent_nvfp4_row_ref(codes, bscale, scale):
     return w.to(torch.bfloat16)
 
 
+def _kernel_arm_checks(tr, model, x, coords, mapping, vh, dev, dit, summary):
+    """Kernel pass T4 recorded cross-arm diffs and counters. On the kernel
+    arm: re-runs the same synthetic batch through the reference loop inside
+    this process (loop arm is the numerics reference -- diffs recorded,
+    never gated), and grades sampled gate/up rows against a cuBLAS
+    ``_scaled_mm`` oracle consuming the kernel's own activation bytes
+    (independent GEMM implementation over identical operands). All values
+    are null off the kernel arm."""
+    mk = model.model_config.model_kwargs or {}
+    if str(mk.get("expert_kernel", "loop")) != "kernel":
+        return {}
+    import random
+
+    from extensions_built_in.diffusion_models.magi2.src import magi2_moe_kernels as KK
+    from extensions_built_in.diffusion_models.magi2.src.magi2_dit import _swiglu7
+    from extensions_built_in.diffusion_models.magi2.src.magi2_experts import (
+        Magi2ExpertSource,
+    )
+    from toolkit.util.convrot_quant import to_blocked
+
+    moes = [m for m in tr.modules() if type(m).__name__ == "CoreMultiHeadMoE"]
+    KK.reset_host_counters()
+    with torch.no_grad():
+        out_kernel = tr(x, coords, mapping, vh)
+    for m in moes:
+        m.expert_apply_path = "loop"
+    with torch.no_grad():
+        out_loop = tr(x, coords, mapping, vh)
+    for m in moes:
+        m.expert_apply_path = "kernel"
+    equal = int(torch.equal(out_kernel, out_loop))
+    maxdiff = (out_kernel.float() - out_loop.float()).abs().max().item()
+    stats = KK.host_launch_stats()
+    n_layers = max(1, len(moes))
+
+    ws2 = Magi2ExpertSource(dit)
+    ws2.engine_enabled = True
+    rr = random.Random(42)
+    worst = 0.0
+    for layer in rr.sample(range(2, 38), 3):
+        P = f"block.layers.{layer}.mlp.moe_mlp"
+        e = rr.randrange(3072)
+        g = torch.Generator(device=dev).manual_seed(42 + e)
+        NH, DH = moes[0].num_heads, moes[0].d_head
+        xr = (torch.randn(1, NH, DH, generator=g, device=dev)
+              * 0.5).to(torch.bfloat16)
+        offs1 = torch.zeros(3073, dtype=torch.long, device=dev)
+        offs1[e + 1] = 1
+        gid1 = torch.zeros(1, dtype=torch.int32, device=dev)
+        q1 = torch.empty(1, 128, dtype=torch.uint8, device=dev)
+        s1 = torch.empty(1, 16, dtype=torch.uint8, device=dev)
+        hid1 = torch.empty(1, 1280, dtype=torch.bfloat16, device=dev)
+        err1 = torch.zeros(1, dtype=torch.int32, device=dev)
+        ws2.prefetch_layer(P, [e], dev)
+        table, _rows_n, _names, _keep = ws2.layer_row_table(P, [e], dev)
+        rowmap = torch.full((3072,), -1, dtype=torch.int32, device=dev)
+        rowmap[e] = 0
+        torch.ops.magi2.moe_act_quant(xr, gid1, offs1, q1, s1, "default")
+        torch.ops.magi2.moe_gu_grouped(q1, s1, offs1, table, rowmap, hid1,
+                                       err1, "default", 1)
+        KK._check_err(err1)
+        one = ws2.load_expert(P, e, dev)
+
+        def repack(codes):
+            # tier [K, N/2] (high nibble = even column) -> logical
+            # [K, N] nibble grid -> cuBLAS operand [N, K/2] (low = even k)
+            Kk = codes.shape[0]
+            Ne = codes.shape[1] * 2
+            c = torch.empty(Kk, Ne, dtype=torch.uint8, device=dev)
+            c[:, 0::2] = codes >> 4
+            c[:, 1::2] = codes & 15
+            return (c[0::2, :] | (c[1::2, :] << 4)).T.contiguous()
+
+        accs = {}
+        for b in ("W_gate", "W_up"):
+            wb = repack(one[f"{b}"][0].reshape(256, 640))
+            smat = one[f"{b}_bscale"][0].reshape(16, 1280).T.contiguous()
+            out_b = torch._scaled_mm(
+                q1.view(torch.float4_e2m1fn_x2),
+                wb.view(torch.float4_e2m1fn_x2).t(),
+                to_blocked(s1).view(torch.float8_e4m3fn),
+                to_blocked(smat).view(torch.float8_e4m3fn),
+                out_dtype=torch.float32)
+            accs[b] = out_b * one[f"{b}_scale"].reshape(()).float()
+        hid_o = _swiglu7(accs["W_gate"], accs["W_up"]).to(torch.bfloat16)
+        worst = max(worst, (hid_o.float() - hid1.float()).abs().max().item())
+        ws2.release_layer(P)
+    return {"fwd_kernel_equal": equal,
+            "fwd_kernel_max_abs_diff": round(maxdiff, 6),
+            "fwd_oracle_max_abs_diff": round(worst, 6),
+            "fwd_host_launches": round(stats["launches"] / n_layers, 2),
+            "fwd_dev_syncs": round(stats["syncs"] / n_layers, 2)}
+
+
 def _readback_forward(paths, summary, params=None):
     """Grader-side full-transformer forward on real bytes plus durable
     invariants for the pieces that were previously only proven in throwaway
@@ -638,6 +732,9 @@ def _readback_forward(paths, summary, params=None):
            "blob_oracle_mismatch": blob_bmis,
            "fwd_tokens": Sv,
            "fwd_rows": S * H * moe.topk,
+           # kernel pass T4 recorded diffs/counters (null off the kernel arm)
+           **(_kernel_arm_checks(tr, model, x, coords, mapping, vh, dev,
+                                 dit, summary)),
            "fwd_pulls": pulls["n"],
            "fwd_pull_gib": round(pulls["bytes"] / 2**30, 2),
            "fwd_pull_s": round(pulls["s"], 1),
@@ -1391,9 +1488,16 @@ _kit = TrainerKit(
                  "discrimination control, bscale refusal fixtures, "
                  "resident-vs-staged supply compare) in phase-3",
         ),
+        "kernel_variant": Param(
+            "str", default="default",
+            desc="expert_kernel_variant model kwarg: named entry of the "
+                 "model-owned gate/up dispatch table (T4 sweep ladder); "
+                 "unknown names refuse at load",
+        ),
     },
     switches={
         "expert_apply": _MK + ".expert_kernel",
+        "kernel_variant": _MK + ".expert_kernel_variant",
     },
     extra_flags=lambda params: [
         *(["ea" + params["expert_apply"]]
@@ -1401,6 +1505,8 @@ _kit = TrainerKit(
         *(["tok" + str(params["fwd_tokens"])]
           if params.get("fwd_tokens") else []),
         *(["kprobe"] if params.get("kernel_probe") else []),
+        *(["v" + params["kernel_variant"]]
+          if params.get("kernel_variant", "default") != "default" else []),
     ],
     extra_markers=_MARKERS,
     parse=_parse,
