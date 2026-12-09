@@ -710,18 +710,56 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         # the shipped default is its own owner commit.
         # sweep variant: a named entry of the model-owned dispatch table
         # (kernel pass T4); unknown names refuse at load, never at first
-        # launch and never by falling back to another card's tuning
-        expert_variant = str(
-            self.model_config.model_kwargs.get("expert_kernel_variant",
-                                               "default"))
+        # launch and never by falling back to another card's tuning.
+        # Per-op channels (campaign T7 finding): expert_kernel_variant
+        # sets both tables to one name (only the intersection is valid);
+        # expert_kernel_variant_gu / _down narrow one axis' tuning, so a
+        # gu-only or down-only candidate is reachable. A per-op key and
+        # the shared key both present with different names refuses at
+        # load; agreement, or the shared key absent, is not ambiguous.
+        def _kv(key):
+            v = self.model_config.model_kwargs.get(key)
+            return None if v is None or str(v) == "" else str(v)
+
+        _v_shared = _kv("expert_kernel_variant")
+        _v_gu = _kv("expert_kernel_variant_gu")
+        _v_down = _kv("expert_kernel_variant_down")
+
+        def _resolve_variant(shared, per_op, per_op_key):
+            if (per_op is not None and shared is not None
+                    and per_op != shared):
+                raise ValueError(
+                    f"magi2: expert_kernel_variant={shared!r} conflicts "
+                    f"with {per_op_key}={per_op}; set one channel or "
+                    "make them agree -- refusing to guess which tunes this "
+                    "axis")
+            chosen = per_op if per_op is not None else shared
+            return "default" if chosen is None else chosen
+
+        expert_variant_gu = _resolve_variant(_v_shared, _v_gu,
+                                              "expert_kernel_variant_gu")
+        expert_variant_down = _resolve_variant(_v_shared, _v_down,
+                                               "expert_kernel_variant_down")
+        # shared display value (what a single-channel sweep set)
+        expert_variant = (_v_shared if _v_shared is not None
+                          else (expert_variant_gu
+                                if expert_variant_gu == expert_variant_down
+                                else f"gu={expert_variant_gu},"
+                                     f"down={expert_variant_down}"))
+        _variant_note = ""
         if expert_kernel == "kernel":
-            from .src.magi2_moe_kernels import get_gu_config
-            get_gu_config(self.device_torch, expert_variant)
+            from .src.magi2_moe_kernels import get_down_config, get_gu_config
+            get_gu_config(self.device_torch, expert_variant_gu)
+            get_down_config(self.device_torch, expert_variant_down)
+            if (_v_shared is not None or _v_gu is not None
+                    or _v_down is not None):
+                _variant_note = (
+                    f", expert_kernel_variant_gu={expert_variant_gu!r}"
+                    f", expert_kernel_variant_down={expert_variant_down!r}")
         self.print_and_status_update(
             f" - expert apply path: {expert_kernel} "
             f"(model_kwargs expert_kernel={expert_kernel!r}"
-            + (f", expert_kernel_variant={expert_variant!r}"
-               if expert_kernel == "kernel" else "")
+            + _variant_note
             + f") -- {_path_reason}")
 
         with init_empty_weights():
@@ -815,6 +853,8 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             if isinstance(_moe, CoreMultiHeadMoE):
                 _moe.expert_apply_path = expert_kernel
                 _moe.expert_kernel_variant = expert_variant
+                _moe.expert_kernel_variant_gu = expert_variant_gu
+                _moe.expert_kernel_variant_down = expert_variant_down
 
         # strict-load stand-in: nothing of the file left unassigned and
         # nothing of the arch left on meta

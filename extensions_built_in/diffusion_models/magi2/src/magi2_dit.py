@@ -1755,21 +1755,27 @@ class CoreMultiHeadMoE(nn.Module):
         a_s = torch.empty(T, DH // 16, dtype=torch.uint8, device=device)
         hidden = torch.empty(T, NE, dtype=torch.bfloat16, device=device)
         err = torch.zeros(1, dtype=torch.int32, device=device)
-        variant = getattr(self, "expert_kernel_variant", "default")
+        variant_gu = getattr(self, "expert_kernel_variant_gu",
+                             getattr(self, "expert_kernel_variant",
+                                     "default"))
+        variant_down = getattr(self, "expert_kernel_variant_down",
+                               getattr(self, "expert_kernel_variant",
+                                       "default"))
+        # each op receives the variant of the dispatch table it reads
         torch.ops.magi2.moe_act_quant(x_heads, gather_ids, expert_offsets,
-                                      q, a_s, variant)
+                                      q, a_s, variant_gu)
         torch.ops.magi2.moe_gu_grouped(q, a_s, expert_offsets, table,
-                                       rowmap, hidden, err, variant,
+                                       rowmap, hidden, err, variant_gu,
                                        len(active))
         qh = torch.empty(T, NE // 2, dtype=torch.uint8, device=device)
         h_s = torch.empty(T, NE // 16, dtype=torch.uint8, device=device)
-        torch.ops.magi2.moe_down_act_quant(hidden, qh, h_s, variant)
+        torch.ops.magi2.moe_down_act_quant(hidden, qh, h_s, variant_down)
         slot_out = torch.zeros(S, self.num_heads, self.topk, DH,
                                dtype=torch.float32, device=device)
         torch.ops.magi2.moe_down_grouped(qh, h_s, expert_offsets, table,
                                          rowmap, probs.float(), gather_ids,
                                          topk_indices, slot_out, err,
-                                         variant, len(active))
+                                         variant_down, len(active))
         y = torch.empty(S, self.num_heads, DH, dtype=torch.float32,
                         device=device)
         torch.ops.magi2.moe_down_reduce(slot_out, y)
@@ -1809,7 +1815,12 @@ class CoreMultiHeadMoE(nn.Module):
             rowmap[torch.tensor(active, dtype=torch.long,
                                 device=device)] = torch.arange(
                 len(active), dtype=torch.int32, device=device)
-        variant = getattr(self, "expert_kernel_variant", "default")
+        variant_gu = getattr(self, "expert_kernel_variant_gu",
+                             getattr(self, "expert_kernel_variant",
+                                     "default"))
+        variant_down = getattr(self, "expert_kernel_variant_down",
+                               getattr(self, "expert_kernel_variant",
+                                       "default"))
         err = torch.zeros(1, dtype=torch.int32, device=device)
         gy = gy.float()
 
@@ -1817,7 +1828,7 @@ class CoreMultiHeadMoE(nn.Module):
             kk = dense.shape[1]
             qq = torch.empty(T, kk // 2, dtype=torch.uint8, device=device)
             ss = torch.empty(T, kk // 16, dtype=torch.uint8, device=device)
-            torch.ops.magi2.moe_down_act_quant(dense, qq, ss, variant)
+            torch.ops.magi2.moe_down_act_quant(dense, qq, ss, variant_down)
             return qq, ss
 
         # -- recompute the forward through the same ops (purity contract:
@@ -1828,18 +1839,19 @@ class CoreMultiHeadMoE(nn.Module):
         gate_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
         up_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
         torch.ops.magi2.moe_act_quant(x_heads, gather_ids, expert_offsets,
-                                      q, a_s, variant)
+                                      q, a_s, variant_gu)
         torch.ops.magi2.moe_gu_grouped(q, a_s, expert_offsets, table,
-                                       rowmap, hidden, err, variant,
+                                       rowmap, hidden, err, variant_gu,
                                        len(active), gate_pre=gate_pre,
                                        up_pre=up_pre)
         qh = torch.empty(T, NE // 2, dtype=torch.uint8, device=device)
         h_s = torch.empty(T, NE // 16, dtype=torch.uint8, device=device)
-        torch.ops.magi2.moe_down_act_quant(hidden, qh, h_s, variant)
+        torch.ops.magi2.moe_down_act_quant(hidden, qh, h_s, variant_down)
         out_rows = torch.empty(T, DH, dtype=torch.float32, device=device)
         torch.ops.magi2.moe_down_grouped(qh, h_s, expert_offsets, table,
                                          rowmap, probs.float(), gather_ids,
-                                         topk_indices, None, err, variant,
+                                         topk_indices, None, err,
+                                         variant_down,
                                          len(active), rows_out=out_rows,
                                          skip_slot=True)
         # gathered output grad, CSR row order (one aten index_select)
@@ -1855,7 +1867,7 @@ class CoreMultiHeadMoE(nn.Module):
         qg, gsf = _quant(gy_g)
         grad_h = torch.empty(T, NE, dtype=torch.float32, device=device)
         torch.ops.magi2.moe_down_dgrad(qg, gsf, expert_offsets, table,
-                                       rowmap, grad_h, err, variant,
+                                       rowmap, grad_h, err, variant_down,
                                        len(active))
         # -- swiglu backward + both gradient quants in one fused op (the
         # aten-differentiated expressions; no fp32 [T, NE] temporaries
@@ -1865,12 +1877,12 @@ class CoreMultiHeadMoE(nn.Module):
         q2 = torch.empty(T, NE // 2, dtype=torch.uint8, device=device)
         s2 = torch.empty(T, NE // 16, dtype=torch.uint8, device=device)
         torch.ops.magi2.moe_swiglu_bwd_quant(grad_h, gate_pre, up_pre,
-                                             q1, s1, q2, s2, variant)
+                                             q1, s1, q2, s2, variant_down)
         slot_gx = torch.zeros(S, NH, self.topk, DH, dtype=torch.float32,
                               device=device)
         torch.ops.magi2.moe_gu_dgrad(q1, s1, q2, s2, expert_offsets, table,
                                      rowmap, gather_ids, topk_indices,
-                                     slot_gx, err, variant, len(active))
+                                     slot_gx, err, variant_gu, len(active))
         grad_x = torch.empty(S, NH, DH, dtype=torch.float32, device=device)
         torch.ops.magi2.moe_down_reduce(slot_gx, grad_x)
         _check_err(err)

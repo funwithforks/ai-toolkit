@@ -1751,13 +1751,27 @@ _kit = TrainerKit(
         "kernel_variant": Param(
             "str", default="default",
             desc="expert_kernel_variant model kwarg: named entry of the "
-                 "model-owned gate/up dispatch table (T4 sweep ladder); "
-                 "unknown names refuse at load",
+                 "model-owned dispatch tables (T4 sweep ladder), applied "
+                 "to both; unknown names refuse at load",
+        ),
+        "kernel_variant_gu": Param(
+            "str", default="",
+            desc="expert_kernel_variant_gu model kwarg: per-op gate/up "
+                 "dispatch entry (gu-only candidates: bm128, bn64, "
+                 "bkm128); conflicts with kernel_variant refuse at load",
+        ),
+        "kernel_variant_down": Param(
+            "str", default="",
+            desc="expert_kernel_variant_down model kwarg: per-op down "
+                 "dispatch entry (down-only candidates: bt128, bn256, "
+                 "bkm128); conflicts with kernel_variant refuse at load",
         ),
     },
     switches={
         "expert_apply": _MK + ".expert_kernel",
         "kernel_variant": _MK + ".expert_kernel_variant",
+        "kernel_variant_gu": _MK + ".expert_kernel_variant_gu",
+        "kernel_variant_down": _MK + ".expert_kernel_variant_down",
         "bwd_smoke": _MK + ".expert_backward_smoke",
     },
     extra_flags=lambda params: [
@@ -1769,6 +1783,10 @@ _kit = TrainerKit(
         *(["bwds"] if params.get("bwd_smoke") else []),
         *(["v" + params["kernel_variant"]]
           if params.get("kernel_variant", "default") != "default" else []),
+        *(["vgu" + params["kernel_variant_gu"]]
+          if params.get("kernel_variant_gu") else []),
+        *(["vdn" + params["kernel_variant_down"]]
+          if params.get("kernel_variant_down") else []),
     ],
     extra_markers=_MARKERS,
     parse=_parse,
