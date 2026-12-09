@@ -68,6 +68,24 @@ def _GiB(n: int) -> float:
     return n / 2**30
 
 
+# supply-side counters: the expert mirror of the kernel module's host-launch
+# surface (magi2_moe_kernels._host_launches), so one graded step can show the
+# pull census next to the launch census instead of inferring it from the call
+# graph. Incremented on the host per call; no hot-path work beyond an int add.
+_supply_counters = {"prefetch_calls": 0, "staged_rows": 0, "hold_fires": 0,
+                    "release_held_calls": 0, "held_dropped": 0,
+                    "release_layer_calls": 0, "supersede_discards": 0}
+
+
+def reset_supply_counters() -> None:
+    for k in _supply_counters:
+        _supply_counters[k] = 0
+
+
+def supply_counters() -> dict:
+    return dict(_supply_counters)
+
+
 class Magi2ExpertSource:
     """Row-addressable, lazily-opened view of the checkpoint's expert tier.
 
@@ -274,6 +292,8 @@ class Magi2ExpertSource:
         if not rows_n:
             return
         table, by_key, kid_map = self._ws.fault_table(keys, rows_n, device)
+        _supply_counters["prefetch_calls"] += 1
+        _supply_counters["staged_rows"] += len(rows_n)
         dev_tag = str(device)
         staged: dict = {}
         if lay is not None:
@@ -288,10 +308,13 @@ class Magi2ExpertSource:
         self._staged_tables[moe_prefix] = (table, kid_map)
         if hold:
             self._held.add(moe_prefix)
+            _supply_counters["hold_fires"] += 1
         else:
             # a fresh unheld stage supersedes any hold still outstanding
             # for this prefix (a step that died between recompute and
             # its backward), so a stale mark cannot pin the set forever
+            if moe_prefix in self._held:
+                _supply_counters["supersede_discards"] += 1
             self._held.discard(moe_prefix)
 
     def release_layer(self, moe_prefix: str) -> None:
@@ -302,15 +325,20 @@ class Magi2ExpertSource:
             return
         self._staged.pop(moe_prefix, None)
         self._staged_tables.pop(moe_prefix, None)
+        _supply_counters["release_layer_calls"] += 1
 
     def release_held(self, moe_prefix: str) -> None:
         """Release a hold and drop the layer's staging references. The
         consumer of a held prefetch calls this once its row loop is
         done; a no-op when the prefix holds nothing, so it is safe to
         call unconditionally."""
+        was_held = moe_prefix in self._held
         self._held.discard(moe_prefix)
         self._staged.pop(moe_prefix, None)
         self._staged_tables.pop(moe_prefix, None)
+        _supply_counters["release_held_calls"] += 1
+        if was_held:
+            _supply_counters["held_dropped"] += 1
 
     # -- tier address table (kernel pass T2) --------------------------------
 

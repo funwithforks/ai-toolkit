@@ -546,17 +546,33 @@ def _get_gu_kernel():
 
 # -- launchers (custom-op rails; fail loud, no fallback) -------------------
 
-_host_launches = {"count": 0, "syncs": 0}  # grader-side counter surface
+_host_launches = {"count": 0, "syncs": 0,
+                  # saved-vs-launched accounting: one set = the three node
+                  # products (gate_pre, up_pre, probability-free rows) written
+                  # by a grad-enabled expert apply pass, and the sets read back
+                  # by that layer's grad section. Declared ahead of the save
+                  # path, so both read 0 until the saves exist.
+                  "saves_produced": 0, "saves_consumed": 0}
 
 
 def reset_host_counters():
-    _host_launches["count"] = 0
-    _host_launches["syncs"] = 0
+    for k in _host_launches:
+        _host_launches[k] = 0
+
+
+def note_saves_produced(n: int = 1) -> None:
+    _host_launches["saves_produced"] += n
+
+
+def note_saves_consumed(n: int = 1) -> None:
+    _host_launches["saves_consumed"] += n
 
 
 def host_launch_stats():
     return {"launches": _host_launches["count"],
-            "syncs": _host_launches["syncs"]}
+            "syncs": _host_launches["syncs"],
+            "saves_produced": _host_launches["saves_produced"],
+            "saves_consumed": _host_launches["saves_consumed"]}
 
 
 def _check_err(err):

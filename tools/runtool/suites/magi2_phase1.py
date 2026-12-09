@@ -189,6 +189,34 @@ _METRICS = {
                          "evidence: forward ops launch again here)",
     "bwd_dev_syncs": "device syncs across the graded backward (kernel arm; "
                      "one err read per layer expected)",
+    # -- step-side supply census (kernel pass, expert-pull contract): counts
+    # taken across the whole graded step (forward + backward), from the
+    # source's own counters. Two pulls per layer per step is the contract:
+    # the forward pulls and releases, the checkpoint recompute pulls, holds,
+    # and the backward consumes then releases.
+    "step_prefetch_calls": "prefetch_layer calls across the graded step "
+                          "(contract: 2 per MoE layer -- forward + recompute)",
+    "step_staged_rows": "sum of deduplicated staged rows across the graded "
+                        "step's prefetch calls",
+    "step_hold_fires": "prefetch calls that staged with hold=True (contract: "
+                       "1 per MoE layer, the recompute pass)",
+    "step_release_held": "release_held calls in the graded step (contract: "
+                         "1 per MoE layer, from the backward consumer)",
+    "step_held_dropped": "release_held calls that actually dropped a held "
+                         "prefix (no-op calls excluded; must equal "
+                         "step_hold_fires for a leak-free step)",
+    "step_release_layer": "release_layer calls that actually dropped staging "
+                          "(contract: 1 per MoE layer, the forward pass)",
+    "step_supersede_discards": "held prefixes discarded by a later unheld "
+                               "stage (leak-recovery path; 0 expected in a "
+                               "healthy step)",
+    "step_saves_produced": "expert save-target sets (gate_pre/up_pre/"
+                           "probability-free rows) written by the grad-enabled "
+                           "apply pass inside the graded backward window "
+                           "(contract: 1 per MoE layer once saves exist)",
+    "step_saves_consumed": "save-target sets read back by the grad section "
+                           "inside the graded backward window (must equal "
+                           "step_saves_produced)",
     "bwd_grad_p_max_abs_diff": "kernel-arm router-probability grad vs the "
                                "loop autograd result (RECORDED, cross-arm "
                                "bar; not gated)",
@@ -1185,6 +1213,12 @@ def _readback_backward(paths, summary):
     # the trainer's step runs inside the network context (SDTrainer.py:1919)
     # which sets is_active; outside it the LoRA forwards short-circuit to
     # org_forward and the graph never forms
+    from extensions_built_in.diffusion_models.magi2.src import (
+        magi2_experts as _EX,
+    )
+    # bracket the WHOLE step (both pulls): reset before the grad-enabled
+    # forward so forward-pull and recompute-pull land in one census
+    _EX.reset_supply_counters()
     with network:
         pred = model.get_noise_prediction(
             latent_model_input=x_t,
@@ -1252,6 +1286,47 @@ def _readback_backward(paths, summary):
         # the forward ops must launch again here
         summary["bwd_host_launches"] = bwd_stats["launches"]
         summary["bwd_dev_syncs"] = bwd_stats["syncs"]
+        summary["step_saves_produced"] = bwd_stats["saves_produced"]
+        summary["step_saves_consumed"] = bwd_stats["saves_consumed"]
+        # step-side supply census, read BEFORE the grader ladder below (its
+        # own prefetch/release calls are grader-owned and would pollute it)
+        _sup = _EX.supply_counters()
+        for _k, _m in (("prefetch_calls", "step_prefetch_calls"),
+                       ("staged_rows", "step_staged_rows"),
+                       ("hold_fires", "step_hold_fires"),
+                       ("release_held_calls", "step_release_held"),
+                       ("held_dropped", "step_held_dropped"),
+                       ("release_layer_calls", "step_release_layer"),
+                       ("supersede_discards", "step_supersede_discards")):
+            summary[_m] = _sup[_k]
+        # the pull contract as a graded fact (owner step contract: ascending
+        # forward pulls once per layer and releases at its boundary; the
+        # descending recompute pulls once per layer, holds, and the backward
+        # consumes and releases). Expectations derive from the module list,
+        # never a literal layer count.
+        _n_lay = len(moes)
+        _contract = (("step_prefetch_calls", 2 * _n_lay),
+                     ("step_hold_fires", _n_lay),
+                     ("step_release_held", _n_lay),
+                     ("step_held_dropped", _n_lay),
+                     ("step_release_layer", _n_lay),
+                     ("step_supersede_discards", 0))
+        for _name, _want in _contract:
+            _got = summary.get(_name)
+            if _got is None:
+                summary["issues"].append(
+                    f"step census: {_name} produced nothing (census "
+                    "instrumentation is not reporting)")
+            elif _got != _want:
+                summary["issues"].append(
+                    f"step census: {_name}={_got}, expected {_want} "
+                    f"({_n_lay} MoE layers)")
+        # one census line per graded step, suite output only
+        print("[magi2 step census] " + " ".join(
+            f"{_n}={summary.get(_n)}" for _n, _ in _contract)
+            + f" staged_rows={summary.get('step_staged_rows')}"
+            + f" launches={summary.get('bwd_host_launches')}"
+            + f" syncs={summary.get('bwd_dev_syncs')}", flush=True)
         moe = moes[2]
         src = moe.expert_source
         # grader-owned ladder shape (SEED=42): any token count valid for
@@ -1608,6 +1683,11 @@ def _parse(paths: RunPaths, params):
               "bwd_weight_grad_count", "bwd_host_launches",
               "bwd_dev_syncs", "bwd_grad_p_max_abs_diff",
               "fwd_kernel_active_rows", "fwd_kernel_pull_gib",
+              "step_prefetch_calls", "step_staged_rows",
+              "step_hold_fires", "step_release_held",
+              "step_held_dropped", "step_release_layer",
+              "step_supersede_discards",
+              "step_saves_produced", "step_saves_consumed",
               "steps_done", "loss_first", "loss_last", "step_s_mean",
               "loss_steps", "step_s_list"):
         out[k] = data.get(k)
