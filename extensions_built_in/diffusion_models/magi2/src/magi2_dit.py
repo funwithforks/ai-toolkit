@@ -1323,8 +1323,10 @@ class _ExpertLayerFn(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, moe, x_heads, gather_ids, probs, expert_offsets):
-        y = moe._expert_apply(x_heads, gather_ids, probs, expert_offsets)
+    def forward(ctx, moe, x_heads, gather_ids, probs, expert_offsets,
+                topk_indices):
+        y = moe._expert_apply(x_heads, gather_ids, probs, expert_offsets,
+                              topk_indices=topk_indices)
         ctx.moe = moe
         ctx.save_for_backward(x_heads, gather_ids, probs, expert_offsets)
         return y
@@ -1379,7 +1381,7 @@ class _ExpertLayerFn(torch.autograd.Function):
                 and getattr(src, "engine_enabled", False)):
             src.release_held(moe.expert_prefix)
         return (None, grad_x.to(x_heads.dtype), None,
-                grad_p.to(probs.dtype), None)
+                grad_p.to(probs.dtype), None, None)
 
 
 class CoreMultiHeadMoE(nn.Module):
@@ -1624,6 +1626,7 @@ class CoreMultiHeadMoE(nn.Module):
         gather_ids: torch.Tensor,
         probs: torch.Tensor,
         expert_offsets: torch.Tensor,
+        topk_indices: torch.Tensor = None,
     ) -> torch.Tensor:
         """Producer algorithm over the packed rows this module owns (spec
         section 2b.8, owner: use the tested what-we-have vehicle first):
@@ -1644,7 +1647,7 @@ class CoreMultiHeadMoE(nn.Module):
             # the kernel arm never serves from this loop (ruling B.2); it
             # dispatches to its own implementation below
             return self._expert_apply_kernel(x_heads, gather_ids, probs,
-                                             expert_offsets)
+                                             expert_offsets, topk_indices)
         E, DH = self.num_experts, self.d_head
         S = x_heads.size(0)
         device = x_heads.device
@@ -1687,16 +1690,15 @@ class CoreMultiHeadMoE(nn.Module):
         data[key] = bytes(bm)
 
     def _expert_apply_kernel(self, x_heads, gather_ids, probs,
-                             expert_offsets):
-        """Grouped nvfp4 expert path (kernel pass T4). ONE activation-quant
-        launch plus ONE grouped gate/up launch compute the transient hidden
-        operand natively on packed tier bytes through the address table --
-        no dequantized weight operand anywhere. The down projection and the
-        probability-weighted reduction stay on the row loop until card T5
-        replaces them with the grouped down kernel. Any kernel failure
-        raises; there is no fallback to the loop (ruling B.2)."""
+                             expert_offsets, topk_indices):
+        """Grouped nvfp4 expert path (kernel pass T4/T5): activation quant +
+        one grouped gate/up launch, hidden-operand quant + one grouped down
+        launch, and a fixed-slot-order device-side reduction. The Python
+        per-row loop never runs on this arm (ruling B.1/B.2): the loop stays
+        reachable only as the campaign's loop/legacy arms. Any kernel
+        failure raises; there is no fallback."""
         from .magi2_moe_kernels import _check_err
-        E, DH = self.num_experts, self.d_head
+        DH = self.d_head
         HE = self.flatten_num_experts
         NE = self.d_expert
         S = x_heads.size(0)
@@ -1723,21 +1725,19 @@ class CoreMultiHeadMoE(nn.Module):
         torch.ops.magi2.moe_gu_grouped(q, a_s, expert_offsets, table,
                                        rowmap, hidden, err, variant,
                                        len(active))
-        _check_err(err)
-        # down + probability-weighted reduction: interim row loop (T5
-        # replaces it); W_down dequants transiently exactly as the loop
-        y = torch.zeros(S, self.num_heads, DH, dtype=torch.float32,
+        qh = torch.empty(T, NE // 2, dtype=torch.uint8, device=device)
+        h_s = torch.empty(T, NE // 16, dtype=torch.uint8, device=device)
+        torch.ops.magi2.moe_down_act_quant(hidden, qh, h_s, variant)
+        slot_out = torch.zeros(S, self.num_heads, self.topk, DH,
+                               dtype=torch.float32, device=device)
+        torch.ops.magi2.moe_down_grouped(qh, h_s, expert_offsets, table,
+                                         rowmap, probs.float(), gather_ids,
+                                         topk_indices, slot_out, err,
+                                         variant, len(active))
+        y = torch.empty(S, self.num_heads, DH, dtype=torch.float32,
                         device=device)
-        for e in active:
-            head_id = e // E
-            s0, s1 = offs[e], offs[e + 1]
-            tok = gather_ids[s0:s1].long()
-            p = probs[s0:s1].float()
-            wb = self._row_bytes(e, device)
-            wd = _nvfp4_dequant_row(wb["W_down"], wb["W_down_bscale"],
-                                    wb["W_down_scale"])
-            y_e = hidden[s0:s1].float() @ wd.float()
-            y[:, head_id, :].index_add_(0, tok, y_e * p[:, None])
+        torch.ops.magi2.moe_down_reduce(slot_out, y)
+        _check_err(err)
         return y.to(x_heads.dtype)
 
     def _kernel_row_table(self, active, device):
@@ -1834,7 +1834,7 @@ class CoreMultiHeadMoE(nn.Module):
                 src.prefetch_layer(self.expert_prefix, active, x_heads.device,
                                    hold=in_backward)
         out = _ExpertLayerFn.apply(self, x_heads, gather_ids, probs,
-                                   expert_offsets)
+                                   expert_offsets, topk_indices)
         if engine and not in_backward:
             src.release_layer(self.expert_prefix)
         return out.reshape(-1, self.num_heads * self.d_head)

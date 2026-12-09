@@ -182,6 +182,13 @@ _METRICS = {
     "loss_first": "first logged step loss on step-run arms",
     "loss_last": "last logged step loss on step-run arms",
     "step_s_mean": "mean seconds/step on step-run arms (progress line)",
+    "fwd_kernel_active_rows": "active expert rows staged via the engine "
+                              "tables across the forwards (kernel-arm pull "
+                              "accounting, old OQ-3 resolution)",
+    "fwd_kernel_pull_gib": "fwd_kernel_active_rows x header-derived row "
+                           "bytes (552,972 B), GiB -- volume anchor on the "
+                           "kernel arm where the per-row load_expert "
+                           "counter reads 0 by design",
 }
 
 
@@ -491,6 +498,49 @@ def _kernel_arm_checks(tr, model, x, coords, mapping, vh, dev, dit, summary):
             accs[b] = out_b * one[f"{b}_scale"].reshape(()).float()
         hid_o = _swiglu7(accs["W_gate"], accs["W_up"]).to(torch.bfloat16)
         worst = max(worst, (hid_o.float() - hid1.float()).abs().max().item())
+        # T5 down path on the same sample: hidden quant + grouped down +
+        # reduce must run clean (the op's dup/uniqueness flag raises on a
+        # slot collision, so a silent wrong-slot is impossible here)
+        qh1 = torch.empty(1, 640, dtype=torch.uint8, device=dev)
+        hs1 = torch.empty(1, 80, dtype=torch.uint8, device=dev)
+        torch.ops.magi2.moe_down_act_quant(hid1, qh1, hs1, "default")
+        p1 = torch.ones(1, dtype=torch.float32, device=dev)
+        NHm, TOPKm = moes[0].num_heads, moes[0].topk
+        ti1 = torch.zeros(NHm, 1, TOPKm, dtype=torch.int64, device=dev)
+        el = e % 256
+        head = e // 256
+        ti1[head, 0, 0] = el
+        for kk in range(1, TOPKm):
+            ti1[head, 0, kk] = (el + kk) % 256
+        slot1 = torch.zeros(1, NHm, TOPKm, 256, dtype=torch.float32,
+                            device=dev)
+        err2 = torch.zeros(1, dtype=torch.int32, device=dev)
+        torch.ops.magi2.moe_down_grouped(qh1, hs1, offs1, table, rowmap, p1,
+                                         gid1, ti1, slot1, err2, "default", 1)
+        y1 = torch.zeros(1, NHm, 256, dtype=torch.float32, device=dev)
+        torch.ops.magi2.moe_down_reduce(slot1, y1)
+        KK._check_err(err2)
+        # loader refusal fixtures (T4/T5 acceptance line 6): poison staged
+        # block-scale bytes in place; the grouped loaders must raise
+        for fld, poison in (("W_gate_bscale", 0x7F), ("W_gate_bscale", 0xFF),
+                            ("W_gate_bscale", 0x80), ("W_down_bscale", 0x7F),
+                            ("W_down_bscale", 0xFF), ("W_down_bscale", 0x80)):
+            one[fld].reshape(-1)[9] = poison
+            err3 = torch.zeros(1, dtype=torch.int32, device=dev)
+            try:
+                if fld.startswith("W_gate"):
+                    torch.ops.magi2.moe_gu_grouped(q1, s1, offs1, table,
+                                                   rowmap, hid1, err3,
+                                                   "default", 1)
+                else:
+                    torch.ops.magi2.moe_down_grouped(qh1, hs1, offs1, table,
+                                                     rowmap, p1, gid1, ti1,
+                                                     slot1, err3, "default", 1)
+                KK._check_err(err3)
+                summary["issues"].append(
+                    f"t5: staged {fld} poison {poison:#04x} not refused")
+            except ValueError:
+                pass
         ws2.release_layer(P)
     return {"fwd_kernel_equal": equal,
             "fwd_kernel_max_abs_diff": round(maxdiff, 6),
@@ -565,7 +615,7 @@ def _readback_forward(paths, summary, params=None):
 
     # pull census via the shared tier (wrap once; every MoE shares it)
     moe = next(m for m in tr.modules() if type(m).__name__ == "CoreMultiHeadMoE")
-    pulls = {"n": 0, "bytes": 0, "s": 0.0}
+    pulls = {"n": 0, "bytes": 0, "s": 0.0, "active": 0}
     orig = moe.expert_source.load_expert
 
     def counted(prefix, expert_id, device, **kw):
@@ -585,6 +635,7 @@ def _readback_forward(paths, summary, params=None):
         orig_pf = moe.expert_source.prefetch_layer
 
         def counted_pf(prefix, rows, device, **kw):
+            pulls["active"] += len(rows)
             t_pull = time.perf_counter()
             r = orig_pf(prefix, rows, device, **kw)
             pulls["s"] += time.perf_counter() - t_pull
@@ -628,6 +679,10 @@ def _readback_forward(paths, summary, params=None):
         out2 = tr(x, coords, mapping, vh)
     deterministic = bool(torch.equal(out1, out2))
     finite = bool(torch.isfinite(out1.float()).all())
+    # snapshot the pull counters at the graded forwards: the cross-arm
+    # re-runs in _kernel_arm_checks happen later in this process against
+    # the same wrapped source and must not contaminate the arm's counters
+    pulls_smoke = dict(pulls)
     if not finite:
         summary["issues"].append("forward smoke: non-finite output")
     if not deterministic:
@@ -735,9 +790,21 @@ def _readback_forward(paths, summary, params=None):
            # kernel pass T4 recorded diffs/counters (null off the kernel arm)
            **(_kernel_arm_checks(tr, model, x, coords, mapping, vh, dev,
                                  dit, summary)),
-           "fwd_pulls": pulls["n"],
-           "fwd_pull_gib": round(pulls["bytes"] / 2**30, 2),
-           "fwd_pull_s": round(pulls["s"], 1),
+           "fwd_pulls": pulls_smoke["n"],
+           "fwd_pull_gib": round(pulls_smoke["bytes"] / 2**30, 2),
+           "fwd_pull_s": round(pulls_smoke["s"], 1),
+           # kernel-arm pull accounting (old OQ-3, owner-visible): active
+           # rows staged through the engine tables x header-derived row
+           # bytes -- the loop's per-row counter reads 0 on the kernel arm
+           # by design; this is the volume anchor beside it
+           "fwd_kernel_active_rows": pulls_smoke["active"],
+           "fwd_kernel_pull_gib": round(
+               pulls_smoke["active"]
+               * (moe.expert_source.expert_bytes
+                  / (sum(1 for m in tr.modules()
+                         if type(m).__name__ == "CoreMultiHeadMoE")
+                     * moe.flatten_num_experts))
+               / 2**30, 2),
            "fwd_finite": int(finite),
            "fwd_deterministic": int(deterministic),
            "fwd_mean_abs": round(out1.float().abs().mean().item(), 4),
@@ -1363,6 +1430,7 @@ def _parse(paths: RunPaths, params):
               "kernel_reentrant",
               "bwd_grad_x_max_abs_diff", "bwd_grad_p_equal",
               "bwd_weight_grad_count",
+              "fwd_kernel_active_rows", "fwd_kernel_pull_gib",
               "steps_done", "loss_first", "loss_last", "step_s_mean"):
         out[k] = data.get(k)
     lat_dt = data.get("latent_dtypes") or []

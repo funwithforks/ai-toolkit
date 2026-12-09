@@ -636,3 +636,323 @@ def moe_gu_grouped(q: torch.Tensor, a_scales: torch.Tensor,
 def _moe_gu_grouped_fake(q, a_scales, expert_offsets, table, rowmap, hidden,
                         err, variant, n_staged):
     return None
+
+
+# ---------------------------------------------------------------------------
+# grouped down GEMM + deterministic reduction (kernel pass T5): completes the
+# kernel arm. Three launches per layer: hidden rows (CSR order) quantize to
+# packed e2m1; one grouped dot_scaled over the W_down tier rows multiplies
+# each row's already-route_scale-weighted probability and writes it to its
+# (token, head, slot) cell; one reduce kernel sums each (token, head)'s six
+# slots in fixed slot order (an unordered atomic scatter stays uncarded --
+# fwd_deterministic is not negotiable). Slot is recovered deterministically
+# from the router's per-head top-k ids: the unique id equal to the expert's
+# local index. Accumulation dtype is a named config field (fp32 ships: the
+# dtype the suite's gates were built on).
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DownCfg:
+    block_t: int
+    block_n: int
+    block_k: int
+    num_warps: int
+    num_stages: int
+    accumulate_dtype: str  # named field; "fp32" ships (gate-proven dtype)
+
+
+_CARD_CONFIGS_SLOTS[((12, 0), "down", "default")] = DownCfg(
+    block_t=64, block_n=128, block_k=64, num_warps=4, num_stages=3,
+    accumulate_dtype="fp32")
+_CARD_CONFIGS_SLOTS[((12, 0), "down", "bkm128")] = DownCfg(
+    block_t=64, block_n=128, block_k=128, num_warps=4, num_stages=3,
+    accumulate_dtype="fp32")
+_CARD_CONFIGS_SLOTS[((12, 0), "down", "bt128")] = DownCfg(
+    block_t=128, block_n=128, block_k=64, num_warps=4, num_stages=3,
+    accumulate_dtype="fp32")
+_CARD_CONFIGS_SLOTS[((12, 0), "down", "bn256")] = DownCfg(
+    block_t=64, block_n=256, block_k=64, num_warps=4, num_stages=3,
+    accumulate_dtype="fp32")
+
+
+def get_down_config(device, variant: str = "default") -> DownCfg:
+    cap = tuple(torch.cuda.get_device_capability(device))
+    cfg = _CARD_CONFIGS_SLOTS.get((cap, "down", variant))
+    if cfg is None:
+        raise RuntimeError(
+            f"magi2: no down dispatch entry for capability {cap} variant "
+            f"{variant!r}; sweep candidates are added here, never guessed")
+    return cfg
+
+
+def _get_down_act_quant_kernel():
+    key = "down_act_quant"
+    k = _decode_kernel_cache.get(key)
+    if k is not None:
+        return k
+    _, tl = _import_triton()
+
+    @triton.jit
+    def down_act_quant_kernel(h_ptr, q_ptr, s_ptr, T,
+                              K: tl.constexpr, BLOCK_T: tl.constexpr,
+                              TILE: tl.constexpr):
+        # K=1280 and K/16=80 are not powers of two: iterate 256-column
+        # tiles (TILE/16 = 16 scale groups, a power of two) per program
+        pid = tl.program_id(0)
+        rows = pid * BLOCK_T + tl.arange(0, BLOCK_T)
+        rmask = rows < T
+        rt = tl.arange(0, TILE)
+        rg = tl.arange(0, TILE // 16)
+        for k0 in range(0, K, TILE):
+            h = tl.load(h_ptr + rows[:, None] * K + k0 + rt[None, :],
+                        mask=rmask[:, None], other=0.0).to(tl.float32)
+            amax = tl.max(tl.abs(tl.reshape(h, (BLOCK_T, TILE // 16, 16))),
+                          axis=2)
+            q = tl.clamp(amax / 6.0, 1e-12, 448.0)
+            sb = q.to(tl.float8e4nv)
+            sv = tl.where(sb.to(tl.float32) > 0, sb.to(tl.float32), 1e-12)
+            y = tl.reshape(
+                tl.reshape(h, (BLOCK_T, TILE // 16, 16)) / sv[:, :, None],
+                (BLOCK_T, TILE))
+            ay = tl.abs(y)
+            code = tl.where(ay <= 0.25, 0,
+                   tl.where(ay <= 0.75, 1,
+                   tl.where(ay <= 1.25, 2,
+                   tl.where(ay <= 1.75, 3,
+                   tl.where(ay <= 2.5, 4,
+                   tl.where(ay <= 3.5, 5,
+                   tl.where(ay <= 5.0, 6, 7)))))))
+            code = tl.where(y < 0, code | 8, code).to(tl.uint8)
+            lo, hi = tl.split(tl.reshape(code, (BLOCK_T, TILE // 2, 2)))
+            tl.store(q_ptr + rows[:, None] * (K // 2)
+                     + (k0 // 2 + tl.arange(0, TILE // 2))[None, :],
+                     lo | (hi << 4), mask=rmask[:, None])
+            tl.store(s_ptr + rows[:, None] * (K // 16)
+                     + (k0 // 16 + rg)[None, :],
+                     sb.to(tl.uint8, bitcast=True), mask=rmask[:, None])
+
+    _decode_kernel_cache[key] = down_act_quant_kernel
+    return down_act_quant_kernel
+
+
+def _get_down_grouped_kernel():
+    key = "down_grouped"
+    k = _decode_kernel_cache.get(key)
+    if k is not None:
+        return k
+    _, tl = _import_triton()
+
+    @triton.jit
+    def down_grouped_kernel(
+        qh_ptr,         # u8 [T, KH/2] packed hidden (low nibble = even k)
+        hs_ptr,         # u8 [T, KH/16] e4m3 hidden block scales
+        offs_ptr,       # int64 [HE+1]
+        table_ptr,      # i64 [n_staged*9, 2] engine placement
+        rowmap_ptr,     # i32 [HE]
+        p_ptr,          # fp32 [T] CSR-order route_scale-weighted probs
+        gid_ptr,        # int32 [T] token rows
+        ti_ptr,         # int64 [NH, S, TOPK] router top-k ids (hse layout)
+        slot_out_ptr,   # fp32 [S, NH, TOPK, NOUT] caller scratch
+        err_ptr,        # i32 [1]
+        S,
+        KH: tl.constexpr, NPER: tl.constexpr, NH: tl.constexpr,
+        TOPK: tl.constexpr, NOUT: tl.constexpr,
+        BLOCK_T: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        e = tl.program_id(0)
+        nb = tl.program_id(1)
+        start = tl.load(offs_ptr + e)
+        end = tl.load(offs_ptr + e + 1)
+        if start == end:
+            return
+        trow = tl.load(rowmap_ptr + e)
+        if trow < 0:
+            return
+        base = trow * 9
+        d_codes = tl.load(table_ptr + (base + 6) * 2).to(
+            tl.pointer_type(tl.uint8))
+        d_bs = tl.load(table_ptr + (base + 6) * 2 + 2).to(
+            tl.pointer_type(tl.uint8))
+        d_sc = tl.load(table_ptr + (base + 6) * 2 + 4).to(
+            tl.pointer_type(tl.float32))
+        head = e // NPER
+        el = e % NPER
+        n0 = nb * BLOCK_N
+        rn2 = n0 // 2 + tl.arange(0, BLOCK_N // 2)
+        rn = n0 + tl.arange(0, BLOCK_N)
+        re = tl.arange(0, BLOCK_K // 2) * 2
+        ro = re + 1
+        rg16 = tl.arange(0, BLOCK_K // 16)
+        rkb = tl.arange(0, BLOCK_K // 2)
+        rslot = tl.arange(0, 8)
+        d_gs = tl.load(d_sc)
+        for m0 in range(start, end, BLOCK_T):
+            rows = m0 + tl.arange(0, BLOCK_T)
+            rmask = rows < end
+            acc = tl.zeros((BLOCK_T, BLOCK_N), dtype=tl.float32)
+            for k0 in range(0, KH, BLOCK_K):
+                a = tl.load(qh_ptr + rows[:, None] * (KH // 2)
+                            + (k0 // 2 + rkb)[None, :],
+                            mask=rmask[:, None], other=0)
+                a_s = tl.load(hs_ptr + rows[:, None] * (KH // 16)
+                              + (k0 // 16 + rg16)[None, :],
+                              mask=rmask[:, None], other=0)
+                ed = tl.load(d_codes + (k0 + re)[:, None] * (NOUT // 2)
+                             + rn2[None, :])
+                od = tl.load(d_codes + (k0 + ro)[:, None] * (NOUT // 2)
+                             + rn2[None, :])
+                wd = tl.interleave(ed >> 4, ed & 15) \
+                    | (tl.interleave(od >> 4, od & 15) << 4)
+                bd = tl.load(d_bs + rn[:, None]
+                             + (k0 // 16 + rg16)[None, :] * NOUT)
+                bad = tl.sum(((bd & 0x80) != 0).to(tl.int32)
+                             + ((bd & 0x7F) == 0x7F).to(tl.int32))
+                tl.atomic_add(err_ptr, bad)
+                acc = tl.dot_scaled(
+                    a, a_s.to(tl.uint8, bitcast=True).to(
+                        tl.float8e4nv, bitcast=True), "e2m1",
+                    wd, bd.to(tl.uint8, bitcast=True).to(
+                        tl.float8e4nv, bitcast=True), "e2m1", acc)
+            p = tl.load(p_ptr + rows, mask=rmask, other=0.0)
+            out = acc * (d_gs * p)[:, None]
+            tok = tl.load(gid_ptr + rows, mask=rmask, other=0).to(tl.int64)
+            ids = tl.load(ti_ptr + (head * S + tok)[:, None] * TOPK
+                          + rslot[None, :],
+                          mask=rmask[:, None] & (rslot[None, :] < TOPK),
+                          other=-1)
+            hit = ids == el
+            slot = tl.sum(tl.where(hit, rslot[None, :], 0), axis=1)
+            dup = tl.sum(hit.to(tl.int32), axis=1)
+            # router ids must be unique per (token, head): exactly one slot
+            # match, or the table is lying about the batch (graded surface)
+            tl.atomic_add(err_ptr, tl.sum(tl.where((dup != 1) & rmask, 1, 0)))
+            cell = (tok * NH + head)[:, None] * TOPK + slot[:, None]
+            tl.store(slot_out_ptr + cell * NOUT + rn[None, :], out,
+                     mask=rmask[:, None] & (dup[:, None] == 1))
+
+    _decode_kernel_cache[key] = down_grouped_kernel
+    return down_grouped_kernel
+
+
+def _get_down_reduce_kernel():
+    key = "down_reduce"
+    k = _decode_kernel_cache.get(key)
+    if k is not None:
+        return k
+    _, tl = _import_triton()
+
+    @triton.jit
+    def down_reduce_kernel(slot_ptr, y_ptr,
+                           NH: tl.constexpr, TOPK: tl.constexpr,
+                           NOUT: tl.constexpr):
+        pid = tl.program_id(0)          # one program per (token, head)
+        rn = tl.arange(0, NOUT)
+        acc = tl.zeros((NOUT,), dtype=tl.float32)
+        for s in range(TOPK):        # fixed slot order: deterministic
+            acc += tl.load(slot_ptr + (pid * TOPK + s) * NOUT + rn)
+        tl.store(y_ptr + pid * NOUT + rn, acc.to(y_ptr.dtype.element_ty))
+
+    _decode_kernel_cache[key] = down_reduce_kernel
+    return down_reduce_kernel
+
+
+@torch.library.custom_op("magi2::moe_down_act_quant",
+                         mutates_args=("q", "scales"))
+def moe_down_act_quant(hidden: torch.Tensor, q: torch.Tensor,
+                       scales: torch.Tensor, variant: str) -> None:
+    if not _triton_available():
+        raise RuntimeError("magi2: triton unavailable, expert kernel arms refuse")
+    T, KH = hidden.shape
+    if q.shape != (T, KH // 2) or scales.shape != (T, KH // 16):
+        raise ValueError("magi2 down_act_quant: q/scales shape contract "
+                         "violated for hidden [T, KH]")
+    cfg = get_down_config(hidden.device, variant)
+    if KH % cfg.block_k or cfg.block_k % 16:
+        raise ValueError("magi2 down_act_quant: block_k must divide KH "
+                         "and align the 16-element scale group")
+    kernel = _get_down_act_quant_kernel()
+    kernel[(-(-T // cfg.block_t),)](hidden, q, scales, T, K=KH,
+                                    BLOCK_T=cfg.block_t, TILE=256,
+                                    num_warps=4, num_stages=2)
+    _host_launches["count"] += 1
+
+
+@moe_down_act_quant.register_fake
+def _moe_down_act_quant_fake(hidden, q, scales, variant):
+    return None
+
+
+@torch.library.custom_op("magi2::moe_down_grouped",
+                         mutates_args=("slot_out", "err"))
+def moe_down_grouped(qh: torch.Tensor, h_scales: torch.Tensor,
+                     expert_offsets: torch.Tensor, table: torch.Tensor,
+                     rowmap: torch.Tensor, probs: torch.Tensor,
+                     gather_ids: torch.Tensor, topk_indices: torch.Tensor,
+                     slot_out: torch.Tensor, err: torch.Tensor,
+                     variant: str, n_staged: int) -> None:
+    if not _triton_available():
+        raise RuntimeError("magi2: triton unavailable, expert kernel arms refuse")
+    T, KH_half = qh.shape
+    KH = KH_half * 2
+    S, NH, TOPK = slot_out.shape[0], slot_out.shape[1], slot_out.shape[2]
+    if tuple(topk_indices.shape) != (NH, S, TOPK):
+        raise ValueError(
+            f"magi2 down: topk_indices must be the router hse layout "
+            f"[NH, S, TOPK]={tuple(topk_indices.shape)} vs "
+            f"[{NH}, {S}, {TOPK}] -- hse/sh orderings are not swappable")
+    NOUT = slot_out.shape[-1]
+    if KH != 1280 or NOUT != 256:
+        raise ValueError(
+            f"magi2 down: unexpected geometry KH={KH} NOUT={NOUT} (kernel "
+            "pass T5 implements the preview expert shape only)")
+    if table.dtype is not torch.int64 or table.shape[1] != 2:
+        raise ValueError("magi2 down: tier table must be int64 [n,2] device")
+    if int(table.shape[0]) != 9 * n_staged:
+        raise RuntimeError(
+            f"magi2 down: table entries {int(table.shape[0])} != 9 * staged "
+            f"rows {n_staged} -- placement state corrupted, refusing")
+    if int(rowmap.numel()) != int(expert_offsets.numel()) - 1:
+        raise RuntimeError("magi2 down: rowmap width != expert count")
+    if probs.dtype is not torch.float32 or probs.shape != (T,):
+        raise ValueError("magi2 down: probs must be fp32 [T] (CSR order)")
+    cfg = get_down_config(qh.device, variant)
+    if NOUT % cfg.block_n:
+        raise ValueError("magi2 down: block_n must divide NOUT=256")
+    kernel = _get_down_grouped_kernel()
+    grid = (int(expert_offsets.numel()) - 1, NOUT // cfg.block_n)
+    kernel[grid](qh, h_scales, expert_offsets, table, rowmap, probs,
+                 gather_ids, topk_indices, slot_out, err, S,
+                 KH=KH, NPER=(int(expert_offsets.numel()) - 1) // NH,
+                 NH=NH, TOPK=TOPK, NOUT=NOUT,
+                 BLOCK_T=cfg.block_t, BLOCK_N=cfg.block_n,
+                 BLOCK_K=cfg.block_k,
+                 num_warps=cfg.num_warps, num_stages=cfg.num_stages)
+    _host_launches["count"] += 1
+
+
+@moe_down_grouped.register_fake
+def _moe_down_grouped_fake(qh, h_scales, expert_offsets, table, rowmap,
+                           probs, gather_ids, topk_indices, slot_out, err,
+                           variant, n_staged):
+    return None
+
+
+@torch.library.custom_op("magi2::moe_down_reduce", mutates_args=("y",))
+def moe_down_reduce(slot_out: torch.Tensor, y: torch.Tensor) -> None:
+    if not _triton_available():
+        raise RuntimeError("magi2: triton unavailable, expert kernel arms refuse")
+    S, NH, TOPK, NOUT = slot_out.shape
+    if y.shape != (S, NH, NOUT):
+        raise ValueError("magi2 down_reduce: y must be [S, NH, NOUT]")
+    if y.dtype is not torch.float32:
+        raise ValueError("magi2 down_reduce: reduction dtype fp32 ships "
+                         "(the dtype the suite gates were built on)")
+    kernel = _get_down_reduce_kernel()
+    kernel[(S * NH,)](slot_out, y, NH=NH, TOPK=TOPK, NOUT=NOUT,
+                      num_warps=4, num_stages=2)
+    _host_launches["count"] += 1
+
+
+@moe_down_reduce.register_fake
+def _moe_down_reduce_fake(slot_out, y):
+    return None
