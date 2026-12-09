@@ -1363,6 +1363,11 @@ class _ExpertLayerFn(torch.autograd.Function):
                     and getattr(src, "engine_enabled", False)):
                 src.release_held(moe.expert_prefix)
             return (None, grad_x, None, grad_p, None, None)
+        # LEGACY: loop-serving backward branch -- interim Python row loop
+        # recompute-and-differentiate. Successor: grouped tl.dot_scaled
+        # kernels (_expert_backward_kernel). Reachable only as the runtool
+        # campaign's loop/legacy arms (ruling B.1); the deletion commit
+        # removes this branch together with the loop machinery.
         E, DH = moe.num_experts, moe.d_head
         S = x_heads.size(0)
         device = x_heads.device
@@ -1617,7 +1622,14 @@ class CoreMultiHeadMoE(nn.Module):
     def _row_bytes(self, row: int, device) -> dict:
         """The nine packed tensors of one expert row, keyed by buffer name.
         Supply order: tier row fault (offload mode), attached module tensors
-        (resident mode)."""
+        (resident mode).
+
+        LEGACY: per-row supply consumed only by the interim row loop
+        (callers: _expert_apply / _ExpertLayerFn.backward loop branches).
+        Successor: the engine placement table addressed through
+        _kernel_row_table by the grouped dot_scaled kernels; the kernel
+        arm counts zero calls here (suite loop-absence metric). The
+        deletion commit removes this function with the loop."""
         bases = ("W_gate", "W_up", "W_down")
         suffixes = ("", "_bscale", "_scale")
         if getattr(self, "experts_detached", False):
@@ -1661,8 +1673,11 @@ class CoreMultiHeadMoE(nn.Module):
         into them (backward re-runs ``_expert_row_math`` per row and
         differentiates locally -- recompute, not retention).
 
-        The grouped-launch / native-OMMA kernel pass replaces this loop
-        (T3 proper). Persistent or whole-layer dequantized bf16 state
+        LEGACY: per-row interim loop (first compute vehicle, spec section
+        2b.8). Successor: grouped tl.dot_scaled kernels
+        (_expert_apply_kernel); reachable only as the runtool campaign's
+        loop/legacy arms (ruling B.1) and removed by the deletion commit.
+        Persistent or whole-layer dequantized bf16 state
         remains forbidden; the packed tier bytes stay file-exact."""
         if self.expert_apply_path == "kernel":
             # the kernel arm never serves from this loop (ruling B.2); it
@@ -1906,7 +1921,13 @@ class CoreMultiHeadMoE(nn.Module):
     ) -> torch.Tensor:
         """One active row's compute group -- the single source of truth for
         the expert math, used by the forward loop and (recomputed per row)
-        by ``_ExpertLayerFn.backward``. ``x`` [m, d_head] float, ``wb`` the
+        by ``_ExpertLayerFn.backward``.
+
+        LEGACY: row math of the interim loop only; successor is the
+        grouped dot_scaled kernel pair. Campaign-arm reachability
+        (ruling B.1); removed with the loop by the deletion commit.
+        The grader-side reference implementations are separate
+        (_independent_nvfp4_row_ref) and are NOT this marker's scope. ``x`` [m, d_head] float, ``wb`` the
         nine packed tensors, ``p`` [m] row probabilities. Dequants feed the
         GEMMs as constants; fp32 gate/up GEMMs, swiglu7 fp32, bf16 hidden
         into the fp32 down GEMM, probability weighting. Returns y_e

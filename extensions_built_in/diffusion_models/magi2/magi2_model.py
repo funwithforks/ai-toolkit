@@ -697,11 +697,17 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 "refusing to silently run the loop")
         _path_reason = {
             "kernel": "grouped nvfp4 tl.dot_scaled kernels (kernel pass "
-                      "cards T4/T5; interim arms raise with a named reason)",
+                      "cards T4/T5/T6)",
             "loop": "interim Python row loop -- shipped default until the "
                     "owner flips on campaign evidence",
             "legacy": "row-by-row WeightSource.get_rows supply, engine off",
         }[expert_kernel]
+        # LEGACY: the 'loop' and 'legacy' selector states are campaign
+        # arms (runtool A/B ladder controls, rulings B.1/B.5). The
+        # deletion commit removes these enum values together with the
+        # loop machinery they dispatch to -- no switch branch survives
+        # into deleted code. 'kernel' is the surviving path; the flip of
+        # the shipped default is its own owner commit.
         # sweep variant: a named entry of the model-owned dispatch table
         # (kernel pass T4); unknown names refuse at load, never at first
         # launch and never by falling back to another card's tuning
