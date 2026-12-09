@@ -1661,12 +1661,14 @@ class CoreMultiHeadMoE(nn.Module):
         expert_offsets: torch.Tensor,
         topk_indices: torch.Tensor = None,
     ) -> torch.Tensor:
-        """Producer algorithm over the packed rows this module owns (spec
-        section 2b.8, owner: use the tested what-we-have vehicle first):
-        per active row a TRANSIENT row dequant (freed after the group),
-        fp32 gate/up GEMMs, swiglu7 in fp32, bf16 hidden into the fp32
-        down GEMM, probability weighting (already route_scale-multiplied
-        by the router), and an fp32 scatter-add.
+        """Interim loop's producer algorithm over the packed rows this
+        module owns (spec section 2b.8): per active row a TRANSIENT row
+        dequant (freed after the group), fp32 gate/up GEMMs, swiglu7 in
+        fp32, bf16 hidden into the fp32 down GEMM, probability weighting
+        (already route_scale-multiplied by the router), and an fp32
+        scatter-add. These dtypes are this loop's internal choice, not
+        the definition of the expert math; the numeric reference is the
+        grader-side _independent_nvfp4_row_ref/oracle.
 
         Called through ``_ExpertLayerFn`` so the dequantized operands are
         genuinely transient: the autograd node keeps no graph references
@@ -1931,8 +1933,8 @@ class CoreMultiHeadMoE(nn.Module):
         wb: dict,
         p: torch.Tensor,
     ) -> torch.Tensor:
-        """One active row's compute group -- the single source of truth for
-        the expert math, used by the forward loop and (recomputed per row)
+        """One active row's compute group -- the interim loop's row
+        computation, used by the forward loop and (recomputed per row)
         by ``_ExpertLayerFn.backward``.
 
         LEGACY: row math of the interim loop only; successor is the

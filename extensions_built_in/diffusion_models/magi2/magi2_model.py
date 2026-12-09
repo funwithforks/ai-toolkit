@@ -663,11 +663,14 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         # single source of truth; it is carried to every CoreMultiHeadMoE as
         # expert_apply_path and governs BOTH the forward (_expert_apply) and
         # the backward recompute (_ExpertLayerFn.backward). Unknown values
-        # raise; they never fall through to a default. The shipped default
-        # keeps the current state (the loop) until the owner flips it on the
-        # campaign evidence.
+        # raise; they never fall through to a default. The shipped default is
+        # the grouped nvfp4 kernel path (campaign evidence: step 202.52 vs
+        # 560.31 s records 20261208-222646/-225303, 222.56 vs 572.02 records
+        # 20261208-221526/-221531, tile sweep wins per MAGI2_MOE_KERNEL_-
+        # CAMPAIGN.md section 5); 'loop' and 'legacy' remain explicit opt-ins
+        # for the campaign arms until the deletion commit.
         expert_kernel = str(
-            self.model_config.model_kwargs.get("expert_kernel", "loop"))
+            self.model_config.model_kwargs.get("expert_kernel", "kernel"))
         if expert_kernel not in ("kernel", "loop", "legacy"):
             raise ValueError(
                 f"magi2: model_kwargs expert_kernel={expert_kernel!r} is not "

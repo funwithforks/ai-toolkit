@@ -1714,18 +1714,48 @@ def _routing_trace(paths, out):
         out["issues"] = (out.get("issues") or 0) + bad
 
 
+_kit_switches = {
+    "expert_apply": _MK + ".expert_kernel",
+    "kernel_variant": _MK + ".expert_kernel_variant",
+    "kernel_variant_gu": _MK + ".expert_kernel_variant_gu",
+    "kernel_variant_down": _MK + ".expert_kernel_variant_down",
+    "bwd_smoke": _MK + ".expert_backward_smoke",
+}
+
+
+def _kit_flags(params):
+    ea = params.get("expert_apply", "loop")
+    return [
+        *(["ea" + ea] if ea not in ("loop", "unset") else []),
+        *(["tok" + str(params["fwd_tokens"])]
+          if params.get("fwd_tokens") else []),
+        *(["kprobe"] if params.get("kernel_probe") else []),
+        *(["bwds"] if params.get("bwd_smoke") else []),
+        *(["v" + params["kernel_variant"]]
+          if params.get("kernel_variant", "default") != "default" else []),
+        *(["vgu" + params["kernel_variant_gu"]]
+          if params.get("kernel_variant_gu") else []),
+        *(["vdn" + params["kernel_variant_down"]]
+          if params.get("kernel_variant_down") else []),
+    ]
+
+
 _kit = TrainerKit(
     namespace="MAGI2P1",
     module="tools.runtool.suites.magi2_phase1",
     extra_params={
         "expert_apply": Param(
-            "enum", default="loop", choices=("kernel", "loop", "legacy"),
+            "enum", default="loop",
+            choices=("kernel", "loop", "legacy", "unset"),
             desc="expert_kernel model kwarg: 'kernel' = grouped nvfp4 "
-                 "tl.dot_scaled arm (named-raise until kernel pass cards "
-                 "T4/T5 land; grad-enabled runs raise again until card T6); "
-                 "'loop' = interim Python row loop, the shipped default; "
-                 "'legacy' = loop over the get_rows supply (holder forces "
-                 "the engine off, explicit expert_engine=true conflicts)",
+                 "tl.dot_scaled arm; 'loop' = interim Python row loop "
+                 "(suite default, keeps pre-flip template replays on the "
+                 "campaign anchors; the model's shipped default is "
+                 "'kernel' since the flip); 'legacy' = loop over the "
+                 "get_rows supply (holder forces the engine off, explicit "
+                 "expert_engine=true conflicts); 'unset' = write no "
+                 "expert_kernel at all, so the run exercises the holder's "
+                 "shipped default",
         ),
         "fwd_tokens": Param(
             "int", default=0,
@@ -1767,27 +1797,8 @@ _kit = TrainerKit(
                  "bkm128); conflicts with kernel_variant refuse at load",
         ),
     },
-    switches={
-        "expert_apply": _MK + ".expert_kernel",
-        "kernel_variant": _MK + ".expert_kernel_variant",
-        "kernel_variant_gu": _MK + ".expert_kernel_variant_gu",
-        "kernel_variant_down": _MK + ".expert_kernel_variant_down",
-        "bwd_smoke": _MK + ".expert_backward_smoke",
-    },
-    extra_flags=lambda params: [
-        *(["ea" + params["expert_apply"]]
-          if params.get("expert_apply", "loop") != "loop" else []),
-        *(["tok" + str(params["fwd_tokens"])]
-          if params.get("fwd_tokens") else []),
-        *(["kprobe"] if params.get("kernel_probe") else []),
-        *(["bwds"] if params.get("bwd_smoke") else []),
-        *(["v" + params["kernel_variant"]]
-          if params.get("kernel_variant", "default") != "default" else []),
-        *(["vgu" + params["kernel_variant_gu"]]
-          if params.get("kernel_variant_gu") else []),
-        *(["vdn" + params["kernel_variant_down"]]
-          if params.get("kernel_variant_down") else []),
-    ],
+    switches={k: v for k, v in _kit_switches.items()},
+    extra_flags=_kit_flags,
     extra_markers=_MARKERS,
     parse=_parse,
     spawn_job=_spawn,

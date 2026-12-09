@@ -339,6 +339,10 @@ def merge_plan(params, overrides, config_patch, name, *, prefix,
     for pname, path, pick, tag in items:
         segs = dotpath.parse(path)
         value = pick(params)
+        if tag == "param-switch" and value == "unset":
+            # sentinel: exercise the config's own default -- the key is
+            # written nowhere, so the holder resolves its shipped value
+            continue
         template_v = dotpath.get(cfg, segs)
         if pname in overrides:
             note = {"path": path, "source": tag, "value": value}
