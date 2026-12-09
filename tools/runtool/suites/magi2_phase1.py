@@ -178,6 +178,14 @@ _METRICS = {
                         "(1/0, recorded)",
     "bwd_weight_grad_count": "expert weight tensors carrying .grad after "
                              "backward (must be 0)",
+    "bwd_host_launches": "total host kernel launches across the graded "
+                         "grad-enabled backward (kernel arm; recompute "
+                         "evidence: forward ops launch again here)",
+    "bwd_dev_syncs": "device syncs across the graded backward (kernel arm; "
+                     "one err read per layer expected)",
+    "bwd_grad_p_max_abs_diff": "kernel-arm router-probability grad vs the "
+                               "loop autograd result (RECORDED, cross-arm "
+                               "bar; not gated)",
     "steps_done": "training steps completed on step-run arms",
     "loss_first": "first logged step loss on step-run arms",
     "loss_last": "last logged step loss on step-run arms",
@@ -1139,9 +1147,14 @@ def _readback_backward(paths, summary):
         if not finite:
             summary["issues"].append("backward smoke: non-finite loss")
 
+        from extensions_built_in.diffusion_models.magi2.src import (
+            magi2_moe_kernels as _KK,
+        )
+        _KK.reset_host_counters()
         t_bwd = time.perf_counter()
         total.backward()
         bwd_s = time.perf_counter() - t_bwd
+        bwd_stats = _KK.host_launch_stats()
 
     # Attached A/B params live on the NETWORK object (apply_to registers
     # each lora via add_module on the network); the transformer keeps only
@@ -1160,6 +1173,101 @@ def _readback_backward(paths, summary):
     summary["bwd_lora_grad_fraction"] = (
         round(len(lora_with) / len(lora_named), 4) if lora_named else 0.0)
     summary["bwd_bwd_s"] = round(bwd_s, 2)
+    # -- kernel pass T6 producers: only on the kernel arm --------------
+    moes = [m for m in tr.modules() if type(m).__name__ == "CoreMultiHeadMoE"]
+    if moes and moes[0].expert_apply_path == "kernel":
+        import torch as _t
+
+        from extensions_built_in.diffusion_models.magi2.src.magi2_dit import (
+            _ExpertLayerFn,
+            flash_mh_moe_global_sort,
+        )
+        # counters of the real grad-enabled path (LoRA + checkpointing),
+        # captured across total.backward() alone: the recompute line --
+        # the forward ops must launch again here
+        summary["bwd_host_launches"] = bwd_stats["launches"]
+        summary["bwd_dev_syncs"] = bwd_stats["syncs"]
+        moe = moes[2]
+        src = moe.expert_source
+        # grader-owned ladder shape (SEED=42): any token count valid for
+        # the router; the cross-arm grad bars are recorded, not gated
+        S_l = 560
+        # stage and address on the tensor's own resolved device: the
+        # staging dict keys str(device), and torch.device("cuda") vs the
+        # tensor-normalized "cuda:0" are different tags (production keys
+        # everything off x_heads.device; mirror that here)
+        devx = _t.randn(1, device=device).device
+        g = _t.Generator(device=devx).manual_seed(42)
+        xh = (_t.randn(S_l, moe.num_heads, moe.d_head, generator=g,
+                       device=devx) * 0.3).to(_t.bfloat16)
+        with _t.no_grad():
+            tp, ti = moe._route(xh)
+        gi, pr, offs = flash_mh_moe_global_sort(
+            topk_probs=tp, topk_indices=ti, num_experts=moe.num_experts)
+        gy = _t.randn(S_l, moe.num_heads, moe.d_head, generator=g,
+                      device=devx)
+
+        def _ladder(path):
+            moe.expert_apply_path = path
+            counts = offs[1:] - offs[:-1]
+            act = counts.nonzero().flatten().tolist()
+            src.prefetch_layer(moe.expert_prefix, act, devx, hold=True)
+            xk = xh.clone().requires_grad_(True)
+            pk = pr.clone().float().detach().requires_grad_(True)
+            y = _ExpertLayerFn.apply(moe, xk, gi, pk, offs, ti)
+            gx, gp = _t.autograd.grad(y, (xk, pk), gy)
+            return gx.detach(), gp.detach()
+
+        try:
+            gx_k, gp_k = _ladder("kernel")
+            gx_l, gp_l = _ladder("loop")
+        finally:
+            moe.expert_apply_path = "kernel"
+        summary["bwd_grad_x_max_abs_diff"] = round(
+            (gx_k.float() - gx_l.float()).abs().max().item(), 6)
+        summary["bwd_grad_p_max_abs_diff"] = round(
+            (gp_k - gp_l).abs().max().item(), 6)
+        # bwd_grad_p_equal: 1 when the prob grads sit inside 5% of the
+        # loop arm's max magnitude (recorded metric, cross-arm bar)
+        summary["bwd_grad_p_equal"] = int(
+            (gp_k - gp_l).abs().max().item()
+            <= 0.05 * max(gp_l.abs().max().item(), 1e-9))
+        # the tier tensors are module storage (Parameters or plain attrs):
+        # scan the authoritative list, not named_parameters (which can miss
+        # plain attrs and would then vacuously pass)
+        bad = []
+        for m2 in moes:
+            for t in list(m2._expert_storage_tensors()) + [
+                    getattr(m2, f"{b}_scale") for b in
+                    ("W_gate", "W_up", "W_down")]:
+                if isinstance(t, _t.Tensor) and t.grad is not None:
+                    bad.append(getattr(m2, "expert_prefix", "?"))
+        summary["bwd_weight_grad_count"] = len(bad)
+        if bad:
+            summary["issues"].append(
+                f"T6: {len(bad)} expert weight tensors carry .grad "
+                f"(e.g. {bad[:3]})")
+        # reentrancy: the graded forward op twice on identical inputs is
+        # byte-identical and leaves caller inputs untouched. Direct-call
+        # probe: the layer's rows must be staged for it (the table never
+        # fetches; production staging lives in CoreMultiHeadMoE.forward).
+        with _t.no_grad():
+            counts2 = offs[1:] - offs[:-1]
+            src.prefetch_layer(moe.expert_prefix,
+                               counts2.nonzero().flatten().tolist(),
+                               devx, hold=True)
+            y1 = moe._expert_apply_kernel(xh, gi, pr.float(), offs, ti)
+            xh2, gi2, pr2, ti2 = (xh.clone(), gi.clone(), pr.clone(),
+                                  ti.clone())
+            y2 = moe._expert_apply_kernel(xh2, gi2, pr2, offs, ti2)
+            src.release_layer(moe.expert_prefix)
+        summary["kernel_reentrant"] = int(
+            _t.equal(y1, y2) and _t.equal(xh, xh2) and _t.equal(gi, gi2)
+            and _t.equal(pr, pr2) and _t.equal(ti, ti2))
+        if not summary["kernel_reentrant"]:
+            summary["issues"].append(
+                "T6: kernel forward not reentrant (byte compare failed or "
+                "caller inputs mutated)")
     # negative-shape guard: a grad on any base param is an issue, never a
     # warning (silent pass on a wrong census is the failure mode)
     if base_with_grad:
@@ -1429,7 +1537,8 @@ def _parse(paths: RunPaths, params):
               "fwd_host_launches", "fwd_dev_syncs", "fwd_prep_host_ops",
               "kernel_reentrant",
               "bwd_grad_x_max_abs_diff", "bwd_grad_p_equal",
-              "bwd_weight_grad_count",
+              "bwd_weight_grad_count", "bwd_host_launches",
+              "bwd_dev_syncs", "bwd_grad_p_max_abs_diff",
               "fwd_kernel_active_rows", "fwd_kernel_pull_gib",
               "steps_done", "loss_first", "loss_last", "step_s_mean"):
         out[k] = data.get(k)
