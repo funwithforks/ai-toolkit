@@ -196,6 +196,8 @@ _METRICS = {
     "loss_first": "first logged step loss on step-run arms",
     "loss_last": "last logged step loss on step-run arms",
     "step_s_mean": "mean seconds/step on step-run arms (progress line)",
+    "loss_steps": "ordered per-step losses (first 8, deduped pairs)",
+    "step_s_list": "ordered per-step seconds (first 8, deduped pairs)",
     "fwd_kernel_active_rows": "active expert rows staged via the engine "
                               "tables across the forwards (kernel-arm pull "
                               "accounting, old OQ-3 resolution)",
@@ -1598,7 +1600,8 @@ def _parse(paths: RunPaths, params):
               "bwd_weight_grad_count", "bwd_host_launches",
               "bwd_dev_syncs", "bwd_grad_p_max_abs_diff",
               "fwd_kernel_active_rows", "fwd_kernel_pull_gib",
-              "steps_done", "loss_first", "loss_last", "step_s_mean"):
+              "steps_done", "loss_first", "loss_last", "step_s_mean",
+              "loss_steps", "step_s_list"):
         out[k] = data.get(k)
     lat_dt = data.get("latent_dtypes") or []
     out["latent_fp16"] = data.get("videos_cached") if lat_dt == ["torch.float16"] else 0
@@ -1644,7 +1647,8 @@ def _step_progress(paths, out):
     rate_first = re.compile(
         r"([0-9][0-9.]*)s/it[^\n]*?loss[:= ]+([0-9][0-9.eE+-]*)")
     solo_loss = re.compile(r"loss[:= ]+([0-9][0-9.]*)")
-    losses, rates, seen = [], [], set()
+    losses, rates, paired = [], [], []
+    seen = set()
     try:
         with open(paths.stderr, errors="replace") as f:
             for ln in f:
@@ -1654,18 +1658,23 @@ def _step_progress(paths, out):
                     if key not in seen:
                         seen.add(key)
                         rates.append(float(m.group(1)))
-                        losses.append(float(m.group(2)))
+                        paired.append(float(m.group(2)))
                     continue
                 m = solo_loss.search(ln)
                 if m:
                     losses.append(float(m.group(1)))
     except FileNotFoundError:
         return
-    if losses:
-        out["loss_first"] = losses[0]
-        out["loss_last"] = losses[-1]
+    trace = paired or losses
+    if trace:
+        out["loss_first"] = trace[0]
+        out["loss_last"] = trace[-1]
     if rates:
         out["step_s_mean"] = round(sum(rates) / len(rates), 2)
+    # T8 per-step traces (capped to the first 8 steps): the ordered,
+    # deduped loss/rate pairs the loss-trace comparison cites
+    out["loss_steps"] = [round(v, 4) for v in trace[:8]]
+    out["step_s_list"] = [round(v, 2) for v in rates[:8]]
 
 
 def _routing_trace(paths, out):
@@ -1724,6 +1733,14 @@ _kit = TrainerKit(
                  "(0 = shipped 512 -> 560 rows with audio+text); lets the "
                  "row-invariance line pair two token counts on one tree",
         ),
+        "bwd_smoke": Param(
+            "bool", default=False,
+            desc="enable the grader-side backward smoke (model_kwargs "
+                 "expert_backward_smoke) on step arms: attaches LoRA, "
+                 "runs one grad-enabled fwd+bwd on a real cached item, "
+                 "and produces the bwd_*/kernel_reentrant census gates "
+                 "of the kernel pass (T6/T8)",
+        ),
         "kernel_probe": Param(
             "bool", default=False,
             desc="run the kernel pass T2 grader arms (tier-address table "
@@ -1741,6 +1758,7 @@ _kit = TrainerKit(
     switches={
         "expert_apply": _MK + ".expert_kernel",
         "kernel_variant": _MK + ".expert_kernel_variant",
+        "bwd_smoke": _MK + ".expert_backward_smoke",
     },
     extra_flags=lambda params: [
         *(["ea" + params["expert_apply"]]
@@ -1748,6 +1766,7 @@ _kit = TrainerKit(
         *(["tok" + str(params["fwd_tokens"])]
           if params.get("fwd_tokens") else []),
         *(["kprobe"] if params.get("kernel_probe") else []),
+        *(["bwds"] if params.get("bwd_smoke") else []),
         *(["v" + params["kernel_variant"]]
           if params.get("kernel_variant", "default") != "default" else []),
     ],
