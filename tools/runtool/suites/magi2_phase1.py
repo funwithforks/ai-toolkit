@@ -166,6 +166,12 @@ _METRICS = {
     "fwd_oracle_max_abs_diff": "kernel-vs-_scaled_mm-nvfp4-oracle max abs "
                                "diff (recorded, not gated)",
     "fwd_kernel_ms": "grouped-kernel GPU time summed over the forward (ms)",
+    # per-op GPU-time breakdown (campaign T7, CUDA events, kernel arm)
+    "fwd_act_quant_ms": "act_quant launches, total GPU ms over the forward",
+    "fwd_gu_grouped_ms": "gate/up grouped launches, total GPU ms",
+    "fwd_down_act_quant_ms": "hidden quant launches, total GPU ms",
+    "fwd_down_grouped_ms": "down grouped launches, total GPU ms",
+    "fwd_down_reduce_ms": "reduce launches, total GPU ms",
     "fwd_host_launches": "host launches per MoE layer (row-invariance line)",
     "fwd_dev_syncs": "device syncs per MoE layer (row-invariance line)",
     "fwd_prep_host_ops": "host-side aten ops in per-layer tile prep "
@@ -680,11 +686,58 @@ def _readback_forward(paths, summary, params=None):
         cu_seqlens_q=torch.tensor([0, S], dtype=torch.int32, device=dev),
         cu_seqlens_k=torch.tensor([0, S], dtype=torch.int32, device=dev),
         max_seqlen_q=S, max_seqlen_k=S)
-    with torch.no_grad():
-        t1 = time.perf_counter()
-        out1 = tr(x, coords, mapping, vh)
-        fwd_s = time.perf_counter() - t1
-        out2 = tr(x, coords, mapping, vh)
+    # per-kernel GPU time (campaign T7): CUDA events around the five
+    # grouped ops on the graded forward -- events add no host sync; one
+    # synchronize reads them after. Only on the kernel arm.
+    kern_ms = {}
+    if getattr(tr, "_aitk_expert_path", None) == "kernel" or any(
+            getattr(m, "expert_apply_path", "loop") == "kernel"
+            for m in tr.modules() if type(m).__name__ == "CoreMultiHeadMoE"):
+        OPS = ("moe_act_quant", "moe_gu_grouped", "moe_down_act_quant",
+               "moe_down_grouped", "moe_down_reduce")
+        pairs = []
+        originals = {}
+        for name in OPS:
+            op = getattr(torch.ops.magi2, name)
+            originals[name] = op
+
+            def _mk(op=op, name=name):
+                def w(*a, **k):
+                    e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+                    e0.record()
+                    r = op(*a, **k)
+                    e1.record()
+                    pairs.append((name, e0, e1))
+                    return r
+                return w
+            setattr(torch.ops.magi2, name, _mk())
+        try:
+            with torch.no_grad():
+                t1 = time.perf_counter()
+                out1 = tr(x, coords, mapping, vh)
+                fwd_s = time.perf_counter() - t1
+                out2 = tr(x, coords, mapping, vh)
+        finally:
+            for name in OPS:
+                setattr(torch.ops.magi2, name, originals[name])
+        torch.cuda.synchronize()
+        acc = {}
+        for nm, e0, e1 in pairs:
+            acc.setdefault(nm, [0.0, 0])
+            acc[nm][0] += e0.elapsed_time(e1)
+            acc[nm][1] += 1
+        total = 0.0
+        for name in OPS:
+            tms, _n = acc.get(name, (0.0, 0))
+            kern_ms["fwd_" + name.replace("moe_", "") + "_ms"] = round(tms, 1)
+            total += tms
+        kern_ms["fwd_kernel_ms"] = round(total, 1)
+    else:
+        with torch.no_grad():
+            t1 = time.perf_counter()
+            out1 = tr(x, coords, mapping, vh)
+            fwd_s = time.perf_counter() - t1
+            out2 = tr(x, coords, mapping, vh)
     deterministic = bool(torch.equal(out1, out2))
     finite = bool(torch.isfinite(out1.float()).all())
     # snapshot the pull counters at the graded forwards: the cross-arm
@@ -795,6 +848,8 @@ def _readback_forward(paths, summary, params=None):
            "blob_oracle_mismatch": blob_bmis,
            "fwd_tokens": Sv,
            "fwd_rows": S * H * moe.topk,
+           # T7 per-kernel GPU times (CUDA events over the graded forward)
+           **kern_ms,
            # kernel pass T4 recorded diffs/counters (null off the kernel arm)
            **(_kernel_arm_checks(tr, model, x, coords, mapping, vh, dev,
                                  dit, summary)),
@@ -1534,6 +1589,9 @@ def _parse(paths: RunPaths, params):
               "fwd_tokens", "fwd_rows", "fwd_kernel_dequant_mismatches",
               "fwd_kernel_equal", "fwd_kernel_max_abs_diff",
               "fwd_oracle_max_abs_diff", "fwd_kernel_ms",
+              "fwd_act_quant_ms", "fwd_gu_grouped_ms",
+              "fwd_down_act_quant_ms", "fwd_down_grouped_ms",
+              "fwd_down_reduce_ms",
               "fwd_host_launches", "fwd_dev_syncs", "fwd_prep_host_ops",
               "kernel_reentrant",
               "bwd_grad_x_max_abs_diff", "bwd_grad_p_equal",
@@ -1579,16 +1637,24 @@ def _step_progress(paths, out):
     pins the exact step-boundary form against real records -- never a
     fabricated count."""
     import re
-    pair = re.compile(r"loss[:= ]+([0-9][0-9.]*)[^\n]*?([0-9][0-9.]*)s/it")
+    # the tqdm completed-step line carries the rate BEFORE loss
+    # ('... 208.68s/it, lr: 1.0e-04 loss: 2.082e+00]'), so the rate-first
+    # form is the producer; the loss-first form is kept for template
+    # variants. Identical lines repeat per refresh: dedupe.
+    rate_first = re.compile(
+        r"([0-9][0-9.]*)s/it[^\n]*?loss[:= ]+([0-9][0-9.eE+-]*)")
     solo_loss = re.compile(r"loss[:= ]+([0-9][0-9.]*)")
-    losses, rates = [], []
+    losses, rates, seen = [], [], set()
     try:
         with open(paths.stderr, errors="replace") as f:
             for ln in f:
-                m = pair.search(ln)
+                m = rate_first.search(ln)
                 if m:
-                    losses.append(float(m.group(1)))
-                    rates.append(float(m.group(2)))
+                    key = (m.group(1), m.group(2))
+                    if key not in seen:
+                        seen.add(key)
+                        rates.append(float(m.group(1)))
+                        losses.append(float(m.group(2)))
                     continue
                 m = solo_loss.search(ln)
                 if m:
