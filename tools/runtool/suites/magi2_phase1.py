@@ -437,7 +437,15 @@ def _kernel_arm_checks(tr, model, x, coords, mapping, vh, dev, dit, summary):
     (independent GEMM implementation over identical operands). All values
     are null off the kernel arm."""
     mk = model.model_config.model_kwargs or {}
-    if str(mk.get("expert_kernel", "loop")) != "kernel":
+    # the holder's resolved path is authoritative: the expert_kernel kwarg
+    # may be absent (the shipped default), which a raw-config re-read with
+    # its own fallback string would misclassify as off-kernel. The holder
+    # writes this attribute to every CoreMultiHeadMoE at load.
+    moes = [m for m in tr.modules() if type(m).__name__ == "CoreMultiHeadMoE"]
+    path = getattr(moes[0], "expert_apply_path", None) if moes else None
+    if path is None:
+        path = str(mk.get("expert_kernel", "kernel"))
+    if path != "kernel":
         return {}
     import random
 
