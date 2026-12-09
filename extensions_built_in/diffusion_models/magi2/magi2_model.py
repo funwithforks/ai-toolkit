@@ -719,7 +719,14 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         # load; agreement, or the shared key absent, is not ambiguous.
         def _kv(key):
             v = self.model_config.model_kwargs.get(key)
-            return None if v is None or str(v) == "" else str(v)
+            if v is None or str(v) == "":
+                return None
+            v = str(v)
+            # an implicit "default" from the shared channel (the suite
+            # switch always writes it) is the unset state; the conflict
+            # rule governs explicit choices only
+            return None if (key == "expert_kernel_variant"
+                            and v == "default") else v
 
         _v_shared = _kv("expert_kernel_variant")
         _v_gu = _kv("expert_kernel_variant_gu")
