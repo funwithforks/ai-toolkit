@@ -74,20 +74,91 @@ _CJK_PRETOKENIZER_PATTERN = _cjk_pattern()
 def magi2_save_video_function(
     self, image, count=0, max_count=0, **kwargs
 ):
-    """Video (+audio) samples save as mp4: the H3 writer pattern -- a diffusers
-    ``encode_video`` call on the {video, fps, audio, audio_sample_rate} dict.
-    ``image`` is the dict assembled by ``decode_staged_samples``; the audio
-    keys are popped when the clip has no soundtrack."""
-    try:
-        from diffusers.utils import encode_video
-    except ImportError:
-        from diffusers.pipelines.ltx2.export_utils import encode_video
+    """Video (+audio) samples save as mp4 -- the producer release's own
+    writer chain (``pipeline.py`` _save_video/_mux_audio, Apache-2.0,
+    (c) SandAI), the route plan card T5 approved: PyAV libx264 at the
+    fractional frame rate, waveform through soundfile, mux with the
+    system ffmpeg (``-c:v copy -c:a aac``, replace, remove the wav).
+    The diffusers ``encode_video`` route was tried first (owner call) and
+    rejected by evidence: its wrapper casts ``rate=int(fps)`` (12.5 -> 12,
+    video track 4% long) and its PyAV audio path faults on the installed
+    av 16.0.1 (packets from the lazily-opened aac codec carry no
+    time_base -- "Cannot rebase to zero time" / SIGFPE). ``image`` is the
+    dict assembled by ``decode_staged_samples``; the audio keys pop when
+    the clip has no soundtrack."""
+    from fractions import Fraction
+
+    import av
+    import numpy as np
+
     image["output_path"] = self.get_image_path(count, max_count)
     os.makedirs(os.path.dirname(image["output_path"]), exist_ok=True)
-    if image.get("audio", None) is None:
-        image.pop("audio", None)
-        image.pop("audio_sample_rate", None)
-    encode_video(**image)
+    frames = image["video"]
+    if torch.is_tensor(frames):
+        frames = frames.cpu().numpy()
+    else:
+        frames = np.asarray(frames)
+    fps = float(image["fps"])
+    audio = image.get("audio", None)
+    audio_sample_rate = image.get("audio_sample_rate", None)
+
+    container = av.open(image["output_path"], mode="w")
+    try:
+        stream = container.add_stream(
+            "libx264", rate=Fraction(fps).limit_denominator(1024))
+        stream.width = int(frames.shape[2])
+        stream.height = int(frames.shape[1])
+        stream.pix_fmt = "yuv420p"
+        for frame_array in frames:
+            frame = av.VideoFrame.from_ndarray(
+                np.ascontiguousarray(frame_array), format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    finally:
+        container.close()
+
+    if audio is None:
+        flush()
+        return
+
+    import subprocess
+
+    import soundfile as sf
+
+    if torch.is_tensor(audio):
+        samples = audio.detach().cpu().float().numpy()
+    else:
+        samples = np.asarray(audio, dtype=np.float32)
+    if samples.ndim != 2 or samples.shape[0] != 2:
+        raise ValueError(
+            f"magi2: expected stereo (2, samples) audio, got "
+            f"{tuple(samples.shape)}")
+    if audio_sample_rate is None:
+        raise ValueError("magi2: audio_sample_rate is required with audio")
+    rate = int(audio_sample_rate)
+    wav_path = image["output_path"] + ".wav"
+    sf.write(wav_path, samples.T, rate)  # soundfile wants (samples, 2)
+    muxed_path = image["output_path"] + ".av.mp4"
+    r = subprocess.run(
+        ["ffmpeg", "-i", image["output_path"], "-i", wav_path,
+         "-map", "0:v:0", "-map", "1:a:0",
+         "-c:v", "copy", "-c:a", "aac",
+         "-y", muxed_path, "-loglevel", "error"],
+        capture_output=True, text=True, check=False)
+    ok = r.returncode == 0
+    if ok:
+        os.replace(muxed_path, image["output_path"])
+    for leftover in (wav_path, muxed_path):
+        if os.path.exists(leftover):
+            os.remove(leftover)
+    if not ok:
+        # loud, per the producer's own failure line plus the raising rule:
+        # a sample whose audio track could not be muxed is a failed save
+        raise RuntimeError(
+            f"magi2: ffmpeg audio mux failed rc={r.returncode}: "
+            f"{r.stderr[:300]}")
     flush()
 
 
