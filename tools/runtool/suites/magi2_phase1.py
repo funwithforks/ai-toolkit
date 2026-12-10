@@ -1099,8 +1099,27 @@ def _readback_backward(paths, summary):
 
     model, datasets, _train, _phases = _model_and_datasets(
         os.path.join(paths.artifacts, "config.yaml"))
+    t_load = time.perf_counter()
     model.load_transformer()
+    load_s = time.perf_counter() - t_load
     model.noise_scheduler = model.get_train_scheduler()
+    # phase timers for the in-process step, using the same engine-side
+    # prefetch hook the forward arm counts with
+    _ph = {"fwd_s": 0.0, "pull_s": 0.0, "pull_rows": 0, "pull_bytes": 0}
+    _moe0 = next((m for m in model.model.modules()
+                  if type(m).__name__ == "CoreMultiHeadMoE"), None)
+    if _moe0 is not None and hasattr(_moe0.expert_source, "prefetch_layer"):
+        _src0 = _moe0.expert_source
+        _orig_pf = _src0.prefetch_layer
+
+        def _counted_pf(prefix, rows, device, **kw):
+            _ph["pull_rows"] += len(rows)
+            _ph["pull_bytes"] += len(rows) * (540 * 1024 + 36)
+            _t = time.perf_counter()
+            r = _orig_pf(prefix, rows, device, **kw)
+            _ph["pull_s"] += time.perf_counter() - _t
+            return r
+        _src0.prefetch_layer = _counted_pf
     device = model.device_torch
     dtype = get_torch_dtype(train.get("dtype", "bf16"))
     tr = model.model
@@ -1186,6 +1205,7 @@ def _readback_backward(paths, summary):
     # which sets is_active; outside it the LoRA forwards short-circuit to
     # org_forward and the graph never forms
     with network:
+        _t_fwd = time.perf_counter()
         pred = model.get_noise_prediction(
             latent_model_input=x_t,
             timestep=timesteps,
@@ -1207,6 +1227,7 @@ def _readback_backward(paths, summary):
         else:
             total = loss_img
 
+        _ph["fwd_s"] = time.perf_counter() - _t_fwd
         finite = bool(torch.isfinite(loss_img).item()) and bool(
             torch.isfinite(total).item())
         if not finite:
@@ -1238,6 +1259,14 @@ def _readback_backward(paths, summary):
     summary["bwd_lora_grad_fraction"] = (
         round(len(lora_with) / len(lora_named), 4) if lora_named else 0.0)
     summary["bwd_bwd_s"] = round(bwd_s, 2)
+    # step phase decomposition from the timers above: transformer load, the
+    # grad forward (containing this step's expert pulls), the pull work inside
+    # it, and the backward
+    summary["fwd_load_s"] = round(load_s, 1)
+    summary["fwd_s"] = round(_ph["fwd_s"], 2)
+    summary["fwd_pull_s"] = round(_ph["pull_s"], 2)
+    summary["fwd_pulls"] = _ph["pull_rows"]
+    summary["fwd_pull_gib"] = round(_ph["pull_bytes"] / 2**30, 2)
     # -- kernel pass T6 producers: only on the kernel arm --------------
     moes = [m for m in tr.modules() if type(m).__name__ == "CoreMultiHeadMoE"]
     if moes and moes[0].expert_apply_path == "kernel":
