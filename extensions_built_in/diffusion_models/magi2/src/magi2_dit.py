@@ -1334,9 +1334,14 @@ class _ExpertLayerFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, moe, x_heads, gather_ids, probs, expert_offsets,
                 topk_indices):
+        # the operand copies exist for THIS node's backward; with no
+        # grad-bearing input there is no backward and no consumer, so the
+        # sampling pass never pays expert-width retention (~2x T*NE fp32)
+        retain = torch.is_grad_enabled() and any(ctx.needs_input_grad[1:5])
         y, operands = moe._expert_apply(x_heads, gather_ids, probs,
                                         expert_offsets,
-                                        topk_indices=topk_indices)
+                                        topk_indices=topk_indices,
+                                        retain=retain)
         ctx.moe = moe
         # same width on every pass: the checkpoint compares saved-tensor
         # metadata elementwise between the forward and its recompute
@@ -1665,6 +1670,7 @@ class CoreMultiHeadMoE(nn.Module):
         probs: torch.Tensor,
         expert_offsets: torch.Tensor,
         topk_indices: torch.Tensor = None,
+        retain: bool = True,
     ) -> tuple:
         """Interim loop's producer algorithm over the packed rows this
         module owns (spec section 2b.8): per active row a TRANSIENT row
@@ -1690,7 +1696,8 @@ class CoreMultiHeadMoE(nn.Module):
             # the kernel arm never serves from this loop (ruling B.2); it
             # dispatches to its own implementation below
             operands = self._expert_apply_kernel(
-                x_heads, gather_ids, probs, expert_offsets, topk_indices)
+                x_heads, gather_ids, probs, expert_offsets, topk_indices,
+                retain=retain)
             return operands[0], operands[1]
         E, DH = self.num_experts, self.d_head
         S = x_heads.size(0)
@@ -1736,13 +1743,20 @@ class CoreMultiHeadMoE(nn.Module):
         data[key] = bytes(bm)
 
     def _expert_apply_kernel(self, x_heads, gather_ids, probs,
-                             expert_offsets, topk_indices):
+                             expert_offsets, topk_indices,
+                             retain: bool = True):
         """Grouped nvfp4 expert path (kernel pass T4/T5): activation quant +
         one grouped gate/up launch, hidden-operand quant + one grouped down
         launch, and a fixed-slot-order device-side reduction. The Python
         per-row loop never runs on this arm (ruling B.1/B.2): the loop stays
         reachable only as the campaign's loop/legacy arms. Any kernel
-        failure raises; there is no fallback."""
+        failure raises; there is no fallback.
+
+        ``retain`` gates the backward's operand copies (pre-activations and
+        the un-weighted down rows, ~2x T*NE fp32 + T*DH fp32). The
+        autograd node passes False when nothing needs a grad -- a sampling
+        pass has no consumer for expert-width retention; the node and the
+        grader-side arms take the True path and keep their bytes."""
         from .magi2_moe_kernels import _check_err
         DH = self.d_head
         HE = self.flatten_num_experts
@@ -1765,10 +1779,16 @@ class CoreMultiHeadMoE(nn.Module):
         a_s = torch.empty(T, DH // 16, dtype=torch.uint8, device=device)
         hidden = torch.empty(T, NE, dtype=torch.bfloat16, device=device)
         # the backward consumes these; keeping them is what lets it skip
-        # running the forward a second time
-        gate_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
-        up_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
-        out_rows = torch.empty(T, DH, dtype=torch.float32, device=device)
+        # running the forward a second time. With no grad-bearing input the
+        # node passes retain=False and the ops skip the writes (the ops
+        # accept the pair as None, rows_out too -- slot_out still carries
+        # the reduce)
+        if retain:
+            gate_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
+            up_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
+            out_rows = torch.empty(T, DH, dtype=torch.float32, device=device)
+        else:
+            gate_pre = up_pre = out_rows = None
         err = torch.zeros(1, dtype=torch.int32, device=device)
         variant_gu = getattr(self, "expert_kernel_variant_gu",
                              getattr(self, "expert_kernel_variant",

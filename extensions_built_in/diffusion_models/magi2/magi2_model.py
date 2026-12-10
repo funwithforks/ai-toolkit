@@ -27,15 +27,22 @@ something else.
 """
 
 import os
+import time
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
 
+from toolkit.basic import flush
 from toolkit.models.base_model import BaseModel
 from toolkit.models.phased_load import PhasedLoadMixin
+from toolkit.samplers.custom_flowunipc_sampler import (
+    FlowUniPCMultistepScheduler,
+)
 
 from .src import packing
 from .src.magi2_caption import normalize_prompt
+from .src.magi2_sampler import Magi2PreviewSampler
 
 if TYPE_CHECKING:
     from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
@@ -64,6 +71,32 @@ def _cjk_pattern() -> str:
 _CJK_PRETOKENIZER_PATTERN = _cjk_pattern()
 
 
+def magi2_save_video_function(
+    self, image, count=0, max_count=0, **kwargs
+):
+    """Video (+audio) samples save as mp4: the H3 writer pattern -- a diffusers
+    ``encode_video`` call on the {video, fps, audio, audio_sample_rate} dict.
+    ``image`` is the dict assembled by ``decode_staged_samples``; the audio
+    keys are popped when the clip has no soundtrack."""
+    try:
+        from diffusers.utils import encode_video
+    except ImportError:
+        from diffusers.pipelines.ltx2.export_utils import encode_video
+    image["output_path"] = self.get_image_path(count, max_count)
+    os.makedirs(os.path.dirname(image["output_path"]), exist_ok=True)
+    if image.get("audio", None) is None:
+        image.pop("audio", None)
+        image.pop("audio_sample_rate", None)
+    encode_video(**image)
+    flush()
+
+
+def blank_log_image_function(self, *args, **kwargs):
+    # wandb logging of mp4s with audio is not wired (same no-op as the H3
+    # family); the file on disk is the record
+    return
+
+
 class Magi2Model(PhasedLoadMixin, BaseModel):
     arch = "magi2"
     display_name = "MAGI-2"
@@ -71,6 +104,16 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
     vae_id = "wan_2.2_vae"
     # audio side: Stable Audio Open, loaded in its own phase-1 pass
     audio_vae_id = "stable_audio_open"
+    # the shipped preview release samples (and trained) on a shift-7 flow
+    # schedule (configs/magi2_preview.json evaluation_config.shift; the
+    # pydantic 5.0 default is overridden there). Seeds both the train
+    # scheduler and -- as the model_kwargs ``sample_shift`` override -- the
+    # sample schedule. Training-side distribution selection stays on the
+    # config ``timestep_type`` channel; this value only rides the scheduler.
+    sigma_shift = 7.0
+    # staged sampling: denoise with the transformer alone, decode with one
+    # vae at a time (docs/guide/phased-loading--staged-sampling.md)
+    staged_sampling = True
 
     def __init__(
         self,
@@ -101,6 +144,14 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
     def get_frame_count_snapper(self):
         # auto_frame_count: snap dataset clips down to the VAE's 4n+1 grid
         return packing.align_num_frames_down
+
+    def get_model_has_grad(self):
+        # base weights are frozen (trainable grads live on the LoRA network);
+        # the H3 answer for the device-state record
+        return False
+
+    def get_te_has_grad(self):
+        return False
 
     # -- audio side ----------------------------------------------------------
 
@@ -171,6 +222,44 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             for r in rows_list
         ]
         return torch.stack(padded).to(self.device_torch)
+
+    def decode_audio_latents(self, rows: torch.Tensor) -> torch.Tensor:
+        """DiT audio rows (B, L, 64) fp32 -> real-time stereo waveform
+        (B, 2, L*1764) fp32 at 44.1 kHz.
+
+        The member decode (``StableAudioOpenVAE.decode``) is the exact
+        inverse of the class ``encode``, which consumes the 512/441-
+        stretched waveform -- so it lands on ``L*2048`` samples in the
+        STRETCHED time domain and the consumer MUST undo the stretch:
+        Fourier resample by 441/512 (same scipy kernel family as the
+        encode side) to ``L*1764`` samples = L/25 s at the 25-rows/s
+        nominal rate. Omitting it plays decoded audio 16% fast (caught by
+        owner listen 2026-12-02; ``plans/magi2-phase12.md`` T2 card).
+        The audio vae must be resident -- ``decode_staged_samples`` owns
+        the one-at-a-time load/free."""
+        if self.audio_vae is None:
+            raise RuntimeError(
+                "magi2: decode_audio_latents needs the audio vae resident; "
+                "the staged decode phase owns its load and release")
+        import numpy as np
+        from scipy.signal import resample
+
+        latents = rows.to(self.audio_vae.device, torch.float32)
+        if latents.dim() != 3 or latents.shape[-1] != packing.AUDIO_LATENT_CHANNELS:
+            raise ValueError(
+                f"magi2: expected audio rows (B, L, "
+                f"{packing.AUDIO_LATENT_CHANNELS}), got {tuple(latents.shape)}")
+        wave = self.audio_vae.decode(latents.transpose(1, 2))  # (B, 2, L*2048)
+        target = round(wave.shape[-1] * 441 / 512)
+        if target != wave.shape[-1]:
+            wave = torch.from_numpy(
+                np.asarray(resample(wave.cpu().numpy(), target, axis=-1))
+            ).float()
+        return wave
+
+    @property
+    def audio_sample_rate(self) -> int:
+        return packing.AUDIO_SAMPLE_RATE
 
     # -- text encoder (phase 2) ----------------------------------------------
 
@@ -898,22 +987,155 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
     def get_train_scheduler(cls):
         # flow matching (x_t = (1-sigma)x0 + sigma*noise); the training-side
         # sigma sampling follows config timestep_type in the train loop, the
-        # inference-side schedule arrives with the sampler card.
+        # inference-side schedule arrives with the sampler. The shift value
+        # (configs/magi2_preview.json, shipped 7.0) rides the scheduler
+        # object so a config 'shift'-family timestep_type consumes it; the
+        # sample schedule reads the same value (model_kwargs ``sample_shift``
+        # override).
         from toolkit.samplers.custom_flowmatch_sampler import (
             CustomFlowMatchEulerDiscreteScheduler,
         )
 
-        return CustomFlowMatchEulerDiscreteScheduler()
+        return CustomFlowMatchEulerDiscreteScheduler(shift=cls.sigma_shift)
 
     def _build_pipeline(self):
         return Magi2Pipeline(self)
 
+    def get_generation_pipeline(self):
+        return self.pipeline if self.pipeline is not None else Magi2Pipeline(self)
+
+    @staticmethod
+    def _embed_rows(embeds) -> torch.Tensor:
+        """AdvancedPromptEmbeds -> the [St, 5120] rows of its single prompt
+        (zero-length rows are the true unconditional)."""
+        te = getattr(embeds, "text_embeds", embeds)
+        rows = te[0] if isinstance(te, (list, tuple)) else te
+        if not isinstance(rows, torch.Tensor) or rows.dim() != 2:
+            raise ValueError(
+                f"magi2: expected prompt embed rows [St, 5120], got "
+                f"{type(rows).__name__}")
+        return rows
+
+    def generate_single_image(
+        self,
+        pipeline,
+        gen_config,
+        conditional_embeds,
+        unconditional_embeds,
+        generator,
+        extra,
+    ):
+        """Staged sample round: run the joint video+audio denoise and return
+        the latents payload dict (pixels/waveforms arrive later, in
+        ``decode_staged_samples``, one vae at a time). Text-to-(video+audio)
+        only; any control conditioning raises -- staged models must own the
+        conditioning they serve."""
+        for attr in ("ctrl_img", "ctrl_latent", "ctrl_video", "ctrl_mask",
+                     "ctrl_depth", "ctrl_line", "ctrl_pose"):
+            if getattr(gen_config, attr, None) is not None:
+                raise NotImplementedError(
+                    f"magi2: staged samples are text-to-video(+audio) only; "
+                    f"{attr} conditioning is not implemented")
+
+        sc = self.get_bucket_divisibility()
+        gen_config.width = max(sc, int(gen_config.width // sc * sc))
+        gen_config.height = max(sc, int(gen_config.height // sc * sc))
+
+        is_video = int(gen_config.num_frames or 1) > 1
+        if is_video:
+            gen_config.num_frames = packing.align_num_frames_down(
+                int(gen_config.num_frames))
+            gen_config.fps = packing.VIDEO_FPS
+            gen_config.save_image = partial(magi2_save_video_function, gen_config)
+            gen_config.log_image = partial(blank_log_image_function, gen_config)
+            gen_config.output_ext = "mp4"
+
+        with_audio = bool(self.model_config.model_kwargs.get("sample_audio", True)) \
+            and is_video
+
+        return pipeline(
+            conditional_embeds=conditional_embeds,
+            unconditional_embeds=unconditional_embeds,
+            height=gen_config.height,
+            width=gen_config.width,
+            num_frames=int(gen_config.num_frames),
+            num_inference_steps=gen_config.num_inference_steps,
+            guidance_scale=gen_config.guidance_scale,
+            latents=gen_config.latents,
+            generator=generator,
+            with_audio=with_audio,
+            decode=False,
+        )
+
+    def decode_staged_samples(self, staged_samples):
+        """Staged decode phase, one vae at a time (the H3 shape): the video
+        vae arrives through the registry, decodes every payload, and is
+        freed before the audio vae arrives; both are gone before the mp4s
+        are assembled and written. Frees go through MemoryManager; each
+        load prints its reason."""
+        from PIL import Image
+
+        from toolkit.memory_management import MemoryManager
+
+        own_video = self.vae is None
+        if own_video:
+            self.print_and_status_update(
+                "magi2: loading video VAE to decode staged samples")
+            self.load_vae()
+        frames = []
+        for _gc, _i, payload in staged_samples:
+            video = self.vae.decode_latents(payload["video_latents"])
+            video = ((video.float().clamp(-1, 1) + 1.0) * 127.5).round().to(
+                torch.uint8)
+            frames.append(video[0].permute(1, 2, 3, 0).cpu())  # (F, H, W, C)
+        if own_video:
+            MemoryManager.free(self.vae)
+            self.vae = None
+            MemoryManager.release_cached_memory()
+            flush()
+
+        waves = [None] * len(staged_samples)
+        if any(p.get("with_audio") and p.get("audio_latents") is not None
+               for _gc, _i, p in staged_samples):
+            own_audio = self.audio_vae is None
+            if own_audio:
+                self.print_and_status_update(
+                    "magi2: loading audio VAE to decode staged samples")
+                self.load_audio_vae()
+            for j, (_gc, _i, payload) in enumerate(staged_samples):
+                if payload.get("with_audio") and payload["audio_latents"] is not None:
+                    # decode_audio_latents returns (B, 2, samples); the writer
+                    # wants the per-item stereo pair (2, samples)
+                    waves[j] = self.decode_audio_latents(
+                        payload["audio_latents"].float())[0].cpu()
+            if own_audio:
+                self.release_audio_vae()
+
+        for j, (gen_config, idx, payload) in enumerate(staged_samples):
+            if not payload["is_video"]:
+                img = Image.fromarray(frames[j][0].numpy())
+            else:
+                img = {
+                    "video": frames[j],
+                    "fps": packing.VIDEO_FPS,
+                    "audio": waves[j],
+                    "audio_sample_rate": packing.AUDIO_SAMPLE_RATE,
+                    "output_path": None,
+                }
+            gen_config.save_image_atomic(img, idx)
+            gen_config.log_image(img, idx)
+            self._after_sample_image(idx, len(staged_samples))
+            flush()
+
 
 class Magi2Pipeline:
-    """Lightweight pipeline; receives the Magi2Model (BaseModel subclass)
-    and reuses its vae/transformer/device bookkeeping, H3-style. Sampling is
-    the steps-0 card (T4/T5): reaching it before the sampler and the expert
-    kernel exist fails loud instead of producing silence."""
+    """Sample pipeline: initial-latent draws (producer order: video then
+    audio -- the audio stream is a generated modality riding the packed
+    sequence, ``inference_engine.py:483-503``), the shared shift schedule
+    on two ``FlowUniPCMultistepScheduler`` instances, and the joint
+    denoise through ``Magi2PreviewSampler``. The latents stay fp32 the
+    whole loop; the DiT keeps its shipped precision mix, exactly as in
+    the training forward."""
 
     def __init__(self, model):
         self.model = model
@@ -928,7 +1150,129 @@ class Magi2Pipeline:
     def set_progress_bar_config(self, **kwargs):
         pass
 
-    def __call__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "magi2: sampling lands with the steps-0 cards (T4/T5); the "
-            "pipeline exists for the phased-load wiring only")
+    @torch.no_grad()
+    def __call__(
+        self,
+        conditional_embeds,
+        unconditional_embeds,
+        height,
+        width,
+        num_frames,
+        num_inference_steps,
+        guidance_scale,
+        latents=None,
+        generator=None,
+        with_audio=True,
+        decode=False,
+    ):
+        model = self.model
+        if decode:
+            raise NotImplementedError(
+                "magi2: sampling is staged (staged_sampling=True) - decode "
+                "runs in decode_staged_samples with one vae at a time")
+        tr = model.model
+        if tr is None:
+            raise RuntimeError(
+                "magi2: the pipeline needs the phase-3 transformer resident")
+        if tr.device == torch.device("cpu"):
+            # load-forcing branch, printed reason (load-gate rule)
+            model.print_and_status_update(
+                "magi2: moving transformer to GPU for sampling")
+            tr.to(model.device_torch)
+        if not num_inference_steps or int(num_inference_steps) < 1:
+            raise ValueError(
+                "magi2: sample steps must be a positive count "
+                "(shipped preview value: 100)")
+
+        from diffusers.utils.torch_utils import randn_tensor
+
+        dev = model.device_torch
+        mkw = model.model_config.model_kwargs
+        # shipped values: shift 7.0 (class attr), video CFG from the sample
+        # config, audio CFG 7.0 (model_kwargs override)
+        shift = float(mkw.get("sample_shift", model.sigma_shift))
+        video_scale = float(guidance_scale)
+        audio_scale = float(mkw.get("audio_guidance_scale", 7.0))
+
+        sc = packing.LATENT_SPATIAL
+        h_lat, w_lat = int(height) // sc, int(width) // sc
+        frames = packing.align_num_frames_down(int(num_frames))
+        T = 1 + (frames - 1) // packing.LATENT_TEMPORAL
+        is_video = int(num_frames) > 1
+
+        if latents is not None:
+            video = latents.to(dev, torch.float32)
+        else:
+            # producer draw order (inference_engine.py:483-503): video
+            # first, then the audio rows advance the RNG
+            video = randn_tensor(
+                (1, packing.LATENT_CHANNELS, T, h_lat, w_lat),
+                generator=generator, device=dev, dtype=torch.float32)
+        audio = None
+        if with_audio and is_video:
+            L = packing.audio_row_count(frames)
+            audio = randn_tensor(
+                (1, L, packing.AUDIO_LATENT_CHANNELS),
+                generator=generator, device=dev, dtype=torch.float32)
+
+        txt_cond = model._embed_rows(conditional_embeds)
+        txt_uncond = model._embed_rows(unconditional_embeds)
+        text_ch = tr.post_adapter.config.text_in_channels
+        for name, rows in (("cond", txt_cond), ("uncond", txt_uncond)):
+            if rows.shape[-1] != text_ch and rows.shape[0] > 0:
+                raise ValueError(
+                    f"magi2: {name} text rows [St, {text_ch}] expected, "
+                    f"got {tuple(rows.shape)}")
+
+        video_scheduler = FlowUniPCMultistepScheduler()
+        audio_scheduler = FlowUniPCMultistepScheduler()
+        video_scheduler.set_timesteps(int(num_inference_steps), device=dev,
+                                      shift=shift)
+        audio_scheduler.set_timesteps(int(num_inference_steps), device=dev,
+                                      shift=shift)
+        t_list = video_scheduler.timesteps
+
+        sampler = Magi2PreviewSampler(tr, packing, packing.TIME_CHANNEL_DIM)
+        total = len(t_list)
+        last = [time.perf_counter()]
+
+        def _cb(step_idx, _n):
+            now = time.perf_counter()
+            mem = torch.cuda.memory_allocated() / 2**30
+            peak = torch.cuda.max_memory_allocated() / 2**30
+            print(f"magi2 sample step {step_idx + 1}/{total} "
+                  f"t={int(t_list[step_idx])} last_s={now - last[0]:.2f} "
+                  f"dev_alloc_gib={mem:.2f} dev_peak_gib={peak:.2f}")
+            last[0] = now
+
+        sampler.step_callback = _cb
+        print(f"magi2 sample start steps={total} shift={shift:.2f} "
+              f"video_cfg={video_scale:.2f} "
+              f"audio_cfg={audio_scale if audio is not None else 0.0:.2f} "
+              f"size={int(height)}x{int(width)} frames={frames}")
+        t0 = time.perf_counter()
+        video, audio = sampler.sample(
+            video, audio, txt_cond, txt_uncond,
+            video_scale, audio_scale,
+            video_scheduler, audio_scheduler, t_list,
+        )
+        v_finite = bool(torch.isfinite(video).all())
+        a_finite = True if audio is None else bool(torch.isfinite(audio).all())
+        print(f"magi2 sample done steps={total} "
+              f"video={tuple(video.shape)} video_finite={int(v_finite)} "
+              f"v_std={float(video.std()):.4f} "
+              f"audio={'' if audio is None else tuple(audio.shape)} "
+              f"audio_finite={int(a_finite)} "
+              + (f"a_std={float(audio.std()):.4f} " if audio is not None else "")
+              + f"total_s={time.perf_counter() - t0:.1f}")
+        if not v_finite or not a_finite:
+            raise RuntimeError(
+                "magi2: denoise produced non-finite latents (aborted before "
+                "decode)")
+
+        return {
+            "video_latents": video,
+            "audio_latents": audio,
+            "is_video": is_video,
+            "with_audio": bool(with_audio and is_video and audio is not None),
+        }
