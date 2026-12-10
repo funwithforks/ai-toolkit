@@ -1321,10 +1321,10 @@ def _readback_backward(paths, summary):
             src.prefetch_layer(moe.expert_prefix,
                                counts2.nonzero().flatten().tolist(),
                                devx, hold=True)
-            y1 = moe._expert_apply_kernel(xh, gi, pr.float(), offs, ti)
+            y1 = moe._expert_apply_kernel(xh, gi, pr.float(), offs, ti)[0]
             xh2, gi2, pr2, ti2 = (xh.clone(), gi.clone(), pr.clone(),
                                   ti.clone())
-            y2 = moe._expert_apply_kernel(xh2, gi2, pr2, offs, ti2)
+            y2 = moe._expert_apply_kernel(xh2, gi2, pr2, offs, ti2)[0]
             src.release_layer(moe.expert_prefix)
         summary["kernel_reentrant"] = int(
             _t.equal(y1, y2) and _t.equal(xh, xh2) and _t.equal(gi, gi2)

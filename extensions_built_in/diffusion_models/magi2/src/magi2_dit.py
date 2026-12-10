@@ -1334,10 +1334,14 @@ class _ExpertLayerFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, moe, x_heads, gather_ids, probs, expert_offsets,
                 topk_indices):
-        y = moe._expert_apply(x_heads, gather_ids, probs, expert_offsets,
-                              topk_indices=topk_indices)
+        y, operands = moe._expert_apply(x_heads, gather_ids, probs,
+                                        expert_offsets,
+                                        topk_indices=topk_indices)
         ctx.moe = moe
-        ctx.save_for_backward(x_heads, gather_ids, probs, expert_offsets)
+        # same width on every pass: the checkpoint compares saved-tensor
+        # metadata elementwise between the forward and its recompute
+        ctx.save_for_backward(x_heads, gather_ids, probs, expert_offsets,
+                              *operands)
         # hse router ids, not a grad-bearing tensor: the kernel backward's
         # slot addressing needs them (topk_indices is an input, but its
         # grad is never taken -- int64 ids)
@@ -1347,7 +1351,8 @@ class _ExpertLayerFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gy):
         moe = ctx.moe
-        x_heads, gather_ids, probs, expert_offsets = ctx.saved_tensors
+        (x_heads, gather_ids, probs, expert_offsets, gate_pre, up_pre,
+         out_rows) = ctx.saved_tensors
         topk_indices = ctx.topk_indices
         if moe.expert_apply_path == "kernel":
             # dgrad through the same grouped custom ops, recomputing the
@@ -1356,7 +1361,7 @@ class _ExpertLayerFn(torch.autograd.Function):
             # the call
             grad_x, grad_p = moe._expert_backward_kernel(
                 x_heads, gather_ids, probs, expert_offsets, topk_indices,
-                gy)
+                gy, gate_pre, up_pre, out_rows)
             src = getattr(moe, "expert_source", None)
             if (getattr(moe, "experts_detached", False)
                     and src is not None
@@ -1660,7 +1665,7 @@ class CoreMultiHeadMoE(nn.Module):
         probs: torch.Tensor,
         expert_offsets: torch.Tensor,
         topk_indices: torch.Tensor = None,
-    ) -> torch.Tensor:
+    ) -> tuple:
         """Interim loop's producer algorithm over the packed rows this
         module owns (spec section 2b.8): per active row a TRANSIENT row
         dequant (freed after the group), fp32 gate/up GEMMs, swiglu7 in
@@ -1684,8 +1689,9 @@ class CoreMultiHeadMoE(nn.Module):
         if self.expert_apply_path == "kernel":
             # the kernel arm never serves from this loop (ruling B.2); it
             # dispatches to its own implementation below
-            return self._expert_apply_kernel(x_heads, gather_ids, probs,
-                                             expert_offsets, topk_indices)
+            operands = self._expert_apply_kernel(
+                x_heads, gather_ids, probs, expert_offsets, topk_indices)
+            return operands[0], operands[1]
         E, DH = self.num_experts, self.d_head
         S = x_heads.size(0)
         device = x_heads.device
@@ -1705,7 +1711,9 @@ class CoreMultiHeadMoE(nn.Module):
             x = x_heads[tok, head_id, :].float()
             y_e = self._expert_row_math(x, wb, p)
             y[:, head_id, :].index_add_(0, tok, y_e)
-        return y.to(x_heads.dtype)
+        # the loop branch recomputes its own row math in backward and keeps
+        # nothing on the node
+        return y.to(x_heads.dtype), (None, None, None)
 
     def _record_route_bitmap(self, offs, active):
         """Per-step routing census bitmap (one per layer per traced call);
@@ -1756,6 +1764,11 @@ class CoreMultiHeadMoE(nn.Module):
         q = torch.empty(T, DH // 2, dtype=torch.uint8, device=device)
         a_s = torch.empty(T, DH // 16, dtype=torch.uint8, device=device)
         hidden = torch.empty(T, NE, dtype=torch.bfloat16, device=device)
+        # the backward consumes these; keeping them is what lets it skip
+        # running the forward a second time
+        gate_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
+        up_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
+        out_rows = torch.empty(T, DH, dtype=torch.float32, device=device)
         err = torch.zeros(1, dtype=torch.int32, device=device)
         variant_gu = getattr(self, "expert_kernel_variant_gu",
                              getattr(self, "expert_kernel_variant",
@@ -1768,7 +1781,8 @@ class CoreMultiHeadMoE(nn.Module):
                                       q, a_s, variant_gu)
         torch.ops.magi2.moe_gu_grouped(q, a_s, expert_offsets, table,
                                        rowmap, hidden, err, variant_gu,
-                                       len(active))
+                                       len(active), gate_pre=gate_pre,
+                                       up_pre=up_pre)
         qh = torch.empty(T, NE // 2, dtype=torch.uint8, device=device)
         h_s = torch.empty(T, NE // 16, dtype=torch.uint8, device=device)
         torch.ops.magi2.moe_down_act_quant(hidden, qh, h_s, variant_down)
@@ -1777,26 +1791,29 @@ class CoreMultiHeadMoE(nn.Module):
         torch.ops.magi2.moe_down_grouped(qh, h_s, expert_offsets, table,
                                          rowmap, probs.float(), gather_ids,
                                          topk_indices, slot_out, err,
-                                         variant_down, len(active))
+                                         variant_down, len(active),
+                                         rows_out=out_rows)
         y = torch.empty(S, self.num_heads, DH, dtype=torch.float32,
                         device=device)
         torch.ops.magi2.moe_down_reduce(slot_out, y)
         _check_err(err)
-        return y.to(x_heads.dtype)
+        return y.to(x_heads.dtype), (gate_pre, up_pre, out_rows)
 
     def _expert_backward_kernel(self, x_heads, gather_ids, probs,
-                                expert_offsets, topk_indices, gy):
-        """Grouped nvfp4 dgrad (kernel pass T6): recompute the forward
-        through the SAME pure ops (act quant, gate/up with pre-activation
-        saves, hidden quant, probability-free down rows), then three
-        grouped dgrad launches -- W_down rows feed grad_hidden, the swiglu
-        backward runs eager on the recomputed pre-activations, and
-        W_gate/W_up feed the input grad through the T5 slot/reduce pair
-        (fixed-order reduction, no atomics). Router-probability grads stay
-        eager (an aten contraction of the gathered output grad against the
-        probability-free down rows). No weight grad exists by
-        construction: the tier bytes are never touched by autograd. Any
-        kernel failure raises; there is no fallback (ruling B.2)."""
+                                expert_offsets, topk_indices, gy, gate_pre,
+                                up_pre, out_rows):
+        """Grouped nvfp4 dgrad (kernel pass T6): three grouped dgrad
+        launches -- W_down rows feed grad_hidden, the swiglu backward runs
+        eager on the forward's saved pre-activations, and W_gate/W_up feed
+        the input grad through the T5 slot/reduce pair (fixed-order
+        reduction, no atomics). Router-probability grads stay eager (an aten
+        contraction of the gathered output grad against the probability-free
+        down rows). The pre-activations and rows come from the node: the
+        expert forward that produced them is the pass that staged this
+        layer's bytes, so the forward is not run a second time here. No
+        weight grad exists by construction: the tier bytes are never touched
+        by autograd. Any kernel failure raises; there is no fallback (ruling
+        B.2)."""
         from .magi2_moe_kernels import _check_err
         NH, DH = self.num_heads, self.d_head
         HE = self.flatten_num_experts
@@ -1833,29 +1850,6 @@ class CoreMultiHeadMoE(nn.Module):
             torch.ops.magi2.moe_down_act_quant(dense, qq, ss, variant_down)
             return qq, ss
 
-        # -- recompute the forward through the same ops (purity contract:
-        # identical outputs to the graded forward; nothing is cached) --
-        q = torch.empty(T, DH // 2, dtype=torch.uint8, device=device)
-        a_s = torch.empty(T, DH // 16, dtype=torch.uint8, device=device)
-        hidden = torch.empty(T, NE, dtype=torch.bfloat16, device=device)
-        gate_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
-        up_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
-        torch.ops.magi2.moe_act_quant(x_heads, gather_ids, expert_offsets,
-                                      q, a_s, variant_gu)
-        torch.ops.magi2.moe_gu_grouped(q, a_s, expert_offsets, table,
-                                       rowmap, hidden, err, variant_gu,
-                                       len(active), gate_pre=gate_pre,
-                                       up_pre=up_pre)
-        qh = torch.empty(T, NE // 2, dtype=torch.uint8, device=device)
-        h_s = torch.empty(T, NE // 16, dtype=torch.uint8, device=device)
-        torch.ops.magi2.moe_down_act_quant(hidden, qh, h_s, variant_down)
-        out_rows = torch.empty(T, DH, dtype=torch.float32, device=device)
-        torch.ops.magi2.moe_down_grouped(qh, h_s, expert_offsets, table,
-                                         rowmap, probs.float(), gather_ids,
-                                         topk_indices, None, err,
-                                         variant_down,
-                                         len(active), rows_out=out_rows,
-                                         skip_slot=True)
         # gathered output grad, CSR row order (one aten index_select)
         rows_t = torch.arange(T, dtype=torch.long, device=device)
         e_of_row = torch.searchsorted(expert_offsets, rows_t, right=True) - 1
