@@ -86,6 +86,32 @@ _MARKERS = {
     # T2 kernel-probe verdict (grader prints exactly one)
     "kernel_probe_verdict":
         r"magi2 kernel probe: (?P<verdict>convention-verified|failed)",
+    # -- step-0 sampling arm (Magi2Pipeline / decode_staged_samples prints) --
+    # one 'start' line per denoise round: a steps:0 job with
+    # skip_first_sample must show exactly one; two means the post-loop
+    # round re-ran the whole generation
+    "sample_start":
+        r"magi2 sample start steps=(?P<steps>\d+) shift=(?P<shift>[\d.]+) "
+        r"video_cfg=(?P<vcfg>[\d.]+) audio_cfg=(?P<acfg>[\d.]+) "
+        r"size=(?P<h>\d+)x(?P<w>\d+) frames=(?P<frames>\d+)",
+    "sample_step":
+        r"magi2 sample step (?P<i>\d+)/(?P<n>\d+) t=(?P<t>\d+) "
+        r"last_s=(?P<s>[\d.]+)"
+        r"(?: dev_alloc_gib=(?P<alloc>[\d.]+)"
+        r" dev_peak_gib=(?P<peak>[\d.]+))?",
+    "sample_done":
+        r"magi2 sample done steps=(?P<steps>\d+) "
+        r"video=\((?P<vshape>[^)]*)\) video_finite=(?P<vfin>[01]) "
+        r"v_std=(?P<vstd>[\d.eE+-]+) "
+        r"audio=\((?P<ashape>[^)]*)\) audio_finite=(?P<afin>[01]) "
+        r"a_std=(?P<astd>[\d.eE+-]+) total_s=(?P<total>[\d.]+)",
+    "sample_video_vae_decode":
+        r"magi2: loading video VAE to decode staged samples",
+    "sample_audio_vae_decode":
+        r"magi2: loading audio VAE to decode staged samples",
+    # presence is a FAIL on the step0 arm
+    "sample_nonfinite":
+        r"magi2: denoise produced non-finite latents",
     # presence of either of these is a FAIL
     "audio_err": r"Error caching audio latents (?P<file>\S+): (?P<err>.+)",
     "window_stale": r"video cache predates the audio sidecar pass",
@@ -205,6 +231,35 @@ _METRICS = {
                            "bytes (552,972 B), GiB -- volume anchor on the "
                            "kernel arm where the per-row load_expert "
                            "counter reads 0 by design",
+    # -- step-0 sampling arm --
+    "sample_rounds": "denoise rounds run ('magi2 sample start' count; "
+                     "steps:0 + skip_first_sample expects exactly 1)",
+    "sample_steps": "steps of the completed round (done line)",
+    "sample_total_s": "wall seconds of the completed denoise loop",
+    "sample_step_s_mean": "mean per-step seconds (step lines, first step "
+                          "excluded: it carries the pre-loop setup)",
+    "sample_step_s_max": "worst per-step seconds",
+    "sample_dev_peak_gib": "device allocator peak GiB seen at a step boundary",
+    "sample_shift": "shift the schedule ran with (start line)",
+    "sample_video_cfg": "video guidance scale (start line)",
+    "sample_audio_cfg": "audio guidance scale (start line)",
+    "sample_finite": "video+audio latents all finite on the done line (1=ok)",
+    "sample_v_std": "std of final video latents (done line)",
+    "sample_a_std": "std of final audio rows (done line)",
+    "sample_video_shape": "final video latent shape (done line, graded "
+                          "against the cfg sample block + packing grid)",
+    "sample_audio_shape": "final audio row shape (done line)",
+    "samples_written": "mp4 files in the job samples folder",
+    "mp4_frames": "ffprobe nb_frames of the video stream (expected: the "
+                  "cfg num_frames snapped 4n+1)",
+    "mp4_fps": "ffprobe avg_frame_rate as a float (expected: 12.5)",
+    "mp4_dur_s": "ffprobe video stream duration seconds",
+    "mp4_w": "ffprobe coded width (expected: cfg width, /16-snapped)",
+    "mp4_h": "ffprobe coded height",
+    "audio_codec": "ffprobe audio codec_name (expected: aac)",
+    "audio_sr": "ffprobe audio sample_rate (expected: 44100)",
+    "audio_s": "ffprobe audio stream duration seconds (expected ~= "
+               "frames*2*1764/44100 = frames/25)",
 }
 
 
@@ -1556,6 +1611,9 @@ def _readback(paths, params, cfg_path, job_dir):
         if bool(params.get("kernel_probe", False)):
             _readback_kernels(paths, summary, params)
 
+    if bool(params.get("step0", False)):
+        _readback_step0(paths, summary, cfg_path, job_dir)
+
     out = os.path.join(paths.artifacts, "magi2_cache.json")
     os.makedirs(paths.artifacts, exist_ok=True)
     summary["latent_dtypes"] = sorted(summary["latent_dtypes"])
@@ -1638,7 +1696,16 @@ def _parse(paths: RunPaths, params):
               "bwd_dev_syncs", "bwd_grad_p_max_abs_diff",
               "fwd_kernel_active_rows", "fwd_kernel_pull_gib",
               "steps_done", "loss_first", "loss_last", "step_s_mean",
-              "loss_steps", "step_s_list"):
+              "loss_steps", "step_s_list",
+              # step-0 sampling arm
+              "sample_rounds", "sample_steps", "sample_total_s",
+              "sample_step_s_mean", "sample_step_s_max", "sample_shift",
+              "sample_video_cfg", "sample_audio_cfg", "sample_finite",
+              "sample_v_std", "sample_a_std", "sample_video_shape",
+              "sample_audio_shape", "sample_dev_peak_gib",
+              "samples_written", "mp4_frames",
+              "mp4_fps", "mp4_dur_s", "mp4_w", "mp4_h", "audio_codec",
+              "audio_sr", "audio_s"):
         out[k] = data.get(k)
     lat_dt = data.get("latent_dtypes") or []
     out["latent_fp16"] = data.get("videos_cached") if lat_dt == ["torch.float16"] else 0
@@ -1665,6 +1732,7 @@ def _parse(paths: RunPaths, params):
     out["rss_peak_mib"] = rss_peak
     _routing_trace(paths, out)
     _step_progress(paths, out)
+    _sample_trace(paths, out)
     return out
 
 
@@ -1714,6 +1782,182 @@ def _step_progress(paths, out):
     out["step_s_list"] = [round(v, 2) for v in rates[:8]]
 
 
+def _sample_trace(paths, out):
+    """Step-0 sampling evidence from stdout. The trace patterns are the
+    suite's own marker regexes re-used verbatim (single definition -- the
+    expect surface and the extraction can never drift apart)."""
+    import re
+
+    def _rx(name):
+        return re.compile(_MARKERS[name])
+
+    starts, dones, steps = [], [], []
+    try:
+        with open(paths.stdout, errors="replace") as f:
+            for ln in f:
+                m = _rx("sample_start").search(ln)
+                if m:
+                    starts.append(m.groupdict())
+                    continue
+                m = _rx("sample_step").search(ln)
+                if m:
+                    steps.append(m.groupdict())
+                    continue
+                m = _rx("sample_done").search(ln)
+                if m:
+                    dones.append(m.groupdict())
+    except FileNotFoundError:
+        return
+    out["sample_rounds"] = len(starts)
+    if starts:
+        s = starts[-1]
+        out["sample_shift"] = float(s["shift"])
+        out["sample_video_cfg"] = float(s["vcfg"])
+        out["sample_audio_cfg"] = float(s["acfg"])
+    if steps:
+        # first step's last_s carries the pre-loop setup; mean/max over the
+        # rest are the per-step cost evidence
+        vals = [float(st["s"]) for st in steps]
+        tail = vals[1:] or vals
+        out["sample_step_s_mean"] = round(sum(tail) / len(tail), 2)
+        out["sample_step_s_max"] = round(max(tail), 2)
+        peaks = [float(st["peak"]) for st in steps if st.get("peak")]
+        if peaks:
+            out["sample_dev_peak_gib"] = round(max(peaks), 2)
+    if dones:
+        d = dones[-1]
+        out["sample_steps"] = int(d["steps"])
+        out["sample_total_s"] = float(d["total"])
+        out["sample_finite"] = int(d["vfin"]) * int(d["afin"])
+        out["sample_v_std"] = float(d["vstd"])
+        out["sample_a_std"] = float(d["astd"])
+        out["sample_video_shape"] = d["vshape"]
+        out["sample_audio_shape"] = d["ashape"]
+    if starts or dones:
+        os.makedirs(paths.artifacts, exist_ok=True)
+        with open(os.path.join(paths.artifacts, "sample_trace.json"), "w") as f:
+            json.dump({"starts": starts, "steps": steps, "dones": dones}, f,
+                      indent=1)
+
+
+def _readback_step0(paths, summary, cfg_path, job_dir):
+    """Step-0 arm: the written mp4s answer for the whole pipeline. Shape
+    expectations are derived from the run's own merged config (sample block)
+    plus the packing grid -- the suite hardcodes no template values.
+    ffprobe grades frames/fps/size and the audio stream (codec, rate,
+    duration); duration checks the inverse 441/512 stretch actually ran
+    (wrong domain plays 16% off, the T2 ruling)."""
+    import glob
+    import subprocess
+
+    import yaml
+
+    from extensions_built_in.diffusion_models.magi2.src import packing
+
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+    sample = cfg["config"]["process"][0]["sample"]
+    exp_w = int(sample["width"]) // packing.LATENT_SPATIAL * packing.LATENT_SPATIAL
+    exp_h = int(sample["height"]) // packing.LATENT_SPATIAL * packing.LATENT_SPATIAL
+    exp_frames = packing.align_num_frames_down(int(sample["num_frames"]))
+    exp_audio_s = exp_frames * 2.0 / 25.0  # L*1764/44100 with L = 2*frames
+    T_exp = 1 + (exp_frames - 1) // packing.LATENT_TEMPORAL
+
+    mp4s = sorted(glob.glob(os.path.join(job_dir, "samples", "*.mp4")))
+    summary["samples_written"] = len(mp4s)
+    if not mp4s:
+        summary["issues"].append("step0: no mp4 written in the job samples "
+                                 "folder")
+        return
+    if len(mp4s) > len(sample.get("samples") or [1]):
+        summary["issues"].append(
+            f"step0: {len(mp4s)} mp4s for {len(sample.get('samples') or [1])} "
+            f"sample(s): the second round of a steps:0 job was not deduped")
+
+    def _probe(path):
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-print_format", "json",
+             "-show_streams", "-show_format", path],
+            capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            summary["issues"].append(
+                f"step0: ffprobe failed rc={r.returncode} on "
+                f"{os.path.basename(path)}: {r.stderr[:200]}")
+            return None
+        return json.loads(r.stdout or "{}")
+
+    data = _probe(mp4s[-1])
+    if data is None:
+        return
+    v = next((s for s in data.get("streams", [])
+              if s.get("codec_type") == "video"), None)
+    a = next((s for s in data.get("streams", [])
+              if s.get("codec_type") == "audio"), None)
+    if v is None:
+        summary["issues"].append("step0: mp4 has no video stream")
+        return
+    summary["mp4_w"] = int(v.get("coded_width") or v.get("width") or 0)
+    summary["mp4_h"] = int(v.get("coded_height") or v.get("height") or 0)
+    nbf = v.get("nb_frames")
+    if nbf is None:
+        # count when the container header omits it (muxers vary)
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-count_frames", "-show_entries", "stream=nb_read_frames",
+             "-print_format", "json", mp4s[-1]],
+            capture_output=True, text=True, check=False)
+        try:
+            nbf = json.loads(r.stdout)["streams"][0]["nb_read_frames"]
+        except Exception:  # noqa: BLE001
+            nbf = None
+    summary["mp4_frames"] = int(nbf) if nbf not in (None, "N/A") else None
+    fr = v.get("avg_frame_rate") or "0/1"
+    num, _, den = fr.partition("/")
+    try:
+        summary["mp4_fps"] = round(float(num) / float(den or 1), 4)
+    except (ValueError, ZeroDivisionError):
+        summary["mp4_fps"] = None
+    try:
+        summary["mp4_dur_s"] = round(float(v.get("duration")
+                                           or data.get("format", {}).get(
+                                               "duration")), 3)
+    except (TypeError, ValueError):
+        summary["mp4_dur_s"] = None
+    if a is None:
+        summary["issues"].append("step0: mp4 has no audio stream "
+                                 "(with_audio is on by default)")
+    else:
+        summary["audio_codec"] = a.get("codec_name")
+        summary["audio_sr"] = int(a.get("sample_rate") or 0) or None
+        try:
+            summary["audio_s"] = round(float(a.get("duration")), 3)
+        except (TypeError, ValueError):
+            summary["audio_s"] = None
+        if summary["audio_s"] is not None and abs(
+                summary["audio_s"] - exp_audio_s) > 0.02 * exp_audio_s + 0.05:
+            summary["issues"].append(
+                f"step0: audio stream {summary['audio_s']}s vs expected "
+                f"{round(exp_audio_s, 3)}s - inverse 441/512 stretch domain")
+    # shape gates against the cfg-derived expectation
+    if summary["mp4_frames"] not in (None, exp_frames):
+        summary["issues"].append(
+            f"step0: {summary['mp4_frames']} video frames, expected "
+            f"{exp_frames} (cfg {sample['num_frames']} snapped 4n+1)")
+    if summary["mp4_fps"] not in (None, packing.VIDEO_FPS):
+        summary["issues"].append(
+            f"step0: mp4 fps {summary['mp4_fps']}, expected "
+            f"{packing.VIDEO_FPS}")
+    if (summary["mp4_w"], summary["mp4_h"]) != (exp_w, exp_h):
+        summary["issues"].append(
+            f"step0: mp4 {summary['mp4_w']}x{summary['mp4_h']}, expected "
+            f"{exp_w}x{exp_h}")
+    # the done-line video shape carries the latent grid; grade T there too
+    print(f"magi2 step0 readback: {len(mp4s)} mp4(s), frames="
+          f"{summary['mp4_frames']} fps={summary['mp4_fps']} "
+          f"{summary['mp4_w']}x{summary['mp4_h']} audio={summary['audio_codec']}"
+          f"/{summary['audio_sr']}Hz/{summary['audio_s']}s T_exp={T_exp}")
+
+
 def _routing_trace(paths, out):
     """Per-step routing census printed by the REAL training step
     (Magi2Model.get_noise_prediction prints one 'magi2 route <json>'
@@ -1757,6 +2001,9 @@ _kit_switches = {
     "kernel_variant_gu": _MK + ".expert_kernel_variant_gu",
     "kernel_variant_down": _MK + ".expert_kernel_variant_down",
     "bwd_smoke": _MK + ".expert_backward_smoke",
+    # step-0 sampling arm: the schedule step count is config-owned
+    # (sample block); the template ships the released preview value 100
+    "sample_steps": "config.process[0].sample.sample_steps",
 }
 
 
@@ -1768,6 +2015,9 @@ def _kit_flags(params):
           if params.get("fwd_tokens") else []),
         *(["kprobe"] if params.get("kernel_probe") else []),
         *(["bwds"] if params.get("bwd_smoke") else []),
+        *(["step0"] if params.get("step0") else []),
+        *(["ss" + str(params["sample_steps"])]
+          if params.get("sample_steps") not in (None, 100) else []),
         *(["v" + params["kernel_variant"]]
           if params.get("kernel_variant", "default") != "default" else []),
         *(["vgu" + params["kernel_variant_gu"]]
@@ -1833,6 +2083,24 @@ _kit = TrainerKit(
                  "dispatch entry (down-only candidates: bt128, bn256, "
                  "bkm128); conflicts with kernel_variant refuse at load",
         ),
+        "step0": Param(
+            "bool", default=False,
+            desc="step-0 sampling arm: base template folder/test/"
+                 "magi2_step0.yaml (steps 0, skip_first_sample, one fixed "
+                 "prompt at the shipped preview conditioning). Grades the "
+                 "denoise loop (sample_start/step/done traces: rounds==1, "
+                 "finite latents, per-step seconds) and the written mp4 "
+                 "(frames/fps/size + audio codec/rate/duration through "
+                 "ffprobe, expectations derived from the merged config). "
+                 "Submit with steps=0 sample=true; warm caches give the "
+                 "vae_skip/te_skip/fixed_cache triple",
+        ),
+        "sample_steps": Param(
+            "int", default=100, min=1, max=200,
+            desc="sample.sample_steps: the UniPC schedule length "
+                 "(released preview value 100; a small count is the fast "
+                 "plumbing smoke, not a quality run)",
+        ),
     },
     switches={k: v for k, v in _kit_switches.items()},
     extra_flags=_kit_flags,
@@ -1845,12 +2113,17 @@ SUITE = _kit.suite(
     suite_id="magi2_phase1",
     variants=("v1",),
     metrics=_METRICS,
-    timeout_s=30 * 60,
+    # ceiling covers the step0 arm's worst case (100-step desktop run in
+    # expert-offload mode plus load and readback); other arms end long
+    # before this
+    timeout_s=6 * 3600,
     retention="disposable",
     desc="MAGI-2 phase-1 dual-vae acceptance (run.py): cold/warm gates for "
          "the shared wan_2.2_vae latents and the clip-tied stable_audio_open "
          "sidecars; post-run cache manifest grades dtype/shape/window keys "
-         "(not just existence). base points at folder/test/magi2_phase1.yaml",
+         "(not just existence). base points at folder/test/magi2_phase1.yaml; "
+         "step0 arm (steps=0 sample=true step0=true) uses "
+         "folder/test/magi2_step0.yaml",
 )
 
 
