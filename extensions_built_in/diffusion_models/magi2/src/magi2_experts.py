@@ -310,13 +310,10 @@ class Magi2ExpertSource:
         addressing table all happen in the engine (``ei_fault_from_csr_
         tables``), so no host-side sync or accounting precedes the row
         supply. Same staging contract as ``prefetch_layer`` (wholesale
-        replace, hold handshake) and the same residency behaviour: pooled
-        rows skip the fd inside the engine. The cpu tier's bulk refresh
-        happens here on the forward side (not during the backward
-        recompute), so each step copies held cpu rows up front exactly
-        once. Returns the staged row count."""
-        if not hold:
-            self.copy_pool_rows(moe_prefix, device)
+        replace, hold handshake) and the same residency behaviour: gpu-pool
+        rows serve as descriptors, cpu-pool rows serve by memcpy from
+        pinned RAM into a transient slab, and only rows in neither pool
+        read the fd. Returns the staged row count."""
         lay = self._blob_layout()
         if lay is not None:
             names = [f["name"] for f in lay["fields"]]
@@ -422,9 +419,10 @@ class Magi2ExpertSource:
     # -- residency pools (gpu/cpu tiers) ----------------------------------
     #
     # Two non-overlapping pools hold packed expert rows out of NVMe's way:
-    # the gpu pool keeps rows resident in VRAM; the cpu pool keeps them in
-    # a pinned host arena whose rows are bulk-copied to VRAM each step
-    # (copy_pool_rows). Rows in neither pool fault from the fd as before.
+    # the gpu pool keeps rows resident in VRAM (the only expert bytes that
+    # occupy the card permanently); the cpu pool keeps them in a pinned host
+    # arena, and faults stage those rows through transient slabs while in
+    # use. Rows in neither pool fault from the fd as before.
     # Budgets arrive in GB (float) and divide evenly across the model's
     # MoE layers, with the whole-row remainder landing on the last layer.
 
@@ -531,8 +529,7 @@ class Magi2ExpertSource:
                 "slot_bytes": sb,
                 "budget": (gpu_rows[i], cpu_rows[i]),
                 "gpu_arena": None,      # tier 1 VRAM (permanent rows)
-                "cpu_arena": None,      # tier 2 pinned host
-                "cpu_dev_arena": None,  # tier 2 VRAM landing (bulk copy)
+                "cpu_arena": None,      # tier 2 pinned host (permanent rows)
                 "gpu_map": {},   # row -> slot idx
                 "cpu_map": {},
             }
@@ -545,10 +542,11 @@ class Magi2ExpertSource:
             f"{'+' + str(cpu_rows[-1] - cpu_rows[0]) + ' on last' if len(set(cpu_rows)) > 1 else ''}")
         return True
 
-    def _pool_arena(self, prefix: str, tier: int, which: int):
-        """Arena for one pool side (1: tier-1 VRAM, 2: tier-2 pinned host,
-        3: tier-2 VRAM landing). Sized to the tier's row budget, allocated
-        on first use so layers with no pooled rows cost nothing."""
+    def _pool_arena(self, prefix: str, tier: int):
+        """Arena for one pool side (1: tier-1 VRAM, 2: tier-2 pinned host).
+        Sized to the tier's row budget, allocated on first use so layers
+        with no pooled rows cost nothing. Cpu rows hold no VRAM: the engine
+        stages them through transient slabs on each fault."""
         pl = self._pools[prefix]
         slot_bytes = pl["slot_bytes"]
         budget = pl["budget"][tier - 1]
@@ -556,10 +554,10 @@ class Magi2ExpertSource:
             raise RuntimeError(
                 f"magi2: tier {tier} pool is off for {prefix} (budget 0); "
                 "check the expert_gpu_gb/expert_cpu_gb split")
-        name = {1: "gpu_arena", 2: "cpu_arena", 3: "cpu_dev_arena"}[which]
+        name = "gpu_arena" if tier == 1 else "cpu_arena"
         if pl[name] is None:
             need = budget * slot_bytes
-            if which in (1, 3):
+            if tier == 1:
                 free, _total = torch.cuda.mem_get_info(self._pool_device)
                 if need > free:
                     raise RuntimeError(
@@ -603,8 +601,7 @@ class Magi2ExpertSource:
                 f"magi2: {moe_prefix} tier {tier} pool holds {len(taken)}/"
                 f"{budget} rows; admitting {len(rows)} more overflows the "
                 "GB budget")
-        dev = self._pool_arena(moe_prefix, tier, 1 if tier == 1 else 3)
-        host = self._pool_arena(moe_prefix, 2, 2) if tier == 2 else None
+        arena = self._pool_arena(moe_prefix, tier)
         keys = [k for k, _n, _o, _b in pl["fields"]]
         by_key = self._ws.fault(keys, rows, "cpu")
         idx = max(taken.values(), default=-1) + 1
@@ -618,9 +615,7 @@ class Magi2ExpertSource:
                     raise RuntimeError(
                         f"magi2: pool fill length {src.numel()} != row_bytes "
                         f"{row_bytes} for {key} row {r}")
-                if host is not None:
-                    host[idx, off:off + row_bytes].copy_(src)
-                dev[idx, off:off + row_bytes].copy_(src)
+                arena[idx, off:off + row_bytes].copy_(src)
             taken[r] = idx
             self._register_pool_row(moe_prefix, r, tier, idx)
             idx += 1
@@ -630,21 +625,19 @@ class Magi2ExpertSource:
                            idx: int):
         pl = self._pools[moe_prefix]
         eng = self._ws._engine()
-        host = pl["cpu_arena"] if tier == 2 else None
-        dev = pl["gpu_arena"] if tier == 1 else pl["cpu_dev_arena"]
-        host_base = 0 if host is None else host.data_ptr()
-        dev_base = dev.data_ptr()
+        arena = pl["gpu_arena"] if tier == 1 else pl["cpu_arena"]
+        base = arena.data_ptr()
         for key, _name, off, row_bytes in pl["fields"]:
             kid, _meta, rb = self._ws._engine_register(key)
             if rb != row_bytes:
                 raise RuntimeError(
                     f"magi2: pool geometry drift for {key}: registered "
                     f"{rb} != planned {row_bytes}")
+            ptr = base + idx * pl["slot_bytes"] + off
             eng.residency_set(
                 kid, row, tier,
-                None if host is None
-                else host_base + idx * pl["slot_bytes"] + off,
-                dev_base + idx * pl["slot_bytes"] + off, row_bytes)
+                ptr if tier == 2 else None,
+                ptr if tier == 1 else None, row_bytes)
 
     def _admit_staged_rows(self, moe_prefix: str, dev_tag: str) -> int:
         """Sticky-on-use fill (owner ruling 2026-12-11): rows the router just
@@ -679,13 +672,14 @@ class Magi2ExpertSource:
     def _admit_row_from_staged(self, moe_prefix: str, row: int, tier: int,
                                dev_tag: str) -> None:
         """Copy one just-faulted row (its staged tensors are on device) into
-        the tier's arenas and register residency -- the sticky path reuses
-        the bytes the fault already paid for; no second fd read."""
+        the tier's arena and register residency -- the sticky path reuses
+        the bytes the fault already paid for; no second fd read. Tier 1
+        copies device-to-device; tier 2 copies device-to-pinned-host (the
+        row's only permanent home is RAM)."""
         pl = self._pools[moe_prefix]
         taken = pl["gpu_map"] if tier == 1 else pl["cpu_map"]
         idx = max(taken.values(), default=-1) + 1
-        dev = self._pool_arena(moe_prefix, tier, 1 if tier == 1 else 3)
-        host = self._pool_arena(moe_prefix, 2, 2) if tier == 2 else None
+        arena = self._pool_arena(moe_prefix, tier)
         field_tensors = self._staged[moe_prefix][(row, dev_tag)]
         lay = self._blob_layout()
         if lay is not None:
@@ -701,34 +695,9 @@ class Magi2ExpertSource:
                 raise RuntimeError(
                     f"magi2: sticky admit length {src.numel()} != {length} "
                     f"for {moe_prefix} row {row} field {name}")
-            if host is not None:
-                host[idx, off:off + length].copy_(src, non_blocking=True)
-            dev[idx, off:off + length].copy_(src, non_blocking=True)
+            arena[idx, off:off + length].copy_(src, non_blocking=True)
         taken[row] = idx
         self._register_pool_row(moe_prefix, row, tier, idx)
-
-    def copy_pool_rows(self, moe_prefix: str, device=None) -> int:
-        """Bulk H2D of the cpu tier before a step's row loops (owner ruling:
-        one copy up front, faults then never touch NVMe for these rows).
-        Returns bytes copied; 0 when the layer has no cpu rows."""
-        if self._pools is None:
-            return 0
-        pl = self._pools.get(moe_prefix)
-        if pl is None or not pl["cpu_map"] or pl["cpu_arena"] is None:
-            return 0
-        n = max(pl["cpu_map"].values()) + 1
-        if device is not None:
-            # canon both sides first: "cuda" is an alias for the current
-            # device, not a wildcard -- an unindexed name must not pass a
-            # guard meant to catch placement drift
-            want = WeightSource._canon(device)
-            have = WeightSource._canon(self._pool_device)
-            if want != have:
-                raise RuntimeError(
-                    f"magi2: copy_pool_rows on {device} canon {want} but "
-                    f"pools live on {self._pool_device} canon {have}")
-        pl["cpu_dev_arena"][:n].copy_(pl["cpu_arena"][:n], non_blocking=True)
-        return n * pl["slot_bytes"]
 
     def pool_rows(self, moe_prefix: str, tier: int) -> list[int]:
         """The rows held in one pool of one layer (diagnostics/suites)."""

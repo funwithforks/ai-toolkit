@@ -61,8 +61,10 @@ typedef struct {
 } EiEntry;
 
 /* Residency slot: where a resident row's bytes live. tier 1 = gpu pool
- * (dev_buf only), tier 2 = cpu pool (host_buf is the pinned arena row and
- * dev_buf its VRAM landing spot for the step); tier 0 means "not resident". */
+ * (dev_buf is the permanent VRAM slot, served as a descriptor); tier 2 = cpu
+ * pool (host_buf is the permanent pinned-RAM slot, served by memcpy into a
+ * transfer slab per fault -- transient VRAM only, never a permanent card
+ * allocation); tier 0 means "not resident". */
 typedef struct {
     int tier;
     void *host_buf;
@@ -111,8 +113,9 @@ int ei_fault_to_cpu(EiSource *src, const uint32_t *key_ids, int n_keys,
 
 /* Same job expansion onto the GPU: fill pinned staging slabs, then one
  * cudaMemcpyAsync H2D per slab on cuda_stream, event-recorded. Rows already
- * marked resident (ei_residency_set) are not read from the fd: they ship as
- * one descriptor-only handle whose entries address the slot dev_bufs. */
+ * marked resident (ei_residency_set) are not read from the fd: gpu-tier rows
+ * ship as one descriptor-only handle addressing the slot dev_bufs; cpu-tier
+ * rows are memcpy'd from their pinned host_buf into a slab, then DMA'd. */
 int ei_fault_to_gpu(EiSource *src, const uint32_t *key_ids, int n_keys,
                     const uint64_t *rows, int n_rows, void *cuda_stream,
                     uint64_t *out_handles, int max_handles, int *n_out,
@@ -190,9 +193,10 @@ const char *ei_backend_name(EiSource *src);
 /* Residency: mark a row as held in a GPU or CPU pool so the fault path does
  * not re-read it from the fd. tier 1 = gpu pool, tier 2 = cpu pool. The row
  * must be within the key's registered range; the buffers are caller-owned
- * (the pool arenas): dev_buf is the row's VRAM spot, required for both
- * tiers; host_buf is the pinned arena row, required for the cpu tier.
- * Resident rows are served on GPU-target faults only. */
+ * (the pool arenas): dev_buf is the row's permanent VRAM slot, required for
+ * the gpu tier; host_buf is the pinned arena row, required for the cpu tier
+ * (cpu rows hold no VRAM -- they are memcpy'd into a transfer slab per
+ * fault). Resident rows are served on GPU-target faults only. */
 int ei_residency_set(EiSource *src, uint32_t key_id, uint64_t row, int tier,
                      void *host_buf, void *dev_buf, uint64_t len,
                      char *errbuf, size_t errbuf_len);

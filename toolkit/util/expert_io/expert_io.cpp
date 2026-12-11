@@ -190,22 +190,27 @@ struct Chunk {
 };
 
 /* One submitted read. Shared by both backends: uring completes via its
- * CQE (tag = index into the batch job table), the pool via worker call. */
+ * CQE (tag = index into the batch job table), the pool via worker call.
+ * src_mem non-null marks a cpu-pool resident row: the bytes are memcpy'd
+ * from the pinned arena instead of read from the fd. */
 struct JobCtx {
     Chunk *chunk;
     void *dst;
     uint64_t len;
     long long off;   /* file offset, for error strings */
+    void *src_mem = nullptr;
 };
 
 /* Residency: rows held in a GPU or CPU pool instead of re-read from the fd.
- * tier 1 = gpu pool (dev_buf only), tier 2 = cpu pool (host_buf is the pinned
- * arena row, dev_buf its VRAM landing spot for the step). Slots carry the
- * buffer locations for a resident row; consult is a map lookup per row. */
+ * tier 1 = gpu pool: dev_buf is the permanent VRAM slot, served as a
+ * descriptor (no slab, no read, no copy). tier 2 = cpu pool: host_buf is
+ * the permanent pinned-RAM slot, served by memcpy into a transfer slab per
+ * fault (VRAM use is transient, only while delivered tensors live). This
+ * map is the sole residency record, consulted once per (key,row) here. */
 struct ResidentSlot {
     int tier;        /* 1 = gpu, 2 = cpu */
     void *host_buf;  /* pinned arena row (cpu tier), else null */
-    void *dev_buf;   /* VRAM spot holding the row's bytes */
+    void *dev_buf;   /* VRAM spot holding the row's bytes (gpu tier) */
     uint64_t len;    /* bytes */
     bool warned = false; /* demotion notice printed once per slot */
 };
@@ -324,6 +329,10 @@ static void slab_give(EiSource *s, Slab *slab, bool is_gpu) {
 
 /* ---- reads ---- */
 static bool read_job(EiSource *s, JobCtx *j, std::string &err) {
+    if (j->src_mem) {  /* cpu-pool resident row: from the pinned arena */
+        memcpy(j->dst, j->src_mem, (size_t)j->len);
+        return true;
+    }
     char *p = static_cast<char *>(j->dst);
     uint64_t got = 0;
     while (got < j->len) {
@@ -445,12 +454,12 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         }
     }
 
-    /* ---- residency split (consulted on EVERY fault call): (key,row) pairs
-     * already held in a GPU or CPU pool skip the fd read entirely and ship as
-     * a descriptor-only resident handle (a separate refcount class from pool
-     * chunks). GPU-target faults only; a row whose slot has no registered
-     * device buffer of the key's row_bytes counts as a miss. ---- */
-    std::vector<std::vector<uint64_t>> misses(n_keys);
+    /* ---- residency split: the single lookup, once per (key,row) at the
+     * fault. gpu-tier rows ship as descriptor-only entries (no slab, no
+     * read); cpu-tier rows become slab jobs fed by memcpy from the pinned
+     * arena (no fd read); everything else reads the fd. GPU-target faults
+     * only. ---- */
+    std::vector<std::vector<std::pair<uint64_t, void *>>> misses(n_keys);
     std::vector<EiEntry> res_entries;
     std::vector<uint64_t> res_addrs;
     for (int i = 0; i < n_keys; i++) {
@@ -463,34 +472,36 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         }
         for (int r = 0; r < n_rows; r++) {
             const uint64_t row = rows[r];
-            const ResidentSlot *slot = nullptr;
+            ResidentSlot *slot = nullptr;
             if (kr) {
                 auto sit = kr->slots.find(row);
-                if (sit != kr->slots.end() && sit->second.dev_buf &&
-                    sit->second.len == ks.row_bytes)
-                    slot = &sit->second;
-                else if (sit != kr->slots.end() && !sit->second.warned) {
-                    /* registered but unservable: this row reads the fd
-                     * again every fault -- print once per slot so the
-                     * demotion is never silent */
-                    sit->second.warned = true;
-                    fprintf(stderr,
-                            "expert_io: %s: residency %s row %llu tier %d "
-                            "demoted to fd read (dev_buf %s, len %llu != "
-                            "row_bytes %llu)\n",
-                            s->label.c_str(), ename(s, kid).c_str(),
-                            (unsigned long long)row, sit->second.tier,
-                            sit->second.dev_buf ? "set" : "null",
-                            (unsigned long long)sit->second.len,
-                            (unsigned long long)ks.row_bytes);
-                }
+                if (sit != kr->slots.end()) slot = &sit->second;
             }
-            if (slot) {
+            if (slot && slot->len == ks.row_bytes && slot->tier == 1 &&
+                slot->dev_buf) {
                 res_entries.push_back(EiEntry{kid, row, 0, ks.row_bytes});
                 res_addrs.push_back((uint64_t)(uintptr_t)slot->dev_buf);
-            } else {
-                misses[i].push_back(row);
+                continue;
             }
+            if (slot && slot->len == ks.row_bytes && slot->tier == 2 &&
+                slot->host_buf) {
+                misses[i].push_back({row, slot->host_buf});
+                continue;
+            }
+            if (slot && !slot->warned) {
+                /* registered but unservable: this row reads the fd again
+                 * every fault -- print once per slot so it is never silent */
+                slot->warned = true;
+                fprintf(stderr,
+                        "expert_io: %s: residency %s row %llu tier %d "
+                        "demoted to fd read (buffers null, len %llu != "
+                        "row_bytes %llu)\n",
+                        s->label.c_str(), ename(s, kid).c_str(),
+                        (unsigned long long)row, slot->tier,
+                        (unsigned long long)slot->len,
+                        (unsigned long long)ks.row_bytes);
+            }
+            misses[i].push_back({row, nullptr});
         }
     }
 
@@ -502,14 +513,14 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     used.push_back(0);
     for (int i = 0; i < n_keys; i++) {
         const EiKeySpec &ks = s->keys[s->key_index[key_ids[i]]];
-        for (uint64_t row : misses[i]) {
+        for (auto &mr : misses[i]) {
             if (used.back() + ks.row_bytes > s->slab_bytes &&
                 used.back() > 0) {
                 entries.emplace_back();
                 used.push_back(0);
             }
             entries.back().push_back(
-                EiEntry{key_ids[i], row, used.back(), ks.row_bytes});
+                EiEntry{key_ids[i], mr.first, used.back(), ks.row_bytes});
             used.back() += ks.row_bytes;
         }
     }
@@ -553,9 +564,22 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         size_t base = jobs.size();
         for (auto &e : c->entries) {
             const EiKeySpec &ks = s->keys[s->key_index[e.key_id]];
+            void *srcmem = nullptr;
+            if (is_gpu) {
+                auto rit = s->residency.find(e.key_id);
+                if (rit != s->residency.end()) {
+                    auto sit = rit->second.slots.find(e.row);
+                    if (sit != rit->second.slots.end() &&
+                        sit->second.tier == 2 && sit->second.host_buf &&
+                        sit->second.len == ks.row_bytes)
+                        srcmem = sit->second.host_buf;
+                }
+            }
             jobs.push_back(JobCtx{c, (char *)sl->host + e.offset_in_slab,
                                   e.length,
-                                  (long long)(ks.base_off + e.row * ks.row_bytes)});
+                                  (long long)(ks.base_off +
+                                              e.row * ks.row_bytes),
+                                  srcmem});
         }
         c->pending.store((int)(jobs.size() - base));
         batch.push_back(c);
@@ -578,6 +602,12 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     if (s->backend == EI_BACKEND_URING) {
         for (size_t ji = 0; ji < jobs.size() && !poisoned; ji++) {
             JobCtx &j = jobs[ji];
+            if (j.src_mem) {  /* arena rows need no ring slot: memcpy inline */
+                std::string err;
+                bool ok = read_job(s, &j, err);
+                job_done(s, &j, ok, err);
+                continue;
+            }
             while (!s->ring.queue_read(j.dst, (unsigned)j.len, j.off, ji)) {
                 s->ring.kick();
                 bool got = s->ring.reap_one_blocking(
@@ -1220,13 +1250,12 @@ int ei_residency_set(EiSource *s, uint32_t key_id, uint64_t row, int tier,
                      s->label.c_str());
         return EI_ERR_INVALID;
     }
-    if (!dev_buf || (tier == 2 && !host_buf)) {
+    if ((tier == 1 && !dev_buf) || (tier == 2 && !host_buf)) {
         if (eb && ebn)
             snprintf(eb, ebn,
-                     "expert_io: %s: residency row %llu needs dev_buf"
-                     "%s for tier %d",
-                     s->label.c_str(), (unsigned long long)row,
-                     tier == 2 ? " and host_buf" : "", tier);
+                     "expert_io: %s: residency row %llu tier %d needs %s",
+                     s->label.c_str(), (unsigned long long)row, tier,
+                     tier == 1 ? "dev_buf" : "host_buf");
         return EI_ERR_INVALID;
     }
     auto it = s->key_index.find(key_id);
