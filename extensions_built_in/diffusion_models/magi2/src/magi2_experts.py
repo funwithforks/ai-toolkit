@@ -211,28 +211,6 @@ class Magi2ExpertSource:
                 "router gate and biases are resident, not fetched here")
         return self._ws.get_rows(key, rows, device)
 
-    def _fault_retry(self, call, device):
-        """One recovery attempt for engine slab starvation.
-
-        The engine's transfer slabs come from raw
-        cudaMalloc/cudaHostAlloc and contend with the torch caching
-        allocator for physical memory: at sample shapes the dense
-        layers' fp32 transients leave torch's reserved pool near-full
-        (free 0.01 GiB with only ~10 GiB allocated, desktop forensics
-        2026-12-10) and the pull starves beside torch's idle cache.
-        Release the cache once and retry; a second refusal is real
-        exhaustion and rides on."""
-        try:
-            return call()
-        except RuntimeError as e:
-            if "slab allocation failed" not in str(e):
-                raise
-            if not (torch.cuda.is_available()
-                    and str(device).startswith("cuda")):
-                raise
-            torch.cuda.empty_cache()
-            return call()
-
     def load_expert(self, moe_prefix: str, expert_id: int,
                     device) -> dict[str, torch.Tensor]:
         """All nine packed tensors of one expert (codes + block scales +
@@ -252,15 +230,12 @@ class Magi2ExpertSource:
             lay = self._blob_layout()
             if lay is not None:
                 blob_key = f"{moe_prefix}.{BLOB_LEAF}"
-                by_key = self._fault_retry(
-                    lambda: self._ws.fault([blob_key], [int(expert_id)],
-                                           device), device)
+                by_key = self._ws.fault([blob_key], [int(expert_id)],
+                                        device)
                 return self._blob_fields(by_key[blob_key][0], lay)
             keys = [f"{moe_prefix}.{b}{x}"
                     for b in _EXPERT_BASES for x in _EXPERT_SUFFIXES]
-            by_key = self._fault_retry(
-                lambda: self._ws.fault(keys, [int(expert_id)], device),
-                device)
+            by_key = self._ws.fault(keys, [int(expert_id)], device)
             return {f"{b}{x}": by_key[f"{moe_prefix}.{b}{x}"][0]
                     for b in _EXPERT_BASES for x in _EXPERT_SUFFIXES}
         out: dict[str, torch.Tensor] = {}
@@ -298,8 +273,7 @@ class Magi2ExpertSource:
         rows_n = sorted({int(r) for r in rows})
         if not rows_n:
             return
-        table, by_key, kid_map = self._fault_retry(
-            lambda: self._ws.fault_table(keys, rows_n, device), device)
+        table, by_key, kid_map = self._ws.fault_table(keys, rows_n, device)
         dev_tag = str(device)
         staged: dict = {}
         if lay is not None:

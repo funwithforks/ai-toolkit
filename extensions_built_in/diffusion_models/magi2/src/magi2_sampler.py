@@ -24,8 +24,6 @@ from __future__ import annotations
 
 import torch
 
-from toolkit.basic import flush
-
 
 class Magi2PreviewSampler:
     def __init__(self, transformer, packing_mod, time_channel_dim: int):
@@ -98,15 +96,8 @@ class Magi2PreviewSampler:
 
             v_cond, a_cond = self._forward_branch(
                 latent, audio_latent, txt_feat, sigma)
-            # branch boundary: the cond trunk's GiB-scale fp32 transients
-            # are dead here -- return them to the allocator before the
-            # uncond branch repeats them, and before the engine's raw
-            # slabs compete with torch's cached segments (desktop 1MP
-            # forensics 2026-12-10)
-            flush()
             v_uncond, a_uncond = self._forward_branch(
                 latent, audio_latent, null_txt_feat, sigma)
-            flush()
 
             v_cfg = v_uncond + video_txt_guidance_scale * (v_cond - v_uncond)
             latent = video_scheduler.step(v_cfg, t, latent, return_dict=False)[0]
