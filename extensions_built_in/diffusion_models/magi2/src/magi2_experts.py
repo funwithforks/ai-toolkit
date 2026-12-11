@@ -678,6 +678,15 @@ class Magi2ExpertSource:
         self._pools = None
         self._pool_device = None
 
+    def drain(self) -> None:
+        """Job teardown: drop every staging reference first (a delivered
+        tensor may still be addressing arena bytes through a resident
+        descriptor), then clear marks and release the arenas."""
+        self._staged.clear()
+        self._staged_tables.clear()
+        self._held.clear()
+        self.release_pools()
+
     # -- tier address table (kernel pass T2) --------------------------------
 
     def layer_row_table(self, moe_prefix: str, rows, device,

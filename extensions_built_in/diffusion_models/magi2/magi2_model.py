@@ -26,6 +26,7 @@ fails loud with the regeneration command, never a silent hub download of
 something else.
 """
 
+import json
 import os
 import time
 from functools import partial
@@ -1029,7 +1030,106 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             raise RuntimeError(
                 f"magi2: {len(still_meta)} tensors never materialized, "
                 f"e.g. {still_meta[:5]}")
+        # expert residency pools (model_kwargs channel, same style as the
+        # expert_offload/expert_engine/expert_kernel selectors): GB float
+        # budgets + a JSON resident-row list, armed and populated once at
+        # phase-3 load. 0 on both budgets leaves the tier off. Pools address
+        # tier rows through the engine, so they need offload mode AND the
+        # engine path; a budget with no list would idle silently, so that
+        # combination refuses.
+        gpu_gb = float(self.model_config.model_kwargs.get("expert_gpu_gb", 0)
+                       or 0)
+        cpu_gb = float(self.model_config.model_kwargs.get("expert_cpu_gb", 0)
+                       or 0)
+        if gpu_gb > 0 or cpu_gb > 0:
+            if not expert_offload:
+                raise ValueError(
+                    "magi2: expert_gpu_gb/expert_cpu_gb pool tier rows; "
+                    "resident mode (expert_offload=false) already holds "
+                    "every expert on the card -- set the budgets to 0")
+            if not source.engine_enabled:
+                raise ValueError(
+                    "magi2: expert pools need the engine path "
+                    "(expert_engine=true) -- residency lives in the engine")
+            list_path = self.model_config.model_kwargs.get(
+                "expert_residency_list")
+            if not list_path:
+                raise ValueError(
+                    f"magi2: expert_gpu_gb={gpu_gb:g} expert_cpu_gb={cpu_gb:g} "
+                    "given without model_kwargs expert_residency_list -- an "
+                    "armed, empty pool is a silent no-op, so refusing; "
+                    "provide the JSON resident-row list or set both budgets "
+                    "to 0")
+            rows_by_prefix = self._read_residency_list(list_path)
+            if source.setup_pools(gpu_gb, cpu_gb, self.device_torch):
+                self._populate_expert_pools(source, rows_by_prefix)
+                self._expert_source = source
         return transformer
+
+    @staticmethod
+    def _read_residency_list(path):
+        """Load the resident-row list JSON: {moe_prefix: {"gpu": [rows],
+        "cpu": [rows]}}, the artifact the future epoch pass writes. Shapes
+        are validated loudly; row values themselves are range- and
+        budget-checked by Magi2ExpertSource.add_pool_rows."""
+        if not os.path.isfile(path):
+            raise FileNotFoundError(
+                f"magi2: expert_residency_list {path!r} does not exist")
+        with open(path) as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not data:
+            raise ValueError(
+                f"magi2: expert_residency_list {path!r} must be a non-empty "
+                "object mapping moe prefix -> tiers")
+        out = {}
+        for prefix, tiers in data.items():
+            if not isinstance(prefix, str) or not isinstance(tiers, dict):
+                raise ValueError(
+                    f"magi2: expert_residency_list entry {prefix!r} is not "
+                    "a prefix -> {{'gpu': rows, 'cpu': rows}} mapping")
+            unknown = set(tiers) - {"gpu", "cpu"}
+            if unknown:
+                raise ValueError(
+                    f"magi2: expert_residency_list entry {prefix!r} has "
+                    f"unknown tiers {sorted(unknown)} (expected gpu/cpu)")
+            rows = {}
+            for tier, rr in tiers.items():
+                if not isinstance(rr, list) or not all(
+                        isinstance(x, int) for x in rr):
+                    raise ValueError(
+                        f"magi2: expert_residency_list entry {prefix!r} "
+                        f"tier {tier!r} must be a list of ints")
+                rows[tier] = list(rr)
+            if not rows.get("gpu") and not rows.get("cpu"):
+                raise ValueError(
+                    f"magi2: expert_residency_list entry {prefix!r} is "
+                    "empty; every prefix must carry at least one row")
+            out[prefix] = rows
+        return out
+
+    def _populate_expert_pools(self, source, rows_by_prefix) -> None:
+        """Admit the listed rows to the pools (fill reads each row from the
+        fd exactly once). Over-budget rows, unknown prefixes, and rows in
+        both tiers all refuse loudly inside add_pool_rows."""
+        t0 = time.time()
+        n_gpu = n_cpu = 0
+        for prefix, tiers in rows_by_prefix.items():
+            n_gpu += source.add_pool_rows(prefix, tiers.get("gpu", []), 1)
+            n_cpu += source.add_pool_rows(prefix, tiers.get("cpu", []), 2)
+        self.print_and_status_update(
+            f" - expert pools populated: {n_gpu} gpu-tier rows, {n_cpu} "
+            f"cpu-tier rows across {len(rows_by_prefix)} layers in "
+            f"{time.time() - t0:.1f}s")
+
+    def release_expert_pools(self) -> None:
+        """Drop the expert residency pools (drain staging references, clear
+        engine marks, release arenas). Called at the transformer's release
+        point; a no-op when the tier was never armed."""
+        src = getattr(self, "_expert_source", None)
+        if src is None:
+            return
+        src.drain()
+        self._expert_source = None
 
     def _transformer_pre_post_load(self, transformer):
         # placement runs with no quantize request possible: config quantize is

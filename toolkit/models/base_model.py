@@ -964,6 +964,11 @@ class BaseModel:
                 MemoryManager.free(self.unet)
                 self.unet = None
                 self.transformer_dropped = True
+                if hasattr(self, "release_expert_pools"):
+                    # model-owned expert residency pools (magi2 tier): drain
+                    # staging and engine marks before the arenas go, so no
+                    # delivered descriptor outlives the bytes it addresses
+                    self.release_expert_pools()
                 MemoryManager.release_cached_memory()
             if hasattr(self, "decode_staged_samples"):
                 # model owns the entire decode phase (e.g. H3 loads and
