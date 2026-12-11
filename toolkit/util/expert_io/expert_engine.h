@@ -131,6 +131,13 @@ int ei_fault_from_csr(EiSource *src, const void *gather_ids_dev,
  * Propagates asynchronous errors once, loudly. */
 int ei_wait(EiSource *src, uint64_t handle, char *errbuf, size_t errbuf_len);
 
+/* Wait for completion of a whole batch of handles, reporting the first
+ * asynchronous error. Split from the fault calls so a caller can do other
+ * work between issue and wait (and so no terminal cudaEventSynchronize ever
+ * runs with the GIL held). */
+int ei_finish(EiSource *src, const uint64_t *handles, int n_handles,
+              char *errbuf, size_t errbuf_len);
+
 /* Return a slab to its pool. For GPU slabs this blocks until the chunk's
  * DMA event completes, so a front-end may release from a context where
  * ei_wait was not called explicitly (e.g. a tensor-deleter path);

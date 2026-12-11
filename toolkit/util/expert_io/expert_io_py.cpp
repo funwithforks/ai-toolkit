@@ -24,7 +24,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-3"
+#define EI_ABI_VERSION "ei-abi-4"
 
 namespace {
 
@@ -100,6 +100,7 @@ class Engine {
                      : ei_fault_to_cpu(src(), key_ids.data(), (int)key_ids.size(),
                                        rows.data(), (int)rows.size(), handles,
                                        1024, &nh, eb, sizeof(eb));
+            if (rc == EI_OK) rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
@@ -132,6 +133,7 @@ class Engine {
                 (int)key_ids.size(),
                 (void *)(intptr_t)stream, handles, 1024, &nh,
                 eb, sizeof(eb));
+            if (rc == EI_OK) rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
@@ -161,6 +163,7 @@ class Engine {
                      : ei_fault_to_cpu(src(), key_ids.data(), (int)key_ids.size(),
                                        rows.data(), (int)rows.size(), handles,
                                        1024, &nh, eb, sizeof(eb));
+            if (rc == EI_OK) rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
@@ -187,6 +190,7 @@ class Engine {
                 (int)key_ids.size(),
                 (void *)(intptr_t)stream, handles, 1024, &nh,
                 eb, sizeof(eb));
+            if (rc == EI_OK) rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);

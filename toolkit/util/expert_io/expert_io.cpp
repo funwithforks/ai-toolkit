@@ -968,6 +968,17 @@ int ei_wait(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
     return EI_OK;
 }
 
+int ei_finish(EiSource *s, const uint64_t *handles, int n_handles, char *eb,
+              size_t ebn) {
+    if (!s || (n_handles > 0 && !handles)) return EI_ERR_INVALID;
+    int rc = EI_OK;
+    for (int i = 0; i < n_handles; i++) {
+        int r = ei_wait(s, handles[i], eb, ebn);
+        if (r != EI_OK && rc == EI_OK) rc = r;
+    }
+    return rc;
+}
+
 int ei_release(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
     if (!s) return EI_ERR_INVALID;
     std::lock_guard<std::mutex> lk(s->mu);
