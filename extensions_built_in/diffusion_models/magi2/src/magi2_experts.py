@@ -428,12 +428,13 @@ class Magi2ExpertSource:
         prefixes = {k.rsplit(".", 1)[0] for k in self.expert_keys()}
 
         def _order(p: str):
-            # forward layer order: numeric trailing index, so
-            # block.layers.10 follows block.layers.9 (a lexicographic sort
-            # ends at .9 and misplaces the budget remainder)
-            leaf = p.rsplit(".", 1)[-1]
-            n = int(leaf) if leaf.isdigit() else -1
-            return (n, p) if n >= 0 else (float("inf"), p)
+            # forward layer order: the trailing numeric path segment, so
+            # block.layers.10... follows block.layers.9... (a lexicographic
+            # sort ends at .9 and misplaces the budget remainder)
+            for seg in reversed(p.split(".")):
+                if seg.isdigit():
+                    return (int(seg), p)
+            return (float("inf"), p)
 
         return sorted(prefixes, key=_order)
 

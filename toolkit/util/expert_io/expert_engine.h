@@ -16,7 +16,11 @@
  * Threading: one EiSource is driven by a single consumer thread
  * (the training forward loop); calls are not re-entrant across
  * threads on the same source. ei_wait may only be called for
- * handles obtained from the same source.
+ * handles obtained from the same source. The residency table and
+ * the CSR census map follow the same contract: they are mutated
+ * (ei_residency_set/clear, fault recording) and read only from that
+ * consumer thread, unguarded by s->mu; a second thread driving the
+ * same source is a contract violation, not a race to tolerate.
  *
  * Failure discipline: every short read, submission error, or CUDA
  * error is recorded on the source and reported (non-EI_OK + message
