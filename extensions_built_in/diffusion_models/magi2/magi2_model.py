@@ -773,7 +773,7 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         by row (model_kwargs expert_offload=true, the 32 GB desktop): in
         offload mode the nine packed tensors per MoE layer are dropped from
         module state and fetched row-wise from the disk tier through
-        Magi2ExpertSource (the T3 kernel replaces that loop). No dequantized expert tensor is ever
+        Magi2ExpertSource (the grouped kernels replace that loop). No dequantized expert tensor is ever
         module state in either mode; quantize requests are refused (the
         shipped mixed precision IS the trained state)."""
         if self.model_config.quantize:

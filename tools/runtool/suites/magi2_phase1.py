@@ -73,7 +73,7 @@ _MARKERS = {
         r"expert tier path: (?P<path>engine \(expert_io\)|legacy get_rows loop)",
     "expert_io_backend":
         r"\[expert_io\] .*: backend=(?P<backend>uring|preadv-pool)",
-    # expert-apply path selection (holder print, kernel pass T1): graded
+    # expert-apply path selection (holder print): graded
     # like expert_engine_path; exactly one presence per model load
     "expert_apply_path":
         r"expert apply path: (?P<path>kernel|loop|legacy)",
@@ -595,11 +595,10 @@ def _spawn(paths, params, manifest, cfg_path, job_dir):
             f.write(tb)
         with open(os.path.join(paths.artifacts, "magi2_cache.json"), "w") as f:
             json.dump({"clips": None, "issues": [f"readback failed: {e}"]}, f)
-        # the kernel arm's named raises are arm-contract failures, not
-        # grader hiccups: a requested-but-unimplemented kernel path must
-        # exit nonzero and never complete quietly on the loop (kernel pass
-        # T1 acceptance) -- the generic issues path would return the
-        # measured run's own rc
+        # the kernel arm's named raises are arm-contract failures: a
+        # requested-but-unimplemented kernel path must exit nonzero and
+        # never complete quietly on the loop -- the generic issues path
+        # would return the run's own rc
         msg = str(e)
         if ("kernel arm refuses" in msg
                 or "kernel backward not landed" in msg
@@ -666,13 +665,12 @@ def _parse(paths: RunPaths, params):
 
 
 def _step_progress(paths, out):
-    """Step-run training progress extraction (kernel pass T1 surface): the
+    """Step-run training progress extraction: the
     magi2 loss_log.db rows are empty, so the stderr progress lines
     ('NNN.NNs/it' + 'loss: X') are the step-time and loss evidence. First/
     last loss and the mean step seconds on lines that carry both are
-    recorded; steps_done stays null until the training-grade card (T8)
-    pins the exact step-boundary form against real records -- never a
-    fabricated count."""
+    recorded; steps_done stays null until the exact step-boundary line
+    form is pinned against real records -- never a fabricated count."""
     import re
     # the tqdm completed-step line carries the rate BEFORE loss
     # ('... 208.68s/it, lr: 1.0e-04 loss: 2.082e+00]'), so the rate-first
@@ -705,7 +703,7 @@ def _step_progress(paths, out):
         out["loss_last"] = trace[-1]
     if rates:
         out["step_s_mean"] = round(sum(rates) / len(rates), 2)
-    # T8 per-step traces (capped to the first 8 steps): the ordered,
+    # per-step traces (capped to the first 8 steps): the ordered,
     # deduped loss/rate pairs the loss-trace comparison cites
     out["loss_steps"] = [round(v, 4) for v in trace[:8]]
     out["step_s_list"] = [round(v, 2) for v in rates[:8]]
@@ -957,7 +955,7 @@ _kit = TrainerKit(
             desc="expert_kernel model kwarg: 'kernel' = grouped nvfp4 "
                  "tl.dot_scaled arm; 'loop' = interim Python row loop "
                  "(suite default, keeps pre-flip template replays on the "
-                 "campaign anchors; the model's shipped default is "
+                 "existing anchors; the model's shipped default is "
                  "'kernel' since the flip); 'legacy' = loop over the "
                  "get_rows supply (holder forces the engine off, explicit "
                  "expert_engine=true conflicts); 'unset' = write no "
@@ -967,7 +965,7 @@ _kit = TrainerKit(
         "kernel_variant": Param(
             "str", default="default",
             desc="expert_kernel_variant model kwarg: named entry of the "
-                 "model-owned dispatch tables (T4 sweep ladder), applied "
+                 "model-owned dispatch tables (sweep ladder), applied "
                  "to both; unknown names refuse at load",
         ),
         "kernel_variant_gu": Param(

@@ -75,7 +75,8 @@ class Magi2ExpertSource:
     Holds the file path and a cached header; opens the safetensors reader
     only when a fetch asks for bytes. The architecture module owns parameter
     assignment; this class is consumed by the offload-mode row supply
-    (and the T3 kernel) to fault selected expert rows onto a device."""
+    (and the grouped expert kernels) to fault selected expert rows onto a
+    device."""
 
     def __init__(self, file_path: str):
         self.file_path = file_path
@@ -209,7 +210,7 @@ class Magi2ExpertSource:
     def layout(self) -> str:
         return "blob" if self._blob_layout() is not None else "frag9"
 
-    # -- faults (what the offload-mode row supply / T3 kernel calls) -----
+    # -- faults (what the offload-mode row supply / grouped kernels call) -
 
     def load_rows(self, key: str, rows, device) -> torch.Tensor:
         """Selected rows of one expert tensor, with its shipped dtype and

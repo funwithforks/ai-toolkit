@@ -9,7 +9,7 @@ lie PACKED at fixed offsets inside its slot, and every slot start is
 `--align`-granular (header whitespace padding puts data_start on an
 alignment boundary; SLOT = ceil(total_row_bytes/align)*align). A pull of
 one expert is then a single contiguous aligned read instead of nine
-scattered ones (plans/expert_repack_blob.md).
+scattered ones.
 
 The layout description (field names, in-slot offsets, lengths, dtypes,
 shapes, row count, slot stride, alignment) is written into the

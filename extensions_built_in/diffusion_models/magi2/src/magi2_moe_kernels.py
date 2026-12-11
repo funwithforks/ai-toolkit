@@ -1,16 +1,16 @@
-"""MAGI-2 MoE expert kernels (kernel pass program).
+"""MAGI-2 MoE expert kernels.
 
-Houses the single nvfp4 row-decode authority the grouped-GEMM cards reuse as
-their operand loader (card T2), the tier-address int64 table's device-side
-read pattern (the int->pointer probe no GEMM card may depend on unproven),
-and the model-owned per-card dispatch config structure. Bit contract: this
+Houses the single nvfp4 row-decode authority the grouped-GEMM ops reuse as
+their operand loader, the tier-address int64 table's device-side read
+pattern (the int->pointer in-kernel addressing form), and the model-owned
+per-card dispatch config structure. Bit contract: this
 module's decode reproduces ``magi2_dit._nvfp4_dequant_row`` bit-for-bit on
 real checkpoint bytes -- high nibble = even column, one E4M3 block scale per
 16 K-elements per output column with the two nibbles of a code byte
 consuming ADJACENT columns' scale bytes (2j, 2j+1), never one shared scale;
 products formed in fp32, a single rounding to bf16 at the end.
 
-Packed-layout facts pinned by the T2 probe (2026-12-08, this build: torch
+Packed-layout facts on the tested build (torch
 2.14.0+cu132, triton 3.8.0, sm_120): the checkpoint's code bytes are
 N-packed [K, N/2] with the high nibble carrying column 2j; Triton
 ``tl.dot_scaled`` e2m1 operands are K-packed [K/2, N] and ``rhs_k_pack=False``
@@ -74,12 +74,12 @@ def _import_triton():
 
 
 # ---------------------------------------------------------------------------
-# per-card dispatch config (model-owned; AGENTS.md "Per-GPU dispatch").
+# per-card dispatch config (model-owned).
 # Keyed by device capability; a workstation/spark pass adds entries, never
 # reshapes shared code. dtype fields are named: the held precision program
 # extends this structure without touching the call sites. Only the two
-# implemented rungs exist: the bf16 decode (parameters' own dtype, the T2
-# oracle) and the fp32 reference path (the loop's dtypes, lives in
+# implemented rungs exist: the bf16 decode (parameters' own dtype, the
+# decode oracle below) and the fp32 reference path (the loop's dtypes, lives in
 # magi2_dit, not here).
 # ---------------------------------------------------------------------------
 
@@ -94,7 +94,7 @@ class DecodeCfg:
 @dataclass(frozen=True)
 class CardConfig:
     # operand/reduction dtype fields: named seam, single implemented value
-    # under this program (owner trim: bf16 rung only for the decode oracle)
+    # here: bf16 rung only for the decode oracle
     weight_operand_dtype: str
     activation_dtype: str
     accumulate_dtype: str
@@ -247,7 +247,7 @@ def _nvfp4_row_decode_fake(codes, bscale, scale, out, err):
 
 
 def decode_row(codes, bscale, scale) -> torch.Tensor:
-    """Grader/compare convenience: decode one row, refuse loudly. Scratch
+    """Decode one row to bf16, refuse loudly. The output
     dies at the call boundary (transient-only rule)."""
     out = torch.empty((codes.shape[0], codes.shape[1] * 2),
                       dtype=torch.bfloat16, device=codes.device)
@@ -313,15 +313,15 @@ def read_via_table(table: torch.Tensor, idx: int, n_bytes: int) -> torch.Tensor:
 
 
 # ---------------------------------------------------------------------------
-# grouped gate/up GEMM (kernel pass T4): ONE grouped launch per MoE layer
+# grouped gate/up GEMM: ONE grouped launch per MoE layer
 # computing natively on packed NVFP4 bytes through the tier address table.
 # Both operands are e2m1 (the activation is quantized by the prep kernel
 # below): mixed e4m3-times-e2m1 dot_scaled forms fail the MLIR pipeline on
 # this build, so the activation operand format is not free-floating -- it is
-# a named field of the per-card config with the probe-fastest value shipped.
+# a named field of the per-card config with the selected value shipped.
 # Weights never dequantize: bytes load -> nibble select (high = even column,
 # the magi2 tier contract) -> k-repack (low = even k, the dot_scaled operand
-# contract pinned by T2) -> MMA. Values leave e2m1 only inside tensor cores.
+# contract) -> MMA. Values leave e2m1 only inside tensor cores.
 # Determinism: fixed tile->(expert, m-block, n-block) mapping, ordered
 # accumulation; no atomics on data, none on the deferred err counter beyond
 # a single relaxed add per block.
@@ -355,8 +355,8 @@ def get_gu_config(device, variant: str = "default") -> GuCfg:
     return cfg
 
 
-# sm_120 sweep ladder (probe-verified forms; a win locks nothing in -- the
-# shipped pick is the owner's after the campaign record).
+# sm_120 sweep ladder: candidate tile forms keyed by name; 'default' is
+# the shipped pick.
 _CARD_CONFIGS_SLOTS[((12, 0), "gu", "default")] = GuCfg(
     block_t=64, block_n=128, block_k=64, num_warps=4, num_stages=3,
     activation_operand="e2m1")
@@ -492,7 +492,7 @@ def _get_gu_kernel():
                 # tier bytes [K, N/2], high nibble = even column: for the
                 # even-k byte rows (eg) both column nibbles give w(2i, n);
                 # og gives w(2i+1, n). Interleave along N within each row,
-                # then k-repack for dot_scaled (low nibble = even k, T2).
+                # then k-repack for dot_scaled (low nibble = even k).
                 eg = tl.load(g_codes + (k0 + re)[:, None] * (NE // 2)
                              + rn2[None, :])
                 og = tl.load(g_codes + (k0 + ro)[:, None] * (NE // 2)
@@ -529,7 +529,7 @@ def _get_gu_kernel():
             gate = acc_g * g_gs
             up = acc_u * u_gs
             if WRITE_PRE:
-                # swiglu backward needs both pre-activations (T6 recompute)
+                # swiglu backward needs both pre-activations (backward recompute)
                 tl.store(gp_ptr + rows[:, None] * NE + rn[None, :], gate,
                          mask=rmask[:, None])
                 tl.store(up_ptr + rows[:, None] * NE + rn[None, :], up,
@@ -546,7 +546,7 @@ def _get_gu_kernel():
 
 # -- launchers (custom-op rails; fail loud, no fallback) -------------------
 
-_host_launches = {"count": 0, "syncs": 0}  # grader-side counter surface
+_host_launches = {"count": 0, "syncs": 0}  # host counters read by the suite
 
 
 def reset_host_counters():
@@ -616,7 +616,7 @@ def moe_gu_grouped(q: torch.Tensor, a_scales: torch.Tensor,
     TT, NE = hidden.shape
     if T != TT or K != 256 or NE != 1280:
         raise ValueError(
-            f"magi2 gu: unexpected geometry K={K} N={NE} (kernel pass T4 "
+            f"magi2 gu: unexpected geometry K={K} N={NE} (this path "
             "implements the preview expert shape only)")
     if table.dtype is not torch.int64 or table.shape[1] != 2:
         raise ValueError("magi2 gu: tier table must be int64 [n,2] device")
@@ -661,16 +661,15 @@ def _moe_gu_grouped_fake(q, a_scales, expert_offsets, table, rowmap, hidden,
 
 
 # ---------------------------------------------------------------------------
-# grouped down GEMM + deterministic reduction (kernel pass T5): completes the
-# kernel arm. Three launches per layer: hidden rows (CSR order) quantize to
+# grouped down GEMM + deterministic reduction: completes the
+# kernel forward. Three launches per layer: hidden rows (CSR order) quantize to
 # packed e2m1; one grouped dot_scaled over the W_down tier rows multiplies
 # each row's already-route_scale-weighted probability and writes it to its
 # (token, head, slot) cell; one reduce kernel sums each (token, head)'s six
-# slots in fixed slot order (an unordered atomic scatter stays uncarded --
+# slots in fixed slot order (an unordered atomic scatter is not used --
 # fwd_deterministic is not negotiable). Slot is recovered deterministically
 # from the router's per-head top-k ids: the unique id equal to the expert's
-# local index. Accumulation dtype is a named config field (fp32 ships: the
-# dtype the suite's gates were built on).
+# local index. Accumulation dtype is a named config field (fp32 ships).
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -936,7 +935,7 @@ def moe_down_grouped(qh: torch.Tensor, h_scales: torch.Tensor,
     if slot_out is not None:
         S, NH, TOPK, NOUT = slot_out.shape
     else:
-        # rows-only mode (T6 backward recompute): the router hse layout
+        # rows-only mode (backward recompute): the router hse layout
         # carries the addressing dimensions the kernel still needs
         NH, S, TOPK = topk_indices.shape
         NOUT = rows_out.shape[-1]
@@ -947,8 +946,8 @@ def moe_down_grouped(qh: torch.Tensor, h_scales: torch.Tensor,
             f"[{NH}, {S}, {TOPK}] -- hse/sh orderings are not swappable")
     if KH != 1280 or NOUT != 256:
         raise ValueError(
-            f"magi2 down: unexpected geometry KH={KH} NOUT={NOUT} (kernel "
-            "pass T5 implements the preview expert shape only)")
+            f"magi2 down: unexpected geometry KH={KH} NOUT={NOUT} (this "
+            "path implements the preview expert shape only)")
     if table.dtype is not torch.int64 or table.shape[1] != 2:
         raise ValueError("magi2 down: tier table must be int64 [n,2] device")
     if int(table.shape[0]) != 9 * n_staged:
@@ -1011,8 +1010,8 @@ def _moe_down_reduce_fake(slot_out, y):
 
 
 # ---------------------------------------------------------------------------
-# grouped dgrad kernels (kernel pass T6): dgrad-only backward for LoRA
-# training (owner ruling 2026-12-07: frozen packed experts, no wgrad). The
+# grouped dgrad kernels: dgrad-only backward for LoRA
+# training (frozen packed experts, no wgrad). The
 # tier's block scales run along the FORWARD contraction, so a gradient
 # contracted along the forward's free dimension cannot receive them as
 # dot_scaled contraction scales; the kernels instead decode the packed
@@ -1021,7 +1020,8 @@ def _moe_down_reduce_fake(slot_out, y):
 # method). Same e2m1/e4m3 vocabulary as the forward -- no new dtype, no
 # dequantized operand ever leaves the registers, and nothing survives the
 # call. Requant error touches gradients only; the suite RECORDS the
-# loop-vs-kernel grad diff (cross-arm bar), the campaign judges training.
+# loop-vs-kernel grad diff (cross-arm bar); training quality is judged on
+# live runs.
 # ---------------------------------------------------------------------------
 
 
@@ -1288,7 +1288,7 @@ def moe_down_dgrad(gq: torch.Tensor, g_scales: torch.Tensor,
     if T != TT or NOUT != 256 or KH != 1280:
         raise ValueError(
             f"magi2 down_dgrad: unexpected geometry contraction={NOUT} "
-            "free=KH (kernel pass T6 implements the preview expert shape "
+            "free=KH (this path implements the preview expert shape "
             "only)")
     if g_scales.shape != (T, NOUT // 16) or out.dtype is not torch.float32:
         raise ValueError("magi2 down_dgrad: g_scales [T, NOUT/16] u8 and "
@@ -1339,7 +1339,7 @@ def moe_gu_dgrad(gq1: torch.Tensor, gs1: torch.Tensor,
     if NE != 1280 or KD != 256:
         raise ValueError(
             f"magi2 gu_dgrad: unexpected geometry contraction={NE} free=KD"
-            f"={KD} (kernel pass T6 implements the preview expert shape "
+            f"={KD} (this path implements the preview expert shape "
             "only)")
     if tuple(topk_indices.shape) != (NH, S, TOPK):
         raise ValueError(
@@ -1386,11 +1386,10 @@ def _moe_gu_dgrad_fake(gq1, gs1, gq2, gs2, expert_offsets, table, rowmap,
 
 
 # ---------------------------------------------------------------------------
-# fused swiglu backward + grad quant (kernel pass T6): the eager chain of
+# fused swiglu backward + grad quant: the eager chain of
 # fp32 [T, 1280] temporaries (grad_h x pre-activation intermediates x2
-# branches, then two quant passes) held ~10 GB of live fp32 per step and
-# pushed the graded step from the loop's 18.7 GiB to 28.9 GiB on the 32 GB
-# desktop. One tile-loop kernel reads grad_hidden and the recomputed
+# branches, then two quant passes) held ~10 GB of live fp32 per step.
+# One tile-loop kernel reads grad_hidden and the recomputed
 # pre-activations and writes both quantized gradient operands directly --
 # same elementwise math, same e2m1/e4m3 grid as down_act_quant, nothing
 # wide ever materializes.

@@ -1294,7 +1294,8 @@ def _swiglu7(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 # H*E rows) into it; Magi2Model.get_noise_prediction prints the
 # accumulated dict as one JSON line per step (base64 bitmaps), which
 # the runtool suite decodes to artifacts/routing_trace.jsonl. None
-# outside a traced call (grader arms, sampling passes stay silent).
+# outside a traced call (sampling passes and untraced forwards stay
+# silent).
 _ROUTE_COLLECTOR: dict = {"data": None}
 
 
@@ -1304,8 +1305,9 @@ class _ExpertLayerFn(torch.autograd.Function):
     The eager loop's graph would save every row's dequantized bf16
     operands (~22.5 MB/row) until backward, which no activation
     checkpointing can fix -- recompute rebuilds the whole segment before
-    consuming it (measured: OOM at ~1362 active rows on the 32 GB
-    desktop). This node saves only the CSR triple and the inputs;
+    consuming it, so the saved operands exhaust the card's VRAM at
+    realistic active-row counts. This node saves only the CSR triple and
+    the inputs;
     backward re-runs ``CoreMultiHeadMoE._expert_row_math`` per active row
     (row bytes via the same tier supply, so the engine serves the
     re-pull) and differentiates the identical aten math against local
@@ -1319,13 +1321,13 @@ class _ExpertLayerFn(torch.autograd.Function):
     recompute through the same pure ops plus three grouped dgrad launches
     (W_down feeds grad_hidden, the swiglu backward runs eager on the
     recomputed pre-activations, W_gate/W_up feed the input grad through
-    the T5 slot/reduce pair). Probability grads stay eager. Nothing
+    the grouped slot/reduce pair). Probability grads stay eager. Nothing
     expert-width persists between the calls; no weight grad exists by
     construction.
 
     Under ``torch.no_grad`` this behaves exactly as the bare arm
-    (autograd disables the node), which is why the grader-side forward
-    arm keeps its bytes.
+    (autograd disables the node), so no_grad passes are byte-identical
+    to the un-nodded flow.
     """
 
     @staticmethod
@@ -1571,8 +1573,8 @@ class CoreMultiHeadMoE(nn.Module):
         no module state holds their (unmaterialized) meta storage -- then a
         whole-model ``.to(device)`` cannot materialize 56.95 GiB of
         uninitialized memory.
-        The offload tier (via the expert source) / T3 kernel re-supplies
-        rows. Returns bytes freed. ``gate`` and the router biases stay:
+        The offload tier (via the expert source) or the grouped kernels
+        re-supply rows. Returns bytes freed. ``gate`` and the router biases stay:
         predicting a hit needs them resident."""
         freed = 0
         for base in ("W_gate", "W_up", "W_down"):
@@ -1681,7 +1683,7 @@ class CoreMultiHeadMoE(nn.Module):
         (already route_scale-multiplied by the router), and an fp32
         scatter-add. These dtypes are this loop's internal choice, not
         the definition of the expert math; the numeric reference is the
-        grader-side _independent_nvfp4_row_ref/oracle.
+        bit-exact decode authority in ``magi2_moe_kernels``.
 
         Called through ``_ExpertLayerFn`` so the dequantized operands are
         genuinely transient: the autograd node keeps no graph references
@@ -1823,7 +1825,7 @@ class CoreMultiHeadMoE(nn.Module):
         """Grouped nvfp4 dgrad: three grouped dgrad
         launches -- W_down rows feed grad_hidden, the swiglu backward runs
         eager on the forward's saved pre-activations, and W_gate/W_up feed
-        the input grad through the T5 slot/reduce pair (fixed-order
+        the input grad through the grouped slot/reduce pair (fixed-order
         reduction, no atomics). Router-probability grads stay eager (an aten
         contraction of the gathered output grad against the probability-free
         down rows). The pre-activations and rows come from the node: the
@@ -2003,8 +2005,8 @@ class CoreMultiHeadMoE(nn.Module):
 
         LEGACY: row math of the interim loop only, reachable through the
         'loop'/'legacy' expert_apply_path states; removed with the loop.
-        The grader-side reference implementations are separate
-        (_independent_nvfp4_row_ref) and are NOT this marker's scope. ``x`` [m, d_head] float, ``wb`` the
+        Independent test reference implementations are not this marker's
+        scope. ``x`` [m, d_head] float, ``wb`` the
         nine packed tensors, ``p`` [m] row probabilities. Dequants feed the
         GEMMs as constants; fp32 gate/up GEMMs, swiglu7 fp32, bf16 hidden
         into the fp32 down GEMM, probability weighting. Returns y_e
