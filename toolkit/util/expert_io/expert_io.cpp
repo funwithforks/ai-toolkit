@@ -200,17 +200,17 @@ struct JobCtx {
 
 /* Residency: rows held in a GPU or CPU pool instead of re-read from the fd.
  * tier 1 = gpu pool (dev_buf only), tier 2 = cpu pool (host_buf is the pinned
- * arena row, dev_buf its VRAM landing spot for the step). The bitmap is the
- * fast dedup check; slots carry the buffer locations for a resident row. */
+ * arena row, dev_buf its VRAM landing spot for the step). Slots carry the
+ * buffer locations for a resident row; consult is a map lookup per row. */
 struct ResidentSlot {
     int tier;        /* 1 = gpu, 2 = cpu */
     void *host_buf;  /* pinned arena row (cpu tier), else null */
     void *dev_buf;   /* VRAM spot holding the row's bytes */
     uint64_t len;    /* bytes */
+    bool warned = false; /* demotion notice printed once per slot */
 };
 
 struct EiKeyResidency {
-    std::vector<uint64_t> bitmap;            /* bit r = row r resident */
     std::map<uint64_t, ResidentSlot> slots;  /* row -> buffer */
 };
 
@@ -239,6 +239,12 @@ struct EiSource {
 
     int64_t *offs_pinned = nullptr;  /* CSR offsets D2H scratch */
     size_t offs_cap = 0;
+
+    void *tab_pinned = nullptr;  /* kernel table/rowmap H2D staging scratch */
+    size_t tab_cap = 0;
+
+    /* Active rows of the most recent CSR fault, per key set (census). */
+    std::map<std::vector<uint32_t>, std::vector<uint64_t>> csr_census;
 
     /* Residency table: key_id -> per-row bitmap + buffer slots. Populated at
      * attach time; consulted before issuing reads so resident rows are not
@@ -400,7 +406,9 @@ static bool chunk_dma(EiSource *s, Chunk *c, cudaStream_t stream, char *eb,
 static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                    const uint64_t *rows, int n_rows, bool is_gpu,
                    cudaStream_t stream, uint64_t *out_handles,
-                   int max_handles, int *n_out, char *eb, size_t ebn) {
+                   int max_handles, int *n_out, char *eb, size_t ebn,
+                   void *table_dev = nullptr, void *rowmap_dev = nullptr,
+                   int64_t n_experts = 0, int *n_active_out = nullptr) {
     *n_out = 0;
     if (n_keys <= 0 || n_rows == 0) return EI_OK;
     for (int i = 0; i < n_keys; i++) {
@@ -448,7 +456,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     for (int i = 0; i < n_keys; i++) {
         const uint32_t kid = key_ids[i];
         const EiKeySpec &ks = s->keys[s->key_index[kid]];
-        const EiKeyResidency *kr = nullptr;
+        EiKeyResidency *kr = nullptr;
         if (is_gpu) {
             auto rit = s->residency.find(kid);
             if (rit != s->residency.end()) kr = &rit->second;
@@ -461,6 +469,21 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 if (sit != kr->slots.end() && sit->second.dev_buf &&
                     sit->second.len == ks.row_bytes)
                     slot = &sit->second;
+                else if (sit != kr->slots.end() && !sit->second.warned) {
+                    /* registered but unservable: this row reads the fd
+                     * again every fault -- print once per slot so the
+                     * demotion is never silent */
+                    sit->second.warned = true;
+                    fprintf(stderr,
+                            "expert_io: %s: residency %s row %llu tier %d "
+                            "demoted to fd read (dev_buf %s, len %llu != "
+                            "row_bytes %llu)\n",
+                            s->label.c_str(), ename(s, kid).c_str(),
+                            (unsigned long long)row, sit->second.tier,
+                            sit->second.dev_buf ? "set" : "null",
+                            (unsigned long long)sit->second.len,
+                            (unsigned long long)ks.row_bytes);
+                }
             }
             if (slot) {
                 res_entries.push_back(EiEntry{kid, row, 0, ks.row_bytes});
@@ -687,6 +710,111 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     }
     *n_out = (int)batch.size();
 
+    /* ---- kernel table emission (router hand-off contract; CSR callers
+     * only): row-major (addr, len) per staged row x key_ids field order,
+     * plus the dense-slot rowmap, written to device in this pass. The
+     * grouped kernels read these and expert_offsets directly; no host-side
+     * re-derivation exists on this path. Every (row, field) must be
+     * placed -- a gap is EI_ERR_INVALID, never a silent hole. ---- */
+    if (table_dev) {
+        if (!is_gpu || n_keys != 9 || n_experts <= 0 || !rowmap_dev) {
+            snprintf(eb, ebn,
+                     "expert_io: %s: csr tables need gpu target, 9 keys, "
+                     "rowmap_dev, n_experts > 0",
+                     s->label.c_str());
+            return EI_ERR_INVALID;
+        }
+        std::map<uint32_t, int> pos;
+        for (int i = 0; i < n_keys; i++) pos[key_ids[i]] = i;
+        std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> byrow;
+        for (Chunk *c : batch)
+            for (auto &e : c->entries) {
+                auto &v = byrow[e.row];
+                if ((int)v.size() != n_keys) v.assign(n_keys, {0, 0});
+                v[pos[e.key_id]] = {(uint64_t)(uintptr_t)c->slab->dev +
+                                        e.offset_in_slab,
+                                    e.length};
+            }
+        for (size_t i = 0; i < res_entries.size(); i++) {
+            auto &e = res_entries[i];
+            auto &v = byrow[e.row];
+            if ((int)v.size() != n_keys) v.assign(n_keys, {0, 0});
+            v[pos[e.key_id]] = {res_addrs[i], e.length};
+        }
+        size_t tbytes = (size_t)n_rows * n_keys * 2 * sizeof(int64_t);
+        size_t need = tbytes + (size_t)n_experts * sizeof(int32_t);
+        if (s->tab_cap < need) {
+            if (s->tab_pinned) cudaFreeHost(s->tab_pinned);
+            s->tab_pinned = nullptr;
+            s->tab_cap = 0;
+            if (cudaHostAlloc(&s->tab_pinned, need,
+                              cudaHostAllocDefault) != cudaSuccess) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: table scratch alloc failed",
+                         s->label.c_str());
+                return EI_ERR_CUDA;
+            }
+            s->tab_cap = need;
+        }
+        int64_t *tt = static_cast<int64_t *>(s->tab_pinned);
+        int32_t *rm = reinterpret_cast<int32_t *>(
+            static_cast<char *>(s->tab_pinned) + tbytes);
+        for (int64_t i = 0; i < n_experts; i++) rm[i] = -1;
+        for (int i = 0; i < n_rows; i++) {
+            const uint64_t r = rows[i];
+            if ((r >= (uint64_t)n_experts) ||
+                (i && rows[i - 1] >= r)) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: csr tables rows must ascend "
+                         "uniquely within [0,%lld)",
+                         s->label.c_str(), (long long)n_experts);
+                return EI_ERR_INVALID;
+            }
+            auto it = byrow.find(r);
+            if (it == byrow.end() || (int)it->second.size() != n_keys) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: csr tables row %llu not fully "
+                         "staged (%zu/%d fields)",
+                         s->label.c_str(), (unsigned long long)r,
+                         it == byrow.end() ? 0 : it->second.size(), n_keys);
+                return EI_ERR_INVALID;
+            }
+            for (int f = 0; f < n_keys; f++) {
+                auto &al = it->second[f];
+                const EiKeySpec &ksf = s->keys[s->key_index[key_ids[f]]];
+                if (!al.first || al.second != ksf.row_bytes) {
+                    snprintf(eb, ebn,
+                             "expert_io: %s: csr tables row %llu field %d "
+                             "(key %s) unplaced or length %llu != row_bytes "
+                             "%llu",
+                             s->label.c_str(), (unsigned long long)r, f,
+                             ename(s, key_ids[f]).c_str(),
+                             (unsigned long long)al.second,
+                             (unsigned long long)ksf.row_bytes);
+                    return EI_ERR_INVALID;
+                }
+                tt[((size_t)i * n_keys + f) * 2] = (int64_t)al.first;
+                tt[((size_t)i * n_keys + f) * 2 + 1] = (int64_t)al.second;
+            }
+            rm[r] = i;
+        }
+        cudaError_t t1 = cudaMemcpyAsync(table_dev, tt, tbytes,
+                                         cudaMemcpyHostToDevice, stream);
+        cudaError_t t2 = cudaMemcpyAsync(rowmap_dev, rm,
+                                         (size_t)n_experts * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, stream);
+        cudaError_t t3 = cudaStreamSynchronize(stream);
+        if (t1 != cudaSuccess || t2 != cudaSuccess || t3 != cudaSuccess) {
+            snprintf(eb, ebn, "expert_io: %s: kernel table H2D: %s",
+                     s->label.c_str(),
+                     cudaGetErrorString(t1 != cudaSuccess
+                                            ? t1
+                                            : (t2 != cudaSuccess ? t2 : t3)));
+            return EI_ERR_CUDA;
+        }
+        if (n_active_out) *n_active_out = n_rows;
+    }
+
     /* ---- resident handle: descriptor-only, no slab, no fd read, no DMA ---- */
     if (!res_entries.empty()) {
         Chunk *rc = new Chunk();
@@ -857,6 +985,7 @@ void ei_close(EiSource *s) {
         delete sl;
     }
     if (s->offs_pinned) cudaFreeHost(s->offs_pinned);
+    if (s->tab_pinned) cudaFreeHost(s->tab_pinned);
     s->ring.teardown();
     delete s;
 }
@@ -881,11 +1010,13 @@ int ei_fault_to_gpu(EiSource *s, const uint32_t *key_ids, int n_keys,
                           n_out, eb, ebn);
 }
 
-int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
-                      const void *expert_offsets_dev, int64_t n_experts,
-                      const uint32_t *key_ids, int n_keys, void *cuda_stream,
-                      uint64_t *out_handles, int max_handles, int *n_out,
-                      char *eb, size_t ebn) {
+static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
+                          const void *expert_offsets_dev, int64_t n_experts,
+                          const uint32_t *key_ids, int n_keys,
+                          void *cuda_stream,
+                          uint64_t *out_handles, int max_handles, int *n_out,
+                          void *table_dev, void *rowmap_dev,
+                          int *n_active_out, char *eb, size_t ebn) {
     if (!s || !expert_offsets_dev || n_experts <= 0 || !key_ids ||
         !out_handles || !n_out)
         return EI_ERR_INVALID;
@@ -920,13 +1051,53 @@ int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
     for (int64_t i = 0; i < n_experts; i++)
         if (s->offs_pinned[i + 1] > s->offs_pinned[i])
             rows.push_back((uint64_t)i);
+    /* census: last active-row set for this key set (single consumer, like
+     * the residency table itself) */
+    s->csr_census[std::vector<uint32_t>(key_ids, key_ids + n_keys)] = rows;
     if (rows.empty()) {
         *n_out = 0;
+        if (n_active_out) *n_active_out = 0;
         return EI_OK;
     }
     return fault_expanded(s, key_ids, n_keys, rows.data(), (int)rows.size(),
                           true, stream, out_handles, max_handles, n_out, eb,
+                          ebn, table_dev, rowmap_dev, n_experts, n_active_out);
+}
+
+int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
+                      const void *expert_offsets_dev, int64_t n_experts,
+                      const uint32_t *key_ids, int n_keys, void *cuda_stream,
+                      uint64_t *out_handles, int max_handles, int *n_out,
+                      char *eb, size_t ebn) {
+    return fault_csr_impl(s, gather_ids_dev, expert_offsets_dev, n_experts,
+                          key_ids, n_keys, cuda_stream, out_handles,
+                          max_handles, n_out, nullptr, nullptr, nullptr, eb,
                           ebn);
+}
+
+int ei_fault_from_csr_tables(EiSource *s, const void *gather_ids_dev,
+                             const void *expert_offsets_dev, int64_t n_experts,
+                             const uint32_t *key_ids, int n_keys,
+                             void *cuda_stream,
+                             uint64_t *out_handles, int max_handles, int *n_out,
+                             void *table_dev, void *rowmap_dev,
+                             int *n_active_out, char *eb, size_t ebn) {
+    return fault_csr_impl(s, gather_ids_dev, expert_offsets_dev, n_experts,
+                          key_ids, n_keys, cuda_stream, out_handles,
+                          max_handles, n_out, table_dev, rowmap_dev,
+                          n_active_out, eb, ebn);
+}
+
+int ei_csr_census(EiSource *s, const uint32_t *key_ids, int n_keys,
+                  uint64_t *rows_out, int cap, char *eb, size_t ebn) {
+    if (!s || !key_ids || n_keys <= 0 || !rows_out || cap <= 0)
+        return EI_ERR_INVALID;
+    auto it = s->csr_census.find(std::vector<uint32_t>(key_ids,
+                                                       key_ids + n_keys));
+    if (it == s->csr_census.end()) return -1;
+    int n = (int)std::min((size_t)cap, it->second.size());
+    for (int i = 0; i < n; i++) rows_out[i] = it->second[i];
+    return (int)it->second.size();
 }
 
 int ei_wait(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
@@ -1076,9 +1247,6 @@ int ei_residency_set(EiSource *s, uint32_t key_id, uint64_t row, int tier,
         return EI_ERR_INVALID;
     }
     EiKeyResidency &kr = s->residency[key_id];
-    size_t words = (ks.n_rows + 63) / 64;
-    if (kr.bitmap.size() != words) kr.bitmap.assign(words, 0);
-    kr.bitmap[row >> 6] |= (uint64_t)1 << (row & 63);
     kr.slots[row] = ResidentSlot{tier, host_buf, dev_buf, len};
     return EI_OK;
 }

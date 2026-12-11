@@ -512,6 +512,51 @@ class WeightSource:
         kid_map = {int(kid): k for k, (kid, _m, _rb) in zip(keys, regs)}
         return table, out, kid_map
 
+    def fault_from_csr_device_tables(self, keys, gather_ids, expert_offsets,
+                                     device):
+        """Router hand-off fault: one engine call faults the active rows AND
+        writes the kernel addressing in the same pass -- placement table
+        (device int64 ``(n_active*9, 2)`` of ``(address, byte_length)``,
+        fields in ``keys`` order, rows ascending) and dense rowmap (device
+        int32 ``(E,)``, ``-1`` = not staged). Nothing about the active set
+        is derived on the host: the returned tensors are the same device
+        buffers the engine filled, and the delivered per-row tensors pin
+        the slabs the table addresses. Returns
+        ``(table, rowmap, n_active, {key: {row: tensor}})``.
+
+        Same fail-loud CSR validation as ``fault_from_csr``; keys must be
+        the nine expert fields of one layer (engine table contract)."""
+        import torch
+        keys, n_experts = self._csr_validate(keys, gather_ids, expert_offsets)
+        if device is None:
+            raise ValueError("fault_from_csr_device_tables: a device is "
+                             "required")
+        dev = self._canon(device)
+        if dev.type != "cuda":
+            raise ValueError("fault_from_csr_device_tables: a cuda device "
+                             "is required")
+        regs = [self._engine_register(k) for k in keys]
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        # the engine writes every rowmap slot on a non-empty batch; -1 fills
+        # the empty-batch case (nothing staged, kernels skip all experts).
+        table = torch.empty((n_experts * 9, 2), dtype=torch.int64, device=dev)
+        rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
+        n_active, triples = self._engine().fault_csr_tables(
+            [r[0] for r in regs], expert_offsets.data_ptr(), n_experts,
+            int(stream), gather_ids.data_ptr(), table.data_ptr(),
+            rowmap.data_ptr())
+        by_key: dict = {}
+        for kid, row, t in triples:
+            by_key.setdefault(kid, {})[row] = t
+        out = {}
+        for (k, (kid, meta, _rb)) in zip(keys, regs):
+            dtype = _SFT_DTYPES[meta.dtype]
+            rows_d = {}
+            for row, t in by_key.get(kid, {}).items():
+                rows_d[row] = t.view(dtype).reshape([1] + meta.shape[1:])
+            out[k] = rows_d
+        return table, rowmap, int(n_active), out
+
     def materialize(self, device, *, allow_cpu: bool = False) -> dict:
         """Read the whole file with every tensor on ``device``.
 

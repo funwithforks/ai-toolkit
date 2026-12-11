@@ -302,6 +302,99 @@ class Magi2ExpertSource:
             # its backward), so a stale mark cannot pin the set forever
             self._held.discard(moe_prefix)
 
+    def prefetch_layer_csr(self, moe_prefix: str, gather_ids,
+                           expert_offsets, device,
+                           hold: bool = False) -> int:
+        """Stage a layer's active experts straight from the router's CSR
+        pair: the active-row derivation, the fault, and the kernel
+        addressing table all happen in the engine (``ei_fault_from_csr_
+        tables``), so no host-side sync or accounting precedes the row
+        supply. Same staging contract as ``prefetch_layer`` (wholesale
+        replace, hold handshake) and the same residency behaviour: pooled
+        rows skip the fd inside the engine. The cpu tier's bulk refresh
+        happens here on the forward side (not during the backward
+        recompute), so each step copies held cpu rows up front exactly
+        once. Returns the staged row count."""
+        if not hold:
+            self.copy_pool_rows(moe_prefix, device)
+        lay = self._blob_layout()
+        if lay is not None:
+            names = [f["name"] for f in lay["fields"]]
+            keys = [f"{moe_prefix}.{BLOB_LEAF}"]
+        else:
+            names = [f"{b}{x}" for b in _EXPERT_BASES
+                     for x in _EXPERT_SUFFIXES]
+            keys = [f"{moe_prefix}.{n}" for n in names]
+        if lay is not None:
+            # blob layout: one key carries the whole slot, so the nine-entry
+            # engine table contract does not apply; keep the host placement
+            # table (2-tuple, consumed by layer_row_table) for this layout
+            table, by_key, kid_map = self._ws.fault_from_csr_table(
+                keys, gather_ids, expert_offsets, device)
+            staged_tables = (table, kid_map)
+        else:
+            table, rowmap, n_active, by_key = (
+                self._ws.fault_from_csr_device_tables(
+                    keys, gather_ids, expert_offsets, device))
+            # engine-written device addressing (table pass); the delivered
+            # tensors in _staged pin the slabs the table addresses
+            staged_tables = (table, rowmap, n_active)
+        rows_d = by_key[keys[0]]
+        dev_tag = str(device)
+        staged: dict = {}
+        if lay is not None:
+            for r in sorted(int(x) for x in rows_d):
+                staged[(r, dev_tag)] = self._blob_fields(
+                    rows_d[r], lay)
+        else:
+            field_dicts = {n: by_key[f"{moe_prefix}.{n}"] for n in names}
+            for r in sorted(int(x) for x in field_dicts[names[0]]):
+                staged[(r, dev_tag)] = {n: field_dicts[n][r] for n in names}
+        self._staged[moe_prefix] = staged
+        self._staged_tables[moe_prefix] = staged_tables
+        if hold:
+            self._held.add(moe_prefix)
+        else:
+            self._held.discard(moe_prefix)
+        return len(rows_d)
+
+    def kernel_tables(self, moe_prefix: str, device):
+        """The grouped kernels' addressing, as the engine wrote it:
+        ``(table, rowmap, n_active, keep)``. table is the device int64
+        ``(n_active*9, 2)`` placement the CSR fault emitted (slice of the
+        engine-filled buffer); keep pins the delivered tensors (and with
+        them the slabs) across the launches. Raises when the layer was
+        not staged through the table pass -- this never fetches."""
+        st = self._staged_tables.get(moe_prefix)
+        if st is None or len(st) != 3:
+            raise RuntimeError(
+                f"magi2: kernel_tables: no engine table for {moe_prefix}; "
+                "prefetch_layer_csr (table pass) must have staged this "
+                "layer -- there is no silent re-fault path")
+        table, rowmap, n_active = st
+        keep = [t for d in self._staged.get(moe_prefix, {}).values()
+                for t in (d.values() if isinstance(d, dict) else [d])]
+        return table[:n_active * 9], rowmap, n_active, keep
+
+    def engine_csr_rows(self, moe_prefix: str):
+        """Active rows of the layer's most recent CSR fault, read back
+        from the engine's census (routing-census tracing only; the fault
+        path itself never consults the host copy)."""
+        lay = self._blob_layout()
+        if lay is not None:
+            keys = [f"{moe_prefix}.{BLOB_LEAF}"]
+        else:
+            keys = [f"{moe_prefix}.{b}{x}" for b in _EXPERT_BASES
+                    for x in _EXPERT_SUFFIXES]
+        eng = self._ws._engine()
+        key_ids = [self._ws._engine_register(k)[0] for k in keys]
+        rc, rows = eng.csr_census(key_ids)
+        if rc < 0:
+            raise RuntimeError(
+                f"magi2: engine census has no record for {moe_prefix} "
+                f"(rc {rc}); a CSR fault must run before reading it")
+        return [int(r) for r in rows]
+
     def release_layer(self, moe_prefix: str) -> None:
         """Drop the layer's staging references (end of one row loop).
         A held prefix is left in place: its consumer owns the release
@@ -333,7 +426,16 @@ class Magi2ExpertSource:
 
     def _layer_prefixes(self) -> list[str]:
         prefixes = {k.rsplit(".", 1)[0] for k in self.expert_keys()}
-        return sorted(prefixes)
+
+        def _order(p: str):
+            # forward layer order: numeric trailing index, so
+            # block.layers.10 follows block.layers.9 (a lexicographic sort
+            # ends at .9 and misplaces the budget remainder)
+            leaf = p.rsplit(".", 1)[-1]
+            n = int(leaf) if leaf.isdigit() else -1
+            return (n, p) if n >= 0 else (float("inf"), p)
+
+        return sorted(prefixes, key=_order)
 
     def _prefix_keys_index(self) -> dict:
         if self._prefix_keys is None:
@@ -547,10 +649,16 @@ class Magi2ExpertSource:
         if pl is None or not pl["cpu_map"] or pl["cpu_arena"] is None:
             return 0
         n = max(pl["cpu_map"].values()) + 1
-        if device is not None and torch.device(device) != self._pool_device:
-            raise RuntimeError(
-                f"magi2: copy_pool_rows on {device} but pools live on "
-                f"{self._pool_device}")
+        if device is not None:
+            # canon both sides first: "cuda" is an alias for the current
+            # device, not a wildcard -- an unindexed name must not pass a
+            # guard meant to catch placement drift
+            want = WeightSource._canon(device)
+            have = WeightSource._canon(self._pool_device)
+            if want != have:
+                raise RuntimeError(
+                    f"magi2: copy_pool_rows on {device} canon {want} but "
+                    f"pools live on {self._pool_device} canon {have}")
         pl["cpu_dev_arena"][:n].copy_(pl["cpu_arena"][:n], non_blocking=True)
         return n * pl["slot_bytes"]
 
@@ -620,6 +728,12 @@ class Magi2ExpertSource:
                     f"{moe_prefix}; prefetch_layer (engine path) must have "
                     "staged this layer -- the table never triggers a fetch "
                     "and there is no silent re-fault or pointer-guess path")
+            if len(st) == 3:
+                raise RuntimeError(
+                    f"magi2: layer_row_table: {moe_prefix} was staged by "
+                    "the CSR table pass; its addressing lives on device -- "
+                    "use kernel_tables(), this host round-trip serves only "
+                    "the legacy row-list prefetch")
             table, kid_map = st
             name_to_kid = {k.rsplit(".", 1)[-1]: kid
                            for kid, k in kid_map.items()}

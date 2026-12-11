@@ -1762,18 +1762,21 @@ class CoreMultiHeadMoE(nn.Module):
         NE = self.d_expert
         S = x_heads.size(0)
         device = x_heads.device
-        offs = expert_offsets.tolist()
-        active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]
-        self._record_route_bitmap(offs, active)
         T = gather_ids.shape[0]
         # _keep pins the delivered tensors across the launches (staged slabs
-        # are additionally held by the source until release_layer)
-        table, _keep = self._kernel_row_table(active, device)
-        rowmap = torch.full((HE,), -1, dtype=torch.int32, device=device)
-        if active:
-            rowmap[torch.tensor(active, dtype=torch.long,
-                                device=device)] = torch.arange(
-                len(active), dtype=torch.int32, device=device)
+        # are additionally held by the source until release_layer). The
+        # engine arm takes placement and rowmap straight from the CSR table
+        # pass -- nothing about the active set is derived or synced here;
+        # only the resident/attached arm still runs the host-side bookkeeping
+        # (it has no engine to hand the work to).
+        src = getattr(self, "expert_source", None)
+        if (getattr(self, "experts_detached", False) and src is not None
+                and getattr(src, "engine_enabled", False)):
+            table, rowmap, n_staged, _keep = self._engine_kernel_supply(
+                expert_offsets, device)
+        else:
+            table, rowmap, n_staged, _keep = self._host_kernel_supply(
+                expert_offsets, device)
         q = torch.empty(T, DH // 2, dtype=torch.uint8, device=device)
         a_s = torch.empty(T, DH // 16, dtype=torch.uint8, device=device)
         hidden = torch.empty(T, NE, dtype=torch.bfloat16, device=device)
@@ -1797,7 +1800,7 @@ class CoreMultiHeadMoE(nn.Module):
                                       q, a_s, variant_gu)
         torch.ops.magi2.moe_gu_grouped(q, a_s, expert_offsets, table,
                                        rowmap, hidden, err, variant_gu,
-                                       len(active), gate_pre=gate_pre,
+                                       n_staged, gate_pre=gate_pre,
                                        up_pre=up_pre)
         qh = torch.empty(T, NE // 2, dtype=torch.uint8, device=device)
         h_s = torch.empty(T, NE // 16, dtype=torch.uint8, device=device)
@@ -1807,7 +1810,7 @@ class CoreMultiHeadMoE(nn.Module):
         torch.ops.magi2.moe_down_grouped(qh, h_s, expert_offsets, table,
                                          rowmap, probs.float(), gather_ids,
                                          topk_indices, slot_out, err,
-                                         variant_down, len(active),
+                                         variant_down, n_staged,
                                          rows_out=out_rows)
         y = torch.empty(S, self.num_heads, DH, dtype=torch.float32,
                         device=device)
@@ -1837,19 +1840,21 @@ class CoreMultiHeadMoE(nn.Module):
         S = x_heads.size(0)
         T = gather_ids.shape[0]
         device = x_heads.device
-        offs = expert_offsets.tolist()
-        active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]
-        # the staged bytes arrive through the engine hold flow: the
+        # The staged bytes arrive through the engine hold flow: the
         # checkpointing recompute of this layer's forward prefetched with
-        # hold=True and this backward consumes it (ruling: the card's
-        # sanctioned grad-step shape; an unheld kernel backward raises
-        # through the table's named refusal, it never fetches)
-        table, _keep = self._kernel_row_table(active, device)
-        rowmap = torch.full((HE,), -1, dtype=torch.int32, device=device)
-        if active:
-            rowmap[torch.tensor(active, dtype=torch.long,
-                                device=device)] = torch.arange(
-                len(active), dtype=torch.int32, device=device)
+        # hold=True (same CSR table pass), and this backward consumes the
+        # device tables it wrote (ruling: the card's sanctioned grad-step
+        # shape; a missing held table raises through the source's named
+        # refusal, it never fetches). The resident/attached arm keeps the
+        # host-side derivation -- no engine exists on that path.
+        src = getattr(self, "expert_source", None)
+        if (getattr(self, "experts_detached", False) and src is not None
+                and getattr(src, "engine_enabled", False)):
+            table, rowmap, n_staged, _keep = self._engine_kernel_supply(
+                expert_offsets, device)
+        else:
+            table, rowmap, n_staged, _keep = self._host_kernel_supply(
+                expert_offsets, device)
         variant_gu = getattr(self, "expert_kernel_variant_gu",
                              getattr(self, "expert_kernel_variant",
                                      "default"))
@@ -1880,7 +1885,7 @@ class CoreMultiHeadMoE(nn.Module):
         grad_h = torch.empty(T, NE, dtype=torch.float32, device=device)
         torch.ops.magi2.moe_down_dgrad(qg, gsf, expert_offsets, table,
                                        rowmap, grad_h, err, variant_down,
-                                       len(active))
+                                       n_staged)
         # -- swiglu backward + both gradient quants in one fused op (the
         # aten-differentiated expressions; no fp32 [T, NE] temporaries
         # between the dgrad launches) --
@@ -1894,11 +1899,62 @@ class CoreMultiHeadMoE(nn.Module):
                               device=device)
         torch.ops.magi2.moe_gu_dgrad(q1, s1, q2, s2, expert_offsets, table,
                                      rowmap, gather_ids, topk_indices,
-                                     slot_gx, err, variant_gu, len(active))
+                                     slot_gx, err, variant_gu, n_staged)
         grad_x = torch.empty(S, NH, DH, dtype=torch.float32, device=device)
         torch.ops.magi2.moe_down_reduce(slot_gx, grad_x)
         _check_err(err)
         return grad_x.to(x_heads.dtype), grad_p.to(probs.dtype)
+
+    def _engine_kernel_supply(self, expert_offsets, device):
+        """Kernel addressing on the sanctioned engine arm: the CSR table
+        pass wrote placement and rowmap on device inside the fault, so
+        Python reads nothing back and syncs nowhere -- it hands the
+        engine-built tensors to the launches and pins the delivered slabs.
+        Returns ``(table, rowmap, n_staged, keep)``; raises when the layer
+        was not staged through the table pass. The blob layout stages one
+        slot key (no nine-entry device table exists), so it keeps the
+        host-side derivation like the resident arm."""
+        src = self.expert_source
+        if src is None:
+            raise RuntimeError(
+                "magi2: detached tier has no expert_source attached; "
+                "nothing addresses this layer for the kernel arm")
+        if src.layout == "blob":
+            return self._host_kernel_supply(expert_offsets, device)
+        table, rowmap, n_staged, keep = src.kernel_tables(self.expert_prefix,
+                                                          device)
+        self._record_route_bitmap_engine(src)
+        return table, rowmap, n_staged, keep
+
+    def _record_route_bitmap_engine(self, src) -> None:
+        """Per-step routing census on the engine arm, read from the
+        engine's CSR record (this arm has no host active list, and the
+        census must not create one). No-op outside a traced call."""
+        data = _ROUTE_COLLECTOR["data"]
+        if data is None:
+            return
+        he = self.flatten_num_experts
+        bm = bytearray((he + 7) // 8)
+        for e in src.engine_csr_rows(self.expert_prefix):
+            bm[e >> 3] |= 1 << (e & 7)
+        data[self.expert_prefix] = bytes(bm)
+
+    def _host_kernel_supply(self, expert_offsets, device):
+        """Resident/attached arm: no engine exists on this path, so the
+        active rows, rowmap, and placement table are still derived
+        host-side from the CSR. Returns
+        ``(table, rowmap, n_staged, keep)``."""
+        HE = self.flatten_num_experts
+        offs = expert_offsets.tolist()
+        active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]
+        self._record_route_bitmap(offs, active)
+        table, _keep = self._kernel_row_table(active, device)
+        rowmap = torch.full((HE,), -1, dtype=torch.int32, device=device)
+        if active:
+            rowmap[torch.tensor(active, dtype=torch.long,
+                                device=device)] = torch.arange(
+                len(active), dtype=torch.int32, device=device)
+        return table, rowmap, len(active), _keep
 
     def _kernel_row_table(self, active, device):
         """The (row, field) -> (address, length) table the grouped kernels
@@ -1992,12 +2048,12 @@ class CoreMultiHeadMoE(nn.Module):
             # layer's _ExpertLayerFn.backward consumes them from the slabs
             # instead of re-faulting every row from disk. The initial
             # forward and the no_grad arms run at id -1 and keep the
-            # release-at-loop-boundary flow.
+            # release-at-loop-boundary flow. The router's CSR pair is handed
+            # to the engine directly: the active-row set is derived in C++
+            # (ei_fault_from_csr) and no host sync precedes the fault here.
             in_backward = torch._C._current_graph_task_id() != -1
-            counts = expert_offsets[1:] - expert_offsets[:-1]
-            active = counts.nonzero().flatten().tolist()
-            if active:
-                src.prefetch_layer(self.expert_prefix, active, x_heads.device,
+            src.prefetch_layer_csr(self.expert_prefix, gather_ids,
+                                   expert_offsets, x_heads.device,
                                    hold=in_backward)
         out = _ExpertLayerFn.apply(self, x_heads, gather_ids, probs,
                                    expert_offsets, topk_indices)

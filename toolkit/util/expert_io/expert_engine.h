@@ -127,6 +127,34 @@ int ei_fault_from_csr(EiSource *src, const void *gather_ids_dev,
                       uint64_t *out_handles, int max_handles, int *n_out,
                       char *errbuf, size_t errbuf_len);
 
+/* Router hand-off form of the CSR fault: same batch expansion, plus the
+ * addressing the grouped expert kernels consume, written by the engine to
+ * device buffers in the same pass (no host-side re-derivation anywhere):
+ *   table_dev  -- device int64 [n_active*n_keys, 2]: (addr, len) pairs,
+ *     row-major over ascending active rows, fields in key_ids order.
+ *     Resident rows carry their slot device address; staged rows carry
+ *     slab_base + offset_in_slab. Caller sizes n_experts*n_keys*2.
+ *   rowmap_dev -- device int32 [n_experts]: dense staged slot per row,
+ *     -1 for rows with zero token count (kernels skip those).
+ *   n_active_out -- host int: rows with nonzero count.
+ * Every (row, key) must be placed by the expansion; a missing pair is
+ * EI_ERR_INVALID, never a silent gap. */
+int ei_fault_from_csr_tables(EiSource *src, const void *gather_ids_dev,
+                             const void *expert_offsets_dev, int64_t n_experts,
+                             const uint32_t *key_ids, int n_keys,
+                             void *cuda_stream,
+                             uint64_t *out_handles, int max_handles, int *n_out,
+                             void *table_dev, void *rowmap_dev,
+                             int *n_active_out,
+                             char *errbuf, size_t errbuf_len);
+
+/* Active rows of the most recent ei_fault_from_csr* for this key set
+ * (router census source): copies up to cap rows into rows_out, returns
+ * the count, or -1 when no CSR fault has been recorded for these keys. */
+int ei_csr_census(EiSource *src, const uint32_t *key_ids, int n_keys,
+                  uint64_t *rows_out, int cap,
+                  char *errbuf, size_t errbuf_len);
+
 /* Block until every read (and, for GPU slabs, the DMA event) completed.
  * Propagates asynchronous errors once, loudly. */
 int ei_wait(EiSource *src, uint64_t handle, char *errbuf, size_t errbuf_len);

@@ -13,6 +13,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <stdexcept>
@@ -24,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-4"
+#define EI_ABI_VERSION "ei-abi-5"
 
 namespace {
 
@@ -33,6 +34,19 @@ struct HandleRef {
     uint64_t handle;
     std::shared_ptr<std::atomic<int>> refs;
 };
+
+/* Finish a published batch; if any leg failed, release the published
+ * handles so no chunk/slab is stranded (no delivered tensors exist to run
+ * the deleter on this path). */
+static int finish_release(EiSource *src, uint64_t *handles, int nh, char *eb,
+                          size_t ebn) {
+    int rc = ei_finish(src, handles, nh, eb, ebn);
+    if (rc != EI_OK) {
+        char e2[512];
+        for (int i = 0; i < nh; i++) ei_release(src, handles[i], e2, sizeof(e2));
+    }
+    return rc;
+}
 
 class Engine {
   public:
@@ -100,7 +114,8 @@ class Engine {
                      : ei_fault_to_cpu(src(), key_ids.data(), (int)key_ids.size(),
                                        rows.data(), (int)rows.size(), handles,
                                        1024, &nh, eb, sizeof(eb));
-            if (rc == EI_OK) rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
+            if (rc == EI_OK)
+                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
@@ -133,7 +148,8 @@ class Engine {
                 (int)key_ids.size(),
                 (void *)(intptr_t)stream, handles, 1024, &nh,
                 eb, sizeof(eb));
-            if (rc == EI_OK) rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
+            if (rc == EI_OK)
+                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
@@ -163,7 +179,8 @@ class Engine {
                      : ei_fault_to_cpu(src(), key_ids.data(), (int)key_ids.size(),
                                        rows.data(), (int)rows.size(), handles,
                                        1024, &nh, eb, sizeof(eb));
-            if (rc == EI_OK) rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
+            if (rc == EI_OK)
+                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
@@ -190,7 +207,8 @@ class Engine {
                 (int)key_ids.size(),
                 (void *)(intptr_t)stream, handles, 1024, &nh,
                 eb, sizeof(eb));
-            if (rc == EI_OK) rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
+            if (rc == EI_OK)
+                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
@@ -198,6 +216,57 @@ class Engine {
         py::list entries;
         py::list out = deliver(handles, nh, eb, &entries);
         return py::make_tuple(entries, out);
+    }
+
+    /* Router hand-off (table pass): CSR fault that also has the engine
+     * write the kernel placement table (device int64 [n_active*9, 2]
+     * (addr,len), fields in key_ids order, rows ascending) and the dense
+     * rowmap (device int32 [n_experts], -1 = not staged) in the same pass.
+     * Returns (n_active, [(key_id, row, uint8 1-D tensor)]). Callers own
+     * the device buffers; contents are filled by the engine. */
+    py::tuple fault_csr_tables(const std::vector<uint32_t> &key_ids,
+                               int64_t offsets_dev_ptr, int64_t n_experts,
+                               int64_t stream, int64_t gather_ids_dev_ptr,
+                               int64_t table_dev_ptr, int64_t rowmap_dev_ptr) {
+        uint64_t handles[1024];
+        int nh = 0, n_active = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = ei_fault_from_csr_tables(
+                src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
+                                          : nullptr,
+                (void *)(intptr_t)offsets_dev_ptr,
+                n_experts, key_ids.data(),
+                (int)key_ids.size(),
+                (void *)(intptr_t)stream, handles, 1024, &nh,
+                (void *)(intptr_t)table_dev_ptr,
+                (void *)(intptr_t)rowmap_dev_ptr, &n_active,
+                eb, sizeof(eb));
+            if (rc == EI_OK)
+                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
+        }
+        if (rc != EI_OK) {
+            throw std::runtime_error(eb);
+        }
+        return py::make_tuple(n_active, deliver(handles, nh, eb));
+    }
+
+    /* Census: active rows of the most recent CSR fault for this key set.
+     * Returns (rc, rows); rc >= 0 is the full count (rows capped at the
+     * 65536-entry readback), -1 no record, -2 invalid arguments. */
+    py::tuple csr_census(const std::vector<uint32_t> &key_ids) {
+        std::vector<uint64_t> buf(65536);
+        char eb[512];
+        int rc = ei_csr_census(src(), key_ids.data(), (int)key_ids.size(),
+                               buf.data(), (int)buf.size(), eb, sizeof(eb));
+        if (rc == EI_ERR_INVALID) throw std::runtime_error(eb);
+        py::list rows;
+        if (rc > 0)
+            for (int i = 0; i < std::min(rc, (int)buf.size()); i++)
+                rows.append((int64_t)buf[i]);
+        return py::make_tuple(rc, rows);
     }
 
     /* Residency (pool-tier): mark (key_id,row) resident in the gpu (tier 1)
@@ -343,6 +412,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("fault_csr_table", &Engine::fault_csr_table, py::arg("key_ids"),
              py::arg("offsets_dev_ptr"), py::arg("n_experts"),
              py::arg("stream") = 0, py::arg("gather_ids_dev_ptr"))
+        .def("fault_csr_tables", &Engine::fault_csr_tables,
+             py::arg("key_ids"), py::arg("offsets_dev_ptr"),
+             py::arg("n_experts"), py::arg("stream") = 0,
+             py::arg("gather_ids_dev_ptr") = 0, py::arg("table_dev_ptr"),
+             py::arg("rowmap_dev_ptr"))
+        .def("csr_census", &Engine::csr_census, py::arg("key_ids"))
         .def("residency_set", &Engine::residency_set, py::arg("key_id"),
              py::arg("row"), py::arg("tier"), py::arg("host_buf"),
              py::arg("dev_buf"), py::arg("len"))
