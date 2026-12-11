@@ -1752,11 +1752,10 @@ class CoreMultiHeadMoE(nn.Module):
         reachable only as the campaign's loop/legacy arms. Any kernel
         failure raises; there is no fallback.
 
-        ``retain`` gates the backward's operand copies (pre-activations and
-        the un-weighted down rows, ~2x T*NE fp32 + T*DH fp32). The
-        autograd node passes False when nothing needs a grad -- a sampling
-        pass has no consumer for expert-width retention; the node and the
-        grader-side arms take the True path and keep their bytes."""
+        ``retain`` controls the backward's operand copies (pre-activations
+        and the un-weighted down rows). The autograd node passes False
+        when no input needs a grad, skipping the expert-width allocations
+        and the kernel write branches entirely."""
         from .magi2_moe_kernels import _check_err
         DH = self.d_head
         HE = self.flatten_num_experts
@@ -1778,11 +1777,8 @@ class CoreMultiHeadMoE(nn.Module):
         q = torch.empty(T, DH // 2, dtype=torch.uint8, device=device)
         a_s = torch.empty(T, DH // 16, dtype=torch.uint8, device=device)
         hidden = torch.empty(T, NE, dtype=torch.bfloat16, device=device)
-        # the backward consumes these; keeping them is what lets it skip
-        # running the forward a second time. With no grad-bearing input the
-        # node passes retain=False and the ops skip the writes (the ops
-        # accept the pair as None, rows_out too -- slot_out still carries
-        # the reduce)
+        # the backward reads these to skip a forward recompute; with
+        # retain=False the ops take their no-write branches
         if retain:
             gate_pre = torch.empty(T, NE, dtype=torch.float32, device=device)
             up_pre = torch.empty(T, NE, dtype=torch.float32, device=device)

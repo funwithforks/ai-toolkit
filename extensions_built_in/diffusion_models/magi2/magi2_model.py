@@ -74,18 +74,14 @@ _CJK_PRETOKENIZER_PATTERN = _cjk_pattern()
 def magi2_save_video_function(
     self, image, count=0, max_count=0, **kwargs
 ):
-    """Video (+audio) samples save as mp4 -- the producer release's own
-    writer chain (``pipeline.py`` _save_video/_mux_audio, Apache-2.0,
-    (c) SandAI), the route plan card T5 approved: PyAV libx264 at the
-    fractional frame rate, waveform through soundfile, mux with the
-    system ffmpeg (``-c:v copy -c:a aac``, replace, remove the wav).
-    The diffusers ``encode_video`` route was tried first (owner call) and
-    rejected by evidence: its wrapper casts ``rate=int(fps)`` (12.5 -> 12,
-    video track 4% long) and its PyAV audio path faults on the installed
-    av 16.0.1 (packets from the lazily-opened aac codec carry no
-    time_base -- "Cannot rebase to zero time" / SIGFPE). ``image`` is the
-    dict assembled by ``decode_staged_samples``; the audio keys pop when
-    the clip has no soundtrack."""
+    """Save one staged sample dict ({video, fps, audio, audio_sample_rate,
+    output_path}) as mp4: PyAV libx264 at the fractional frame rate, the
+    waveform through soundfile, then a system-ffmpeg mux
+    (``-c:v copy -c:a aac``, replace-then-remove). A failed mux raises;
+    without audio the video saves alone.
+
+    Based on the MAGI-2 preview release writer chain (Apache-2.0,
+    Copyright (c) 2026 SandAI)."""
     from fractions import Fraction
 
     import av
@@ -163,8 +159,7 @@ def magi2_save_video_function(
 
 
 def blank_log_image_function(self, *args, **kwargs):
-    # wandb logging of mp4s with audio is not wired (same no-op as the H3
-    # family); the file on disk is the record
+    # wandb logging of mp4s with audio is not wired
     return
 
 
@@ -175,15 +170,12 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
     vae_id = "wan_2.2_vae"
     # audio side: Stable Audio Open, loaded in its own phase-1 pass
     audio_vae_id = "stable_audio_open"
-    # the shipped preview release samples (and trained) on a shift-7 flow
-    # schedule (configs/magi2_preview.json evaluation_config.shift; the
-    # pydantic 5.0 default is overridden there). Seeds both the train
-    # scheduler and -- as the model_kwargs ``sample_shift`` override -- the
-    # sample schedule. Training-side distribution selection stays on the
-    # config ``timestep_type`` channel; this value only rides the scheduler.
+    # flow-schedule shift: seeds the train scheduler and the sample
+    # schedule (model_kwargs ``sample_shift`` overrides the sample side).
+    # The MAGI-2 preview release ships 7.0.
     sigma_shift = 7.0
-    # staged sampling: denoise with the transformer alone, decode with one
-    # vae at a time (docs/guide/phased-loading--staged-sampling.md)
+    # denoise runs with the transformer alone; decode loads one vae at a
+    # time in decode_staged_samples
     staged_sampling = True
 
     def __init__(
@@ -217,8 +209,7 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         return packing.align_num_frames_down
 
     def get_model_has_grad(self):
-        # base weights are frozen (trainable grads live on the LoRA network);
-        # the H3 answer for the device-state record
+        # base weights are frozen; trainable grads live on the LoRA network
         return False
 
     def get_te_has_grad(self):
@@ -298,16 +289,11 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         """DiT audio rows (B, L, 64) fp32 -> real-time stereo waveform
         (B, 2, L*1764) fp32 at 44.1 kHz.
 
-        The member decode (``StableAudioOpenVAE.decode``) is the exact
-        inverse of the class ``encode``, which consumes the 512/441-
-        stretched waveform -- so it lands on ``L*2048`` samples in the
-        STRETCHED time domain and the consumer MUST undo the stretch:
-        Fourier resample by 441/512 (same scipy kernel family as the
-        encode side) to ``L*1764`` samples = L/25 s at the 25-rows/s
-        nominal rate. Omitting it plays decoded audio 16% fast (caught by
-        owner listen 2026-12-02; ``plans/magi2-phase12.md`` T2 card).
-        The audio vae must be resident -- ``decode_staged_samples`` owns
-        the one-at-a-time load/free."""
+        The member ``StableAudioOpenVAE.decode`` returns the stretched-time
+        domain (L*2048 samples, the inverse of the 512/441 stretch that
+        ``encode_audio`` feeds the encoder), so the waveform is
+        Fourier-resampled by 441/512 to L*1764 samples = L/25 s. The audio
+        vae must be resident; ``decode_staged_samples`` owns its load."""
         if self.audio_vae is None:
             raise RuntimeError(
                 "magi2: decode_audio_latents needs the audio vae resident; "
@@ -1056,13 +1042,10 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
 
     @classmethod
     def get_train_scheduler(cls):
-        # flow matching (x_t = (1-sigma)x0 + sigma*noise); the training-side
-        # sigma sampling follows config timestep_type in the train loop, the
-        # inference-side schedule arrives with the sampler. The shift value
-        # (configs/magi2_preview.json, shipped 7.0) rides the scheduler
-        # object so a config 'shift'-family timestep_type consumes it; the
-        # sample schedule reads the same value (model_kwargs ``sample_shift``
-        # override).
+        # flow matching (x_t = (1-sigma)x0 + sigma*noise); the training
+        # distribution follows config timestep_type in the train loop, and
+        # the sample schedule reads the same shift (model_kwargs
+        # ``sample_shift`` overrides it).
         from toolkit.samplers.custom_flowmatch_sampler import (
             CustomFlowMatchEulerDiscreteScheduler,
         )
@@ -1096,11 +1079,9 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         generator,
         extra,
     ):
-        """Staged sample round: run the joint video+audio denoise and return
-        the latents payload dict (pixels/waveforms arrive later, in
-        ``decode_staged_samples``, one vae at a time). Text-to-(video+audio)
-        only; any control conditioning raises -- staged models must own the
-        conditioning they serve."""
+        """Run one staged sample: joint video+audio denoise, returning the
+        latents payload dict; ``decode_staged_samples`` produces the media
+        later. Text-to-video(+audio) only; control conditioning raises."""
         for attr in ("ctrl_img", "ctrl_latent", "ctrl_video", "ctrl_mask",
                      "ctrl_depth", "ctrl_line", "ctrl_pose"):
             if getattr(gen_config, attr, None) is not None:
@@ -1139,11 +1120,10 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         )
 
     def decode_staged_samples(self, staged_samples):
-        """Staged decode phase, one vae at a time (the H3 shape): the video
-        vae arrives through the registry, decodes every payload, and is
-        freed before the audio vae arrives; both are gone before the mp4s
-        are assembled and written. Frees go through MemoryManager; each
-        load prints its reason."""
+        """Decode the staged payloads, one vae at a time: the video vae
+        decodes every payload and is freed before the audio vae loads;
+        both are gone before the files are written. Frees go through
+        MemoryManager."""
         from PIL import Image
 
         from toolkit.memory_management import MemoryManager
@@ -1200,13 +1180,11 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
 
 
 class Magi2Pipeline:
-    """Sample pipeline: initial-latent draws (producer order: video then
-    audio -- the audio stream is a generated modality riding the packed
-    sequence, ``inference_engine.py:483-503``), the shared shift schedule
-    on two ``FlowUniPCMultistepScheduler`` instances, and the joint
-    denoise through ``Magi2PreviewSampler``. The latents stay fp32 the
-    whole loop; the DiT keeps its shipped precision mix, exactly as in
-    the training forward."""
+    """Sample pipeline: initial-latent draws (video, then audio), a shared
+    shift schedule on two ``FlowUniPCMultistepScheduler`` instances, and
+    the joint video+audio denoise through ``Magi2PreviewSampler``.
+    Latents stay fp32 through the loop; the DiT keeps its shipped
+    precision mix."""
 
     def __init__(self, model):
         self.model = model
@@ -1259,8 +1237,7 @@ class Magi2Pipeline:
 
         dev = model.device_torch
         mkw = model.model_config.model_kwargs
-        # shipped values: shift 7.0 (class attr), video CFG from the sample
-        # config, audio CFG 7.0 (model_kwargs override)
+        # video CFG comes from the sample config; audio CFG from model_kwargs
         shift = float(mkw.get("sample_shift", model.sigma_shift))
         video_scale = float(guidance_scale)
         audio_scale = float(mkw.get("audio_guidance_scale", 7.0))
@@ -1274,8 +1251,8 @@ class Magi2Pipeline:
         if latents is not None:
             video = latents.to(dev, torch.float32)
         else:
-            # producer draw order (inference_engine.py:483-503): video
-            # first, then the audio rows advance the RNG
+            # draw order follows the producer release: video first, then
+            # the audio rows
             video = randn_tensor(
                 (1, packing.LATENT_CHANNELS, T, h_lat, w_lat),
                 generator=generator, device=dev, dtype=torch.float32)
@@ -1309,11 +1286,8 @@ class Magi2Pipeline:
 
         def _cb(step_idx, _n):
             now = time.perf_counter()
-            mem = torch.cuda.memory_allocated() / 2**30
-            peak = torch.cuda.max_memory_allocated() / 2**30
             print(f"magi2 sample step {step_idx + 1}/{total} "
-                  f"t={int(t_list[step_idx])} last_s={now - last[0]:.2f} "
-                  f"dev_alloc_gib={mem:.2f} dev_peak_gib={peak:.2f}")
+                  f"t={int(t_list[step_idx])} last_s={now - last[0]:.2f}")
             last[0] = now
 
         sampler.step_callback = _cb

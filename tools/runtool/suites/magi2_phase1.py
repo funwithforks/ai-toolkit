@@ -96,9 +96,7 @@ _MARKERS = {
         r"size=(?P<h>\d+)x(?P<w>\d+) frames=(?P<frames>\d+)",
     "sample_step":
         r"magi2 sample step (?P<i>\d+)/(?P<n>\d+) t=(?P<t>\d+) "
-        r"last_s=(?P<s>[\d.]+)"
-        r"(?: dev_alloc_gib=(?P<alloc>[\d.]+)"
-        r" dev_peak_gib=(?P<peak>[\d.]+))?",
+        r"last_s=(?P<s>[\d.]+)",
     "sample_done":
         r"magi2 sample done steps=(?P<steps>\d+) "
         r"video=\((?P<vshape>[^)]*)\) video_finite=(?P<vfin>[01]) "
@@ -239,7 +237,6 @@ _METRICS = {
     "sample_step_s_mean": "mean per-step seconds (step lines, first step "
                           "excluded: it carries the pre-loop setup)",
     "sample_step_s_max": "worst per-step seconds",
-    "sample_dev_peak_gib": "device allocator peak GiB seen at a step boundary",
     "sample_shift": "shift the schedule ran with (start line)",
     "sample_video_cfg": "video guidance scale (start line)",
     "sample_audio_cfg": "audio guidance scale (start line)",
@@ -1702,8 +1699,7 @@ def _parse(paths: RunPaths, params):
               "sample_step_s_mean", "sample_step_s_max", "sample_shift",
               "sample_video_cfg", "sample_audio_cfg", "sample_finite",
               "sample_v_std", "sample_a_std", "sample_video_shape",
-              "sample_audio_shape", "sample_dev_peak_gib",
-              "samples_written", "mp4_frames",
+              "sample_audio_shape", "samples_written", "mp4_frames",
               "mp4_fps", "mp4_dur_s", "mp4_w", "mp4_h", "audio_codec",
               "audio_sr", "audio_s"):
         out[k] = data.get(k)
@@ -1821,9 +1817,6 @@ def _sample_trace(paths, out):
         tail = vals[1:] or vals
         out["sample_step_s_mean"] = round(sum(tail) / len(tail), 2)
         out["sample_step_s_max"] = round(max(tail), 2)
-        peaks = [float(st["peak"]) for st in steps if st.get("peak")]
-        if peaks:
-            out["sample_dev_peak_gib"] = round(max(peaks), 2)
     if dones:
         d = dones[-1]
         out["sample_steps"] = int(d["steps"])
@@ -1841,12 +1834,11 @@ def _sample_trace(paths, out):
 
 
 def _readback_step0(paths, summary, cfg_path, job_dir):
-    """Step-0 arm: the written mp4s answer for the whole pipeline. Shape
-    expectations are derived from the run's own merged config (sample block)
-    plus the packing grid -- the suite hardcodes no template values.
-    ffprobe grades frames/fps/size and the audio stream (codec, rate,
-    duration); duration checks the inverse 441/512 stretch actually ran
-    (wrong domain plays 16% off, the T2 ruling)."""
+    """Step-0 arm: grade the written mp4s. Shape expectations are derived
+    from the run's merged config (sample block) plus the packing grid.
+    ffprobe checks frames/fps/size and the audio stream (codec, rate,
+    duration); the audio duration also verifies the waveform was
+    resampled out of the 512/441 stretched domain."""
     import glob
     import subprocess
 
@@ -2113,9 +2105,8 @@ SUITE = _kit.suite(
     suite_id="magi2_phase1",
     variants=("v1",),
     metrics=_METRICS,
-    # ceiling covers the step0 arm's worst case (100-step desktop run in
-    # expert-offload mode plus load and readback); other arms end long
-    # before this
+    # ceiling covers full-length step-0 sampling runs plus load and
+    # readback
     timeout_s=6 * 3600,
     retention="disposable",
     desc="MAGI-2 phase-1 dual-vae acceptance (run.py): cold/warm gates for "

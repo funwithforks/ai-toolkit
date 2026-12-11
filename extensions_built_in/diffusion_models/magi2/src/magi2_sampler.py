@@ -1,23 +1,18 @@
 """MAGI-2 preview denoise loop: the joint video+audio sampler.
 
-Transcribed from the producer release ``inference/pipeline/sampler.py``
-(``Magi2PreviewSampler.sample/step/cfg_velocity``, :121-500) with the
-shipped-preview simplifications: the guidance branches run as separate
-single-sample forwards (producer ``MAGI2_CFG_SEQUENTIAL``, packaged
-default, ``fork_env.py:20``) so the fork's single-sample packer in
-``packing.build_stream_inputs`` serves the loop unchanged; skimmed-CFG,
+Based on the MAGI-2 preview release sampler module (Magi2PreviewSampler
+.sample/step/cfg_velocity, Apache-2.0, Copyright (c) 2026 SandAI). The
+guidance branches run as separate single-sample forwards, the release's
+packaged MAGI2_CFG_SEQUENTIAL form, so the single-sample packer in
+``packing.build_stream_inputs`` serves the loop unchanged. Skimmed-CFG,
 cfg-rescale, cfg-trick and dynamic-CFG are off in the released preview
-config and are not ported (``use_negative_prompt`` is a sampling-prompt
-choice, not sampler code). The model output IS the velocity and feeds
-``FlowUniPCMultistepScheduler.step`` directly (prediction space matches
-the training forward, ``magi2_model.get_noise_prediction``).
+configuration and are not implemented here.
 
-CFG combination is the producer's linear guidance per stream
-(``sampler.py:449-451, 465-467``): ``v = v_uncond + scale * (v_cond -
-v_uncond)`` with independent video/audio scales, applied BEFORE the
-scheduler step. The two streams are denoised jointly in one forward per
-branch: video, audio and text rows ride one packed sequence with their
-own modality tags.
+CFG is the linear per-stream combination
+``v = v_uncond + scale * (v_cond - v_uncond)`` with independent video
+and audio scales, applied before each stream's UniPC scheduler step.
+Video, audio and text rows ride one packed sequence with their own
+modality tags, so one forward denoises both streams jointly.
 """
 
 from __future__ import annotations
@@ -82,16 +77,13 @@ class Magi2PreviewSampler:
         audio_scheduler,
         t_list: torch.Tensor,                  # int64 grid from set_timesteps
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Producer ``Magi2PreviewSampler.sample`` (sampler.py:121-172),
-        sequential-branch form. Each step runs one forward per guidance
-        branch (identical predictions up to fp ordering, half the live
-        tokens), combines them with the per-stream linear CFG, then steps
-        each stream's own scheduler on the exact int64 ``t``."""
+        """Denoise loop: per step, one forward per guidance branch, the
+        per-stream linear CFG, then each stream's scheduler step on the
+        exact int64 ``t`` (``step()`` resolves the schedule index by
+        equality on the grid ``set_timesteps`` produced)."""
         for step_idx, t in enumerate(t_list):
             if self.step_callback is not None:
                 self.step_callback(step_idx, len(t_list))
-            # float() then scalar tensor: sigma must stay exact on the
-            # 1000 grid the scheduler keyed (index_for_timestep equality)
             sigma = (t.to(torch.float32) / 1000.0).reshape(())
 
             v_cond, a_cond = self._forward_branch(
