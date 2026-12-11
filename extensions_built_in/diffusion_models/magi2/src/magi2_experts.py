@@ -400,11 +400,16 @@ class Magi2ExpertSource:
 
     def set_census(self, on: bool) -> None:
         """Arm/disarm the engine's CSR census recording (the routing-trace
-        feed; the fault path pays nothing while disarmed). No-op when no
-        engine exists yet -- resident/loop arms never create one for this."""
-        eng = getattr(self._ws, "_ei_engine", None)
-        if eng is not None:
-            eng.set_census(bool(on))
+        feed; the fault path pays nothing while disarmed). Called from the
+        trainer's trace block before the first fault of the step, so it
+        brings the engine up: an arm that skipped a not-yet-created engine
+        would leave the traced steps with no record."""
+        if not on:
+            eng = getattr(self._ws, "_ei_engine", None)
+            if eng is not None:
+                eng.set_census(False)
+            return
+        self._ws._engine().set_census(True)
 
     def release_layer(self, moe_prefix: str) -> None:
         """Drop the layer's staging references (end of one row loop).
