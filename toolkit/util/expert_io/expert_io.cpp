@@ -177,10 +177,12 @@ struct Slab {
 struct Chunk {
     Slab *slab = nullptr;
     std::vector<EiEntry> entries;
+    std::vector<uint64_t> entry_addrs; /* resident chunks: absolute device addr per entry */
     std::atomic<int> pending{0};
     bool is_gpu = false;
     bool reads_done = false;
     bool ev_done = false;   /* cpu chunks start done; gpu after event sync */
+    bool resident = false;  /* descriptor-only: slot dev_bufs, no slab, no fd read */
     bool failed = false;
     int err_code = EI_OK;
     std::string err;
@@ -197,13 +199,14 @@ struct JobCtx {
 };
 
 /* Residency: rows held in a GPU or CPU pool instead of re-read from the fd.
- * tier 1 = gpu pool (bytes in a device buffer), tier 2 = cpu pool (bytes in
- * the pinned host arena). The bitmap is the fast dedup check; slots carry
- * the buffer location for a resident row. */
+ * tier 1 = gpu pool (dev_buf only), tier 2 = cpu pool (host_buf is the pinned
+ * arena row, dev_buf its VRAM landing spot for the step). The bitmap is the
+ * fast dedup check; slots carry the buffer locations for a resident row. */
 struct ResidentSlot {
-    int tier;      /* 1 = gpu, 2 = cpu */
-    void *buf;     /* row bytes: device pointer (gpu) or host pointer (cpu) */
-    uint64_t len;  /* bytes */
+    int tier;        /* 1 = gpu, 2 = cpu */
+    void *host_buf;  /* pinned arena row (cpu tier), else null */
+    void *dev_buf;   /* VRAM spot holding the row's bytes */
+    uint64_t len;    /* bytes */
 };
 
 struct EiKeyResidency {
@@ -434,7 +437,41 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         }
     }
 
-    /* ---- plan chunks (keys outer, rows inner; packing order == entry
+    /* ---- residency split (consulted on EVERY fault call): (key,row) pairs
+     * already held in a GPU or CPU pool skip the fd read entirely and ship as
+     * a descriptor-only resident handle (a separate refcount class from pool
+     * chunks). GPU-target faults only; a row whose slot has no registered
+     * device buffer of the key's row_bytes counts as a miss. ---- */
+    std::vector<std::vector<uint64_t>> misses(n_keys);
+    std::vector<EiEntry> res_entries;
+    std::vector<uint64_t> res_addrs;
+    for (int i = 0; i < n_keys; i++) {
+        const uint32_t kid = key_ids[i];
+        const EiKeySpec &ks = s->keys[s->key_index[kid]];
+        const EiKeyResidency *kr = nullptr;
+        if (is_gpu) {
+            auto rit = s->residency.find(kid);
+            if (rit != s->residency.end()) kr = &rit->second;
+        }
+        for (int r = 0; r < n_rows; r++) {
+            const uint64_t row = rows[r];
+            const ResidentSlot *slot = nullptr;
+            if (kr) {
+                auto sit = kr->slots.find(row);
+                if (sit != kr->slots.end() && sit->second.dev_buf &&
+                    sit->second.len == ks.row_bytes)
+                    slot = &sit->second;
+            }
+            if (slot) {
+                res_entries.push_back(EiEntry{kid, row, 0, ks.row_bytes});
+                res_addrs.push_back((uint64_t)(uintptr_t)slot->dev_buf);
+            } else {
+                misses[i].push_back(row);
+            }
+        }
+    }
+
+    /* ---- plan chunks (keys outer, miss rows inner; packing order == entry
      * order == job order, so dst derivation is exact) ---- */
     std::vector<std::vector<EiEntry>> entries;
     std::vector<uint64_t> used;
@@ -442,22 +479,31 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     used.push_back(0);
     for (int i = 0; i < n_keys; i++) {
         const EiKeySpec &ks = s->keys[s->key_index[key_ids[i]]];
-        for (int r = 0; r < n_rows; r++) {
+        for (uint64_t row : misses[i]) {
             if (used.back() + ks.row_bytes > s->slab_bytes &&
                 used.back() > 0) {
                 entries.emplace_back();
                 used.push_back(0);
             }
             entries.back().push_back(
-                EiEntry{key_ids[i], rows[r], used.back(), ks.row_bytes});
+                EiEntry{key_ids[i], row, used.back(), ks.row_bytes});
             used.back() += ks.row_bytes;
         }
     }
-    if ((int)entries.size() > max_handles) {
+    bool any_miss = false;
+    for (auto &v : entries)
+        if (!v.empty()) any_miss = true;
+    if (!any_miss) {  /* nothing to stage: no slabs, no zero-job chunks */
+        entries.clear();
+        used.clear();
+    }
+    int res_handles = res_entries.empty() ? 0 : 1;
+    if ((int)entries.size() + res_handles > max_handles) {
         if (eb && ebn)
             snprintf(eb, ebn,
                      "expert_io: %s: batch needs %zu slabs > max_handles %d",
-                     s->label.c_str(), entries.size(), max_handles);
+                     s->label.c_str(), entries.size() + res_handles,
+                     max_handles);
         return EI_ERR_FULL;
     }
 
@@ -640,6 +686,21 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         out_handles[ci] = h;
     }
     *n_out = (int)batch.size();
+
+    /* ---- resident handle: descriptor-only, no slab, no fd read, no DMA ---- */
+    if (!res_entries.empty()) {
+        Chunk *rc = new Chunk();
+        rc->is_gpu = true;
+        rc->ev_done = true;
+        rc->resident = true;
+        rc->entries = std::move(res_entries);
+        rc->entry_addrs = std::move(res_addrs);
+        uint64_t h = s->next_handle++;
+        std::lock_guard<std::mutex> lk(s->mu);
+        s->chunks[h] = rc;
+        out_handles[*n_out] = h;
+        (*n_out)++;
+    }
     return EI_OK;
 }
 
@@ -778,8 +839,10 @@ void ei_close(EiSource *s) {
     }
     for (auto &kv : s->chunks) {
         Chunk *c = kv.second;
-        if (c->is_gpu) cudaDeviceSynchronize();  /* no in-flight DMA at free */
-        slab_give(s, c->slab, c->is_gpu);
+        if (c->slab) {
+            if (c->is_gpu) cudaDeviceSynchronize();  /* no in-flight DMA at free */
+            slab_give(s, c->slab, c->is_gpu);
+        }
         if (c->ev) cudaEventDestroy(c->ev);
         delete c;
     }
@@ -930,7 +993,7 @@ int ei_release(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
             c->ev_done = true;
         }
     }
-    slab_give(s, c->slab, c->is_gpu);
+    if (c->slab) slab_give(s, c->slab, c->is_gpu);  /* resident chunks own no slab */
     if (c->ev) cudaEventDestroy(c->ev);
     delete c;
     s->chunks.erase(it);
@@ -950,8 +1013,8 @@ int ei_handle_info(EiSource *s, uint64_t handle, void **host_ptr,
         return EI_ERR_INVALID;
     }
     Chunk *c = it->second;
-    if (host_ptr) *host_ptr = c->slab->host;
-    if (dev_ptr) *dev_ptr = c->slab->dev;
+    if (host_ptr) *host_ptr = c->slab ? c->slab->host : nullptr;
+    if (dev_ptr) *dev_ptr = c->slab ? c->slab->dev : nullptr;
     if (is_gpu) *is_gpu = c->is_gpu ? 1 : 0;
     if (entries) *entries = c->entries.data();
     if (n_entries) *n_entries = (int)c->entries.size();
@@ -964,7 +1027,8 @@ const char *ei_backend_name(EiSource *s) {
 }
 
 int ei_residency_set(EiSource *s, uint32_t key_id, uint64_t row, int tier,
-                     void *buf, uint64_t len, char *eb, size_t ebn) {
+                     void *host_buf, void *dev_buf, uint64_t len, char *eb,
+                     size_t ebn) {
     if (!s) return EI_ERR_INVALID;
     if (tier != 1 && tier != 2) {
         if (eb && ebn)
@@ -972,6 +1036,15 @@ int ei_residency_set(EiSource *s, uint32_t key_id, uint64_t row, int tier,
                      "expert_io: %s: residency tier must be 1 (gpu) or "
                      "2 (cpu)",
                      s->label.c_str());
+        return EI_ERR_INVALID;
+    }
+    if (!dev_buf || (tier == 2 && !host_buf)) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: residency row %llu needs dev_buf"
+                     "%s for tier %d",
+                     s->label.c_str(), (unsigned long long)row,
+                     tier == 2 ? " and host_buf" : "", tier);
         return EI_ERR_INVALID;
     }
     auto it = s->key_index.find(key_id);
@@ -995,7 +1068,7 @@ int ei_residency_set(EiSource *s, uint32_t key_id, uint64_t row, int tier,
     size_t words = (ks.n_rows + 63) / 64;
     if (kr.bitmap.size() != words) kr.bitmap.assign(words, 0);
     kr.bitmap[row >> 6] |= (uint64_t)1 << (row & 63);
-    kr.slots[row] = ResidentSlot{tier, buf, len};
+    kr.slots[row] = ResidentSlot{tier, host_buf, dev_buf, len};
     return EI_OK;
 }
 
@@ -1003,14 +1076,16 @@ int ei_residency_get(EiSource *s, uint32_t key_id, uint64_t row,
                      EiResidentSlot *out, char *eb, size_t ebn) {
     if (!s || !out) return EI_ERR_INVALID;
     out->tier = 0;
-    out->buf = nullptr;
+    out->host_buf = nullptr;
+    out->dev_buf = nullptr;
     out->len = 0;
     auto kit = s->residency.find(key_id);
     if (kit == s->residency.end()) return EI_OK;
     auto sit = kit->second.slots.find(row);
     if (sit == kit->second.slots.end()) return EI_OK;
     out->tier = sit->second.tier;
-    out->buf = sit->second.buf;
+    out->host_buf = sit->second.host_buf;
+    out->dev_buf = sit->second.dev_buf;
     out->len = sit->second.len;
     return EI_OK;
 }
@@ -1018,6 +1093,29 @@ int ei_residency_get(EiSource *s, uint32_t key_id, uint64_t row,
 int ei_residency_clear(EiSource *s, char *eb, size_t ebn) {
     if (!s) return EI_ERR_INVALID;
     s->residency.clear();
+    return EI_OK;
+}
+
+int ei_handle_entry_addrs(EiSource *s, uint64_t handle,
+                          const uint64_t **addrs, int *n, char *eb,
+                          size_t ebn) {
+    if (!s || !addrs || !n) return EI_ERR_INVALID;
+    std::lock_guard<std::mutex> lk(s->mu);
+    auto it = s->chunks.find(handle);
+    if (it == s->chunks.end()) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: unknown handle %llu",
+                     s->label.c_str(), (unsigned long long)handle);
+        return EI_ERR_INVALID;
+    }
+    Chunk *c = it->second;
+    if (!c->resident || c->entry_addrs.empty()) {
+        *addrs = nullptr;
+        *n = 0;
+        return EI_OK;  /* pool chunk: address via ei_handle_info base + offset */
+    }
+    *addrs = c->entry_addrs.data();
+    *n = (int)c->entry_addrs.size();
     return EI_OK;
 }
 

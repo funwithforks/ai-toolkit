@@ -57,11 +57,12 @@ typedef struct {
 } EiEntry;
 
 /* Residency slot: where a resident row's bytes live. tier 1 = gpu pool
- * (buf is a device pointer), tier 2 = cpu pool (buf is a host pointer);
- * tier 0 means "not resident". */
+ * (dev_buf only), tier 2 = cpu pool (host_buf is the pinned arena row and
+ * dev_buf its VRAM landing spot for the step); tier 0 means "not resident". */
 typedef struct {
     int tier;
-    void *buf;
+    void *host_buf;
+    void *dev_buf;
     uint64_t len;
 } EiResidentSlot;
 
@@ -105,7 +106,9 @@ int ei_fault_to_cpu(EiSource *src, const uint32_t *key_ids, int n_keys,
                     char *errbuf, size_t errbuf_len);
 
 /* Same job expansion onto the GPU: fill pinned staging slabs, then one
- * cudaMemcpyAsync H2D per slab on cuda_stream, event-recorded. */
+ * cudaMemcpyAsync H2D per slab on cuda_stream, event-recorded. Rows already
+ * marked resident (ei_residency_set) are not read from the fd: they ship as
+ * one descriptor-only handle whose entries address the slot dev_bufs. */
 int ei_fault_to_gpu(EiSource *src, const uint32_t *key_ids, int n_keys,
                     const uint64_t *rows, int n_rows, void *cuda_stream,
                     uint64_t *out_handles, int max_handles, int *n_out,
@@ -147,10 +150,12 @@ const char *ei_backend_name(EiSource *src);
 
 /* Residency: mark a row as held in a GPU or CPU pool so the fault path does
  * not re-read it from the fd. tier 1 = gpu pool, tier 2 = cpu pool. The row
- * must be within the key's registered range; buf is the caller-owned buffer
- * holding the row's bytes (device pointer for gpu, host pointer for cpu). */
-int ei_residency_set(EiSource *src, uint32_t key_id, uint64_t row,
-                     int tier, void *buf, uint64_t len,
+ * must be within the key's registered range; the buffers are caller-owned
+ * (the pool arenas): dev_buf is the row's VRAM spot, required for both
+ * tiers; host_buf is the pinned arena row, required for the cpu tier.
+ * Resident rows are served on GPU-target faults only. */
+int ei_residency_set(EiSource *src, uint32_t key_id, uint64_t row, int tier,
+                     void *host_buf, void *dev_buf, uint64_t len,
                      char *errbuf, size_t errbuf_len);
 
 /* Look up one row's residency. out->tier is 0 when the row is not resident. */
@@ -159,6 +164,14 @@ int ei_residency_get(EiSource *src, uint32_t key_id, uint64_t row,
 
 /* Drop all residency marks. */
 int ei_residency_clear(EiSource *src, char *errbuf, size_t errbuf_len);
+
+/* Per-entry absolute device addresses of a resident handle's entries (the
+ * slot dev_bufs the fault path served without an fd read). *addrs is NULL
+ * for pool (non-resident) chunks, whose addresses come from ei_handle_info
+ * slab base + offset_in_slab as before. */
+int ei_handle_entry_addrs(EiSource *src, uint64_t handle,
+                          const uint64_t **addrs, int *n,
+                          char *errbuf, size_t errbuf_len);
 
 #ifdef __cplusplus
 } /* extern "C" */

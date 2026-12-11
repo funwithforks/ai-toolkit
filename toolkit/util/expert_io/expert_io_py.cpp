@@ -24,7 +24,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-2"
+#define EI_ABI_VERSION "ei-abi-3"
 
 namespace {
 
@@ -196,6 +196,46 @@ class Engine {
         return py::make_tuple(entries, out);
     }
 
+    /* Residency (pool-tier): mark (key_id,row) resident in the gpu (tier 1)
+     * or cpu (tier 2) pool. Buffers are the caller-owned pool arenas, passed
+     * as raw pointers (int or None). */
+    int residency_set(uint32_t key_id, uint64_t row, int tier,
+                      py::object host_buf, py::object dev_buf, uint64_t len) {
+        char eb[512];
+        void *hb = host_buf.is_none()
+                       ? nullptr
+                       : reinterpret_cast<void *>(host_buf.cast<uintptr_t>());
+        void *db = dev_buf.is_none()
+                       ? nullptr
+                       : reinterpret_cast<void *>(dev_buf.cast<uintptr_t>());
+        int rc = ei_residency_set(src(), key_id, row, tier, hb, db, len, eb,
+                                  sizeof(eb));
+        if (rc != EI_OK) throw std::runtime_error(eb);
+        return rc;
+    }
+
+    /* (tier, host_addr, dev_addr, len) or None when the row is not resident. */
+    py::object residency_get(uint32_t key_id, uint64_t row) {
+        EiResidentSlot slot;
+        char eb[512];
+        if (ei_residency_get(src(), key_id, row, &slot, eb, sizeof(eb)) !=
+            EI_OK) {
+            throw std::runtime_error(eb);
+        }
+        if (slot.tier == 0) return py::none();
+        return py::make_tuple(slot.tier,
+                              (int64_t)(uintptr_t)slot.host_buf,
+                              (int64_t)(uintptr_t)slot.dev_buf,
+                              (int64_t)slot.len);
+    }
+
+    void residency_clear() {
+        char eb[512];
+        if (ei_residency_clear(src(), eb, sizeof(eb)) != EI_OK) {
+            throw std::runtime_error(eb);
+        }
+    }
+
     std::string backend_name() { return ei_backend_name(src()); }
 
   private:
@@ -214,12 +254,23 @@ class Engine {
                 throw std::runtime_error(eb);
             }
             EiSource *eng = src();
+            const uint64_t *addrs = nullptr;
+            int na = 0;
+            if (is_gpu && ei_handle_entry_addrs(eng, handles[hi], &addrs, &na,
+                                                eb, 1024) != EI_OK) {
+                throw std::runtime_error(eb);
+            }
             auto ref = std::make_shared<HandleRef>(
                 HandleRef{eng, handles[hi],
                           std::make_shared<std::atomic<int>>(ne)});
             for (int i = 0; i < ne; i++) {
-                void *base = is_gpu ? dev : host;
-                auto *addr = static_cast<char *>(base) + en[i].offset_in_slab;
+                void *addr = nullptr;
+                if (addrs) {
+                    addr = (void *)(uintptr_t)addrs[i];
+                } else {
+                    void *base = is_gpu ? dev : host;
+                    addr = static_cast<char *>(base) + en[i].offset_in_slab;
+                }
                 if (entries_out != nullptr) {
                     /* authoritative engine placement: (key_id, row,
                      * address, byte length) -- the same address the
@@ -288,5 +339,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("fault_csr_table", &Engine::fault_csr_table, py::arg("key_ids"),
              py::arg("offsets_dev_ptr"), py::arg("n_experts"),
              py::arg("stream") = 0, py::arg("gather_ids_dev_ptr"))
+        .def("residency_set", &Engine::residency_set, py::arg("key_id"),
+             py::arg("row"), py::arg("tier"), py::arg("host_buf"),
+             py::arg("dev_buf"), py::arg("len"))
+        .def("residency_get", &Engine::residency_get, py::arg("key_id"),
+             py::arg("row"))
+        .def("residency_clear", &Engine::residency_clear)
         .def("backend_name", &Engine::backend_name);
 }
