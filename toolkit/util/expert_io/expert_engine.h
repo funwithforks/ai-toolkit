@@ -6,21 +6,17 @@
  * __init__.py + expert_io_py.cpp) and a future C++ router call the same
  * symbols. All addresses the ABI passes or returns are raw pointers.
  *
- * ABI note: the approved design (plans/expert_io_engine.md) named
- * ei_open/ei_fault_from_csr/ei_fault_to_cpu/ei_wait/ei_release.
- * ei_fault_to_gpu (explicit job set to device, for single-expert
- * on-demand faults) and ei_handle_info (slab byte layout, needed by
- * every front-end to address delivered bytes) are implementation
- * plumbing of those same five responsibilities, not new policy.
- *
  * Threading: one EiSource is driven by a single consumer thread
  * (the training forward loop); calls are not re-entrant across
  * threads on the same source. ei_wait may only be called for
- * handles obtained from the same source. The residency table and
- * the CSR census map follow the same contract: they are mutated
- * (ei_residency_set/clear, fault recording) and read only from that
- * consumer thread, unguarded by s->mu; a second thread driving the
- * same source is a contract violation, not a race to tolerate.
+ * handles obtained from the same source. The residency table, the
+ * attached pools (membership, cursors, admission) and the CSR
+ * census map follow the same contract: they are mutated
+ * (ei_residency_set/clear, ei_pool_attach/prefill, fault-path
+ * admission, ei_set_census, fault recording) and read only from
+ * that consumer thread, unguarded by s->mu; a second thread
+ * driving the same source is a contract violation, not a race to
+ * tolerate.
  *
  * Failure discipline: every short read, submission error, or CUDA
  * error is recorded on the source and reported (non-EI_OK + message
@@ -124,9 +120,8 @@ int ei_fault_to_gpu(EiSource *src, const uint32_t *key_ids, int n_keys,
 /* CSR form of a router release: reads expert_offsets_dev
  * (n_experts + 1 int64 device pointers, flash_mh_moe_global_sort
  * contract) on cuda_stream, and faults every expert id with nonzero
- * count across key_ids onto the GPU. gather_ids_dev is accepted for
- * the future kernel-side contract; the engine does not dereference it
- * and NULL is valid until it does. */
+ * count across key_ids onto the GPU. gather_ids_dev is accepted and not
+ * dereferenced; NULL is valid. */
 int ei_fault_from_csr(EiSource *src, const void *gather_ids_dev,
                       const void *expert_offsets_dev, int64_t n_experts,
                       const uint32_t *key_ids, int n_keys,
@@ -196,7 +191,10 @@ const char *ei_backend_name(EiSource *src);
  * (the pool arenas): dev_buf is the row's permanent VRAM slot, required for
  * the gpu tier; host_buf is the pinned arena row, required for the cpu tier
  * (cpu rows hold no VRAM -- they are memcpy'd into a transfer slab per
- * fault). Resident rows are served on GPU-target faults only. */
+ * fault). Resident rows are served on GPU-target faults only. This is the
+ * low-level primitive behind the pool machinery below (and the synthetic
+ * tests); production membership is created by ei_pool_attach/prefill and by
+ * fault-path admission, never by hand. */
 int ei_residency_set(EiSource *src, uint32_t key_id, uint64_t row, int tier,
                      void *host_buf, void *dev_buf, uint64_t len,
                      char *errbuf, size_t errbuf_len);
@@ -205,8 +203,43 @@ int ei_residency_set(EiSource *src, uint32_t key_id, uint64_t row, int tier,
 int ei_residency_get(EiSource *src, uint32_t key_id, uint64_t row,
                      EiResidentSlot *out, char *errbuf, size_t errbuf_len);
 
-/* Drop all residency marks. */
+/* Drop all residency marks and attached pools (the engine's whole
+ * residency/admission state; arenas are caller-owned). */
 int ei_residency_clear(EiSource *src, char *errbuf, size_t errbuf_len);
+
+/* CSR census recording (the routing-census debug feed) is OFF by default:
+ * the fault path writes the per-key-set record only while enabled, so an
+ * untraced run pays nothing for it. enable: nonzero = on. */
+int ei_set_census(EiSource *src, int enable);
+
+/* Attach the pool for one layer: the caller's field keys (registered with
+ * ei_add_keys), their byte offsets inside a packed slot, the slot size, the
+ * two caller-allocated arenas (raw pointers; a side with budget 0 may pass
+ * NULL), and per-tier row budgets. One call at load; the engine then owns
+ * membership, slot assignment (cursor: gpu tier first, then cpu overflow,
+ * then nothing) and sticky-on-use admission inside the GPU fault path --
+ * callers keep no mirror and re-register nothing. Each key may join one
+ * pool only. Faults whose key set is not exactly one pool's membership read
+ * the fd and admit nothing. */
+int ei_pool_attach(EiSource *src, const uint32_t *key_ids, int n_keys,
+                   const uint64_t *field_off, uint64_t slot_bytes,
+                   void *gpu_arena, void *cpu_arena,
+                   uint64_t gpu_budget, uint64_t cpu_budget,
+                   char *errbuf, size_t errbuf_len);
+
+/* Admit explicit rows to one pool side now (the expert_residency_list
+ * pre-load): one batched fd read fills the arena slots and marks them.
+ * Refuses rows already resident and batches that overflow the budget.
+ * Returns the number of rows admitted. */
+int ei_pool_prefill(EiSource *src, const uint32_t *key_ids, int n_keys,
+                    const uint64_t *rows, int n_rows, int tier,
+                    char *errbuf, size_t errbuf_len);
+
+/* Rows held in one pool side, in admission (slot) order: copies up to cap
+ * into rows_out, returns the count, or -1 when this key set has no pool. */
+int ei_pool_rows(EiSource *src, const uint32_t *key_ids, int n_keys, int tier,
+                 uint64_t *rows_out, int cap,
+                 char *errbuf, size_t errbuf_len);
 
 /* Per-entry absolute device addresses of a resident handle's entries (the
  * slot dev_bufs the fault path served without an fd read). *addrs is NULL

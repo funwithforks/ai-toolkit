@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-6"
+#define EI_ABI_VERSION "ei-abi-7"
 
 namespace {
 
@@ -125,12 +125,12 @@ class Engine {
 
     /* CSR form: offsets device pointer, engine derives active rows.
      * gather_ids_dev_ptr: the router's (T,) int32 device tensor pointer,
-     * forwarded to the reserved ei_fault_from_csr argument (kernel pass
-     * T3): the engine accepts it and does not dereference it yet (see
-     * expert_engine.h), but the front-end contract now carries the real
-     * pointer so the kernel-side row-supply seam is live and the
-     * front-end validation is load-bearing. 0 passes NULL (legal until
-     * the engine dereferences). */
+     * forwarded to the reserved ei_fault_from_csr argument: the engine
+     * accepts it and does not dereference it yet (see expert_engine.h);
+     * the front-end carries the real pointer so the kernel-side
+     * row-supply seam is live and the front-end validation is
+     * load-bearing. 0 passes NULL (legal until the engine
+     * dereferences). */
     py::list fault_csr(const std::vector<uint32_t> &key_ids,
                        int64_t offsets_dev_ptr, int64_t n_experts,
                        int64_t stream, int64_t gather_ids_dev_ptr = 0) {
@@ -157,7 +157,7 @@ class Engine {
         return deliver(handles, nh, eb);
     }
 
-    /* Engine-placement variants (kernel pass T3): same faults, plus the
+    /* Engine-placement variants: same faults, plus the
      * engine's own EiEntry table as [(key_id, row, address, byte_length)]
      * -- addresses are dev_ptr/host_ptr + offset_in_slab, the authoritative
      * placement the delivered tensors were built from. The tensors pin the
@@ -219,7 +219,7 @@ class Engine {
     }
 
     /* Router hand-off (table pass): CSR fault that also has the engine
-     * write the kernel placement table (device int64 [n_active*9, 2]
+     * write the kernel placement table (device int64 [n_active*n_keys, 2]
      * (addr,len), fields in key_ids order, rows ascending) and the dense
      * rowmap (device int32 [n_experts], -1 = not staged) in the same pass.
      * Returns (n_active, [(key_id, row, uint8 1-D tensor)]). Callers own
@@ -307,6 +307,55 @@ class Engine {
         if (ei_residency_clear(src(), eb, sizeof(eb)) != EI_OK) {
             throw std::runtime_error(eb);
         }
+    }
+
+    /* Pool machinery (the residency tiers' home): attach is the one-time
+     * registration of a layer's field keys, slot offsets, and arena pointers;
+     * admission (sticky-on-use) then runs inside the engine's fault path with
+     * no caller bookkeeping. Arenas stay caller-owned torch tensors. */
+    void pool_attach(const std::vector<uint32_t> &key_ids,
+                     const std::vector<uint64_t> &field_off,
+                     uint64_t slot_bytes, int64_t gpu_ptr, int64_t cpu_ptr,
+                     uint64_t gpu_budget, uint64_t cpu_budget) {
+        char eb[512];
+        int rc = ei_pool_attach(
+            src(), key_ids.data(), (int)key_ids.size(), field_off.data(),
+            slot_bytes, gpu_ptr ? (void *)(intptr_t)gpu_ptr : nullptr,
+            cpu_ptr ? (void *)(intptr_t)cpu_ptr : nullptr, gpu_budget,
+            cpu_budget, eb, sizeof(eb));
+        if (rc != EI_OK) throw std::runtime_error(eb);
+    }
+
+    int pool_prefill(const std::vector<uint32_t> &key_ids,
+                     const std::vector<uint64_t> &rows, int tier) {
+        char eb[512];
+        int rc = ei_pool_prefill(src(), key_ids.data(), (int)key_ids.size(),
+                                 rows.data(), (int)rows.size(), tier, eb,
+                                 sizeof(eb));
+        if (rc < 0) throw std::runtime_error(eb);
+        return rc;
+    }
+
+    /* Rows held in one pool side, in admission (slot) order:
+     * (count, rows); count -1 when this key set has no attached pool. */
+    py::tuple pool_rows(const std::vector<uint32_t> &key_ids, int tier) {
+        std::vector<uint64_t> buf(65536);
+        char eb[512];
+        int rc = ei_pool_rows(src(), key_ids.data(), (int)key_ids.size(),
+                              tier, buf.data(), (int)buf.size(), eb,
+                              sizeof(eb));
+        if (rc == EI_ERR_INVALID) throw std::runtime_error(eb);
+        py::list rows;
+        if (rc > 0)
+            for (int i = 0; i < std::min(rc, (int)buf.size()); i++)
+                rows.append((int64_t)buf[i]);
+        return py::make_tuple(rc, rows);
+    }
+
+    /* CSR census recording on/off (debug feed; off by default). */
+    void set_census(bool on) {
+        if (ei_set_census(src(), on ? 1 : 0) != EI_OK)
+            throw std::runtime_error("expert_io: ei_set_census: no source");
     }
 
     std::string backend_name() { return ei_backend_name(src()); }
@@ -424,5 +473,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("residency_get", &Engine::residency_get, py::arg("key_id"),
              py::arg("row"))
         .def("residency_clear", &Engine::residency_clear)
+        .def("pool_attach", &Engine::pool_attach, py::arg("key_ids"),
+             py::arg("field_off"), py::arg("slot_bytes"), py::arg("gpu_ptr"),
+             py::arg("cpu_ptr"), py::arg("gpu_budget"), py::arg("cpu_budget"))
+        .def("pool_prefill", &Engine::pool_prefill, py::arg("key_ids"),
+             py::arg("rows"), py::arg("tier"))
+        .def("pool_rows", &Engine::pool_rows, py::arg("key_ids"),
+             py::arg("tier"))
+        .def("set_census", &Engine::set_census, py::arg("on"))
         .def("backend_name", &Engine::backend_name);
 }

@@ -329,7 +329,7 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
     # the norm makes last_hidden_state that exact tensor.
     TE_KEEP_LAYERS = 62
     TE_TRIMMED_LAYERS = 2   # layers 62 and 63 of the shipped 64 are not built
-    # tokenizer hard cap (producer; documented in CAPTIONS.md)
+    # tokenizer hard cap (producer contract)
     TE_MAX_TEXT_LENGTH = 7000
     TE_SPACE_VERSION = "magi2-v1-l62-7000-md-cjk1"
 
@@ -515,8 +515,8 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
     def get_prompt_embeds(self, prompt, control_images=None):
         """prompt(s) -> AdvancedPromptEmbeds(text_embeds=[rows, 5120] bf16 per
         prompt). The producer's encode() path, one prompt at a time so no
-        padding row ever exists: JSON caption -> compact markdown
-        (CAPTIONS.md), tokenize (right padding side, truncation at
+        padding row ever exists: JSON caption -> compact markdown,
+        tokenize (right padding side, truncation at
         TE_MAX_TEXT_LENGTH, no chat template), forward the 62-layer truncated
         tower with the tokenizer's own attention mask, take last_hidden_state
         (== producer hidden_states[-3]). An empty caption is the true
@@ -685,17 +685,23 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             time_channel_dim=packing.TIME_CHANNEL_DIM,
         )
 
-        # per-step routing census (owner 2026-12-07: expert ids per step
-        # per dataset item, recorded in the real step, never re-run):
-        # capture the layers' active-row bitmaps and print one JSON line.
+        # per-step routing census: capture the layers' active-row bitmaps
+        # as they are routed (no re-run) and print one JSON line.
         # The grad-enabled guard keeps sampling passes and grader arms
         # silent; call == optimizer step while gradient_accumulation is 1.
         from .src.magi2_dit import _ROUTE_COLLECTOR
         trace = torch.is_grad_enabled()
         _ROUTE_COLLECTOR["data"] = {} if trace else None
+        src = getattr(self, "_expert_source", None)
         try:
+            if trace and src is not None:
+                # the engine records the per-fault active set (routing
+                # census) only while armed; faults pay nothing otherwise
+                src.set_census(True)
             out = tr(x, coords, mapping, vh, tts)  # [S, max(video,audio)] fp32 velocity
         finally:
+            if src is not None:
+                src.set_census(False)
             layers = _ROUTE_COLLECTOR["data"]
             _ROUTE_COLLECTOR["data"] = None
         if trace and layers is not None:
@@ -791,11 +797,9 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         expert_offload = bool(
             self.model_config.model_kwargs.get("expert_offload", False))
         source.refuse_if_no_fit(self.device_torch, want_resident=not expert_offload)
-        # tier read path: model code owns the choice (owner ruling
-        # 2026-12-06: kwargs channel; engine is the shipped default after
-        # the owner-approved paired desktop A/B). The sequential get_rows
-        # loop stays available via expert_engine=false; the owner keeps it
-        # unmarked for now.
+        # tier read path: model_kwargs channel; the engine is the shipped
+        # default. The sequential get_rows loop stays available via
+        # expert_engine=false.
         use_engine = bool(
             self.model_config.model_kwargs.get("expert_engine", True))
         source.engine_enabled = use_engine
@@ -805,17 +809,17 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             f" (model_kwargs expert_engine={str(use_engine).lower()}); "
             f"file layout={source.layout} "
             f"({'aitk_expert_layout metadata present' if source.layout == 'blob' else 'no layout metadata, nine tensors per layer'})")
-        # expert-apply path (kernel pass program, owner rulings 2026-12-08):
-        # model_kwargs channel only -- no env A/B hatch. One read here is the
-        # single source of truth; it is carried to every CoreMultiHeadMoE as
-        # expert_apply_path and governs BOTH the forward (_expert_apply) and
-        # the backward recompute (_ExpertLayerFn.backward). Unknown values
-        # raise; they never fall through to a default. The shipped default is
-        # the grouped nvfp4 kernel path (campaign evidence: step 202.52 vs
-        # 560.31 s records 20261208-222646/-225303, 222.56 vs 572.02 records
-        # 20261208-221526/-221531, tile sweep wins per MAGI2_MOE_KERNEL_-
-        # CAMPAIGN.md section 5); 'loop' and 'legacy' remain explicit opt-ins
-        # for the campaign arms until the deletion commit.
+        # holder reference to the tier source: set for every engine arm so
+        # the routing-trace census arm and release_expert_pools reach it
+        # (set_census no-ops when the engine was never created)
+        self._expert_source = source if use_engine else None
+        # expert-apply path: model_kwargs channel only -- no env A/B hatch.
+        # One read here is the single source of truth; it is carried to
+        # every CoreMultiHeadMoE as expert_apply_path and governs BOTH the
+        # forward (_expert_apply) and the backward recompute
+        # (_ExpertLayerFn.backward). Unknown values raise; they never fall
+        # through to a default. Shipped default: the grouped nvfp4 kernel
+        # path; 'loop' and 'legacy' are explicit opt-ins.
         expert_kernel = str(
             self.model_config.model_kwargs.get("expert_kernel", "kernel"))
         if expert_kernel not in ("kernel", "loop", "legacy"):
@@ -846,27 +850,22 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 "or attached resident tensors (expert_offload=false) -- "
                 "refusing to silently run the loop")
         _path_reason = {
-            "kernel": "grouped nvfp4 tl.dot_scaled kernels (kernel pass "
-                      "cards T4/T5/T6)",
-            "loop": "interim Python row loop -- shipped default until the "
-                    "owner flips on campaign evidence",
+            "kernel": "grouped nvfp4 tl.dot_scaled kernels",
+            "loop": "interim Python row loop",
             "legacy": "row-by-row WeightSource.get_rows supply, engine off",
         }[expert_kernel]
-        # LEGACY: the 'loop' and 'legacy' selector states are campaign
-        # arms (runtool A/B ladder controls, rulings B.1/B.5). The
-        # deletion commit removes these enum values together with the
-        # loop machinery they dispatch to -- no switch branch survives
-        # into deleted code. 'kernel' is the surviving path; the flip of
-        # the shipped default is its own owner commit.
-        # sweep variant: a named entry of the model-owned dispatch table
-        # (kernel pass T4); unknown names refuse at load, never at first
-        # launch and never by falling back to another card's tuning.
-        # Per-op channels (campaign T7 finding): expert_kernel_variant
-        # sets both tables to one name (only the intersection is valid);
-        # expert_kernel_variant_gu / _down narrow one axis' tuning, so a
-        # gu-only or down-only candidate is reachable. A per-op key and
-        # the shared key both present with different names refuses at
-        # load; agreement, or the shared key absent, is not ambiguous.
+        # LEGACY: the 'loop' and 'legacy' selector states; removed with the
+        # loop machinery they dispatch to -- no switch branch survives into
+        # deleted code. 'kernel' is the surviving path.
+        # sweep variant: a named entry of the model-owned dispatch table;
+        # unknown names refuse at load, never at first launch and never by
+        # falling back to another card's tuning.
+        # Per-op channels: expert_kernel_variant sets both tables to one
+        # name (only the intersection is valid); expert_kernel_variant_gu /
+        # _down narrow one axis' tuning, so a gu-only or down-only candidate
+        # is reachable. A per-op key and the shared key both present with
+        # different names refuses at load; agreement, or the shared key
+        # absent, is not ambiguous.
         def _kv(key):
             v = self.model_config.model_kwargs.get(key)
             if v is None or str(v) == "":
@@ -1032,11 +1031,10 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 f"e.g. {still_meta[:5]}")
         # expert residency pools (model_kwargs channel, same style as the
         # expert_offload/expert_engine/expert_kernel selectors): GB float
-        # budgets + a JSON resident-row list, armed and populated once at
+        # budgets + an optional JSON resident-row list, armed once at
         # phase-3 load. 0 on both budgets leaves the tier off. Pools address
         # tier rows through the engine, so they need offload mode AND the
-        # engine path; a budget with no list would idle silently, so that
-        # combination refuses.
+        # engine path; with no list the pools fill sticky-on-use.
         gpu_gb = float(self.model_config.model_kwargs.get("expert_gpu_gb", 0)
                        or 0)
         cpu_gb = float(self.model_config.model_kwargs.get("expert_cpu_gb", 0)
@@ -1067,7 +1065,6 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                     f"{cpu_gb:g} GB budgets, sticky-on-use fill"
                     + (f" after pre-load ({len(rows_by_prefix)} layers)"
                        if rows_by_prefix else ""))
-                self._expert_source = source
         return transformer
 
     @staticmethod

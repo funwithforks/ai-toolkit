@@ -178,6 +178,7 @@ struct Chunk {
     Slab *slab = nullptr;
     std::vector<EiEntry> entries;
     std::vector<uint64_t> entry_addrs; /* resident chunks: absolute device addr per entry */
+    size_t job0 = 0, njobs = 0;        /* index into the batch jobs table */
     std::atomic<int> pending{0};
     bool is_gpu = false;
     bool reads_done = false;
@@ -206,7 +207,8 @@ struct JobCtx {
  * descriptor (no slab, no read, no copy). tier 2 = cpu pool: host_buf is
  * the permanent pinned-RAM slot, served by memcpy into a transfer slab per
  * fault (VRAM use is transient, only while delivered tensors live). This
- * map is the sole residency record, consulted once per (key,row) here. */
+ * map is the SOLE residency record -- pool membership, slot assignment and
+ * admission all live here (ei_pool_attach); callers never mirror it. */
 struct ResidentSlot {
     int tier;        /* 1 = gpu, 2 = cpu */
     void *host_buf;  /* pinned arena row (cpu tier), else null */
@@ -217,6 +219,23 @@ struct ResidentSlot {
 
 struct EiKeyResidency {
     std::map<uint64_t, ResidentSlot> slots;  /* row -> buffer */
+};
+
+/* One attached pool: a layer's field keys sharing slot offsets inside two
+ * caller-allocated arenas. Cursors fill slot k in admission order: the
+ * first gpu_budget rows pack into gpu VRAM, the next cpu_budget into
+ * pinned host. A faulted row with cursor room sticks (copied from its
+ * completed slab, marked resident); when both are full the miss stays
+ * transient and nothing further is considered. No eviction. */
+struct EiPool {
+    void *gpu = nullptr;   /* budget-slot_bytes VRAM arena */
+    void *cpu = nullptr;   /* budget-slot_bytes pinned arena */
+    std::vector<uint32_t> key_ids;
+    std::vector<uint64_t> field_off;  /* byte offset of each key in a slot */
+    uint64_t slot_bytes = 0;
+    uint64_t gpu_budget = 0, cpu_budget = 0;
+    uint64_t gpu_used = 0, cpu_used = 0;
+    std::vector<uint64_t> gpu_rows, cpu_rows;  /* admitted, cursor order */
 };
 
 struct EiSource {
@@ -248,12 +267,20 @@ struct EiSource {
     void *tab_pinned = nullptr;  /* kernel table/rowmap H2D staging scratch */
     size_t tab_cap = 0;
 
-    /* Active rows of the most recent CSR fault, per key set (census). */
+    /* Active rows of the most recent CSR fault, per key set (census).
+     * Recorded only while ei_set_census is on (tracing). */
     std::map<std::vector<uint32_t>, std::vector<uint64_t>> csr_census;
+    bool census_on = false;
 
-    /* Residency table: key_id -> per-row bitmap + buffer slots. Populated at
-     * attach time; consulted before issuing reads so resident rows are not
-     * re-read from the fd. */
+    /* Attached pools (sticky-on-use admission). pool_index maps every
+     * member key_id to its group in pool_list. */
+    std::vector<EiPool> pool_list;
+    std::map<uint32_t, size_t> pool_index;
+
+    /* Residency table: key_id -> row -> buffer slot. Populated by pool
+     * attach/prefill and fault-path admission (or direct ei_residency_set);
+     * consulted once per (key,row) before issuing reads so resident rows are
+     * not re-read from the fd. */
     std::map<uint32_t, EiKeyResidency> residency;
 };
 
@@ -262,6 +289,40 @@ static std::string ename(EiSource *s, uint32_t key_id) {
     if (it == s->key_index.end()) return "key#" + std::to_string(key_id);
     const char *n = s->keys[it->second].name;
     return n ? std::string(n) : ("key#" + std::to_string(key_id));
+}
+
+/* The pool owning this key set, or nullptr unless every key is a member of
+ * one and the same attached pool (partial/foreign key sets fault normally
+ * and admit nothing). */
+static EiPool *pool_for(EiSource *s, const uint32_t *key_ids, int n_keys) {
+    if (n_keys <= 0) return nullptr;
+    auto it = s->pool_index.find(key_ids[0]);
+    if (it == s->pool_index.end()) return nullptr;
+    for (int i = 1; i < n_keys; i++) {
+        auto j = s->pool_index.find(key_ids[i]);
+        if (j == s->pool_index.end() || j->second != it->second) return nullptr;
+    }
+    return &s->pool_list[it->second];
+}
+
+/* Index of key_id within its pool's field order (-1 when absent); field_off
+ * is indexed by it. */
+static int pool_field(const EiPool &pl, uint32_t key_id) {
+    for (size_t i = 0; i < pl.key_ids.size(); i++)
+        if (pl.key_ids[i] == key_id) return (int)i;
+    return -1;
+}
+
+/* Mark a (key,row) resident pointing at buf (dev for tier 1, pinned host
+ * for tier 2). The caller guarantees buf holds the row's bytes. */
+static void mark_resident(EiSource *s, uint32_t key_id, uint64_t row,
+                          int tier, void *buf, uint64_t len) {
+    ResidentSlot slot;
+    slot.tier = tier;
+    slot.host_buf = tier == 2 ? buf : nullptr;
+    slot.dev_buf = tier == 1 ? buf : nullptr;
+    slot.len = len;
+    s->residency[key_id].slots[row] = slot;
 }
 
 /* Complete one read outcome on its chunk (shared by both backends).
@@ -506,11 +567,26 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     }
 
     /* ---- plan chunks (keys outer, miss rows inner; packing order == entry
-     * order == job order, so dst derivation is exact) ---- */
+     * order == job order, so dst derivation is exact). Pool admission
+     * (sticky-on-use) lives here: each fd-miss row of this fault is handed
+     * the pool's next slot by cursor -- gpu tier until full, then cpu
+     * overflow, then nothing. Its bytes reach the arena in the completion
+     * loop, once the row's read has landed, and the residency mark is set
+     * in the same step: one membership record, one lookup per (key,row). ---- */
+    EiPool *pool = is_gpu ? pool_for(s, key_ids, n_keys) : nullptr;
+    struct Admit {
+        int tier = 0;       /* 0 = not admitted */
+        uint64_t slot = 0;  /* pool cursor slot */
+    };
+    std::vector<Admit> plan_admit;                        /* parallel to plan_src */
+    std::map<uint64_t, std::pair<int, uint64_t>> row_admit;  /* row -> (tier, slot) */
     std::vector<std::vector<EiEntry>> entries;
     std::vector<uint64_t> used;
+    std::vector<void *> plan_src;   /* src_mem per planned entry, same order */
+    std::vector<size_t> chunk_src0; /* plan_src index where each chunk starts */
     entries.emplace_back();
     used.push_back(0);
+    chunk_src0.push_back(0);
     for (int i = 0; i < n_keys; i++) {
         const EiKeySpec &ks = s->keys[s->key_index[key_ids[i]]];
         for (auto &mr : misses[i]) {
@@ -518,9 +594,34 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 used.back() > 0) {
                 entries.emplace_back();
                 used.push_back(0);
+                chunk_src0.push_back(plan_src.size());
             }
             entries.back().push_back(
                 EiEntry{key_ids[i], mr.first, used.back(), ks.row_bytes});
+            plan_src.push_back(mr.second);
+            Admit ad;
+            if (pool && !mr.second) {  /* fd miss only; cpu-tier rows are
+                                        * already resident by definition */
+                auto ra = row_admit.find(mr.first);
+                if (ra == row_admit.end()) {
+                    int tier = 0;
+                    uint64_t idx = 0;
+                    if (pool->gpu_used < pool->gpu_budget) {
+                        tier = 1;
+                        idx = pool->gpu_used++;
+                        pool->gpu_rows.push_back(mr.first);
+                    } else if (pool->cpu_used < pool->cpu_budget) {
+                        tier = 2;
+                        idx = pool->cpu_used++;
+                        pool->cpu_rows.push_back(mr.first);
+                    }
+                    ra = row_admit.emplace(mr.first,
+                                           std::make_pair(tier, idx)).first;
+                }
+                ad.tier = ra->second.first;
+                ad.slot = ra->second.second;
+            }
+            plan_admit.push_back(ad);
             used.back() += ks.row_bytes;
         }
     }
@@ -530,6 +631,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     if (!any_miss) {  /* nothing to stage: no slabs, no zero-job chunks */
         entries.clear();
         used.clear();
+        plan_src.clear();
+        plan_admit.clear();
+        chunk_src0.clear();
     }
     int res_handles = res_entries.empty() ? 0 : 1;
     if ((int)entries.size() + res_handles > max_handles) {
@@ -562,24 +666,16 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         c->ev_done = !is_gpu;
         c->entries = std::move(entries[ci]);
         size_t base = jobs.size();
-        for (auto &e : c->entries) {
+        c->job0 = base;
+        c->njobs = c->entries.size();
+        for (size_t k = 0; k < c->entries.size(); k++) {
+            auto &e = c->entries[k];
             const EiKeySpec &ks = s->keys[s->key_index[e.key_id]];
-            void *srcmem = nullptr;
-            if (is_gpu) {
-                auto rit = s->residency.find(e.key_id);
-                if (rit != s->residency.end()) {
-                    auto sit = rit->second.slots.find(e.row);
-                    if (sit != rit->second.slots.end() &&
-                        sit->second.tier == 2 && sit->second.host_buf &&
-                        sit->second.len == ks.row_bytes)
-                        srcmem = sit->second.host_buf;
-                }
-            }
             jobs.push_back(JobCtx{c, (char *)sl->host + e.offset_in_slab,
                                   e.length,
                                   (long long)(ks.base_off +
                                               e.row * ks.row_bytes),
-                                  srcmem});
+                                  plan_src[chunk_src0[ci] + k]});
         }
         c->pending.store((int)(jobs.size() - base));
         batch.push_back(c);
@@ -700,6 +796,53 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         if (!chunk_dma(s, c, stream, eb, ebn)) {
             abort = true;
             rc = EI_ERR_CUDA;
+            continue;
+        }
+        /* admitted rows: land the bytes in the arena now that this chunk's
+         * reads are done. gpu tier: one D2D per field on the fault's stream
+         * (stream FIFO orders it after the chunk's just-issued H2D); cpu
+         * tier: plain memcpy into pinned RAM. Mark after the copy: a marked
+         * slot always holds the row's bytes. */
+        if (pool) {
+            bool admit_bad = false;
+            for (size_t k = 0; k < c->njobs; k++) {
+                const Admit &ad = plan_admit[chunk_src0[ci] + k];
+                if (!ad.tier) continue;
+                const EiEntry &e = c->entries[k];
+                int fpos = pool_field(*pool, e.key_id);
+                if (fpos < 0) {
+                    if (eb && ebn)
+                        snprintf(eb, ebn,
+                                 "expert_io: %s: admit key %u not a pool "
+                                 "member",
+                                 s->label.c_str(), e.key_id);
+                    admit_bad = true;
+                    break;
+                }
+                char *dst = (char *)(ad.tier == 1 ? pool->gpu : pool->cpu) +
+                            ad.slot * pool->slot_bytes + pool->field_off[fpos];
+                if (ad.tier == 2) {
+                    memcpy(dst, (char *)c->slab->host + e.offset_in_slab,
+                           e.length);
+                } else {
+                    cudaError_t ce = cudaMemcpyAsync(
+                        dst, (char *)c->slab->dev + e.offset_in_slab, e.length,
+                        cudaMemcpyDeviceToDevice, stream);
+                    if (ce != cudaSuccess) {
+                        if (eb && ebn)
+                            snprintf(eb, ebn,
+                                     "expert_io: %s: pool admit D2D: %s",
+                                     s->label.c_str(), cudaGetErrorString(ce));
+                        admit_bad = true;
+                        break;
+                    }
+                }
+                mark_resident(s, e.key_id, e.row, ad.tier, dst, e.length);
+            }
+            if (admit_bad) {
+                abort = true;
+                rc = EI_ERR_CUDA;
+            }
         }
     }
     /* if we aborted, drain every remaining chunk so no worker/ring entry
@@ -747,9 +890,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
      * re-derivation exists on this path. Every (row, field) must be
      * placed -- a gap is EI_ERR_INVALID, never a silent hole. ---- */
     if (table_dev) {
-        if (!is_gpu || n_keys != 9 || n_experts <= 0 || !rowmap_dev) {
+        if (!is_gpu || n_keys <= 0 || n_experts <= 0 || !rowmap_dev) {
             snprintf(eb, ebn,
-                     "expert_io: %s: csr tables need gpu target, 9 keys, "
+                     "expert_io: %s: csr tables need gpu target, keys, "
                      "rowmap_dev, n_experts > 0",
                      s->label.c_str());
             return EI_ERR_INVALID;
@@ -1050,7 +1193,7 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     if (!s || !expert_offsets_dev || n_experts <= 0 || !key_ids ||
         !out_handles || !n_out)
         return EI_ERR_INVALID;
-    (void)gather_ids_dev;  /* reserved for the kernel-side contract */
+    (void)gather_ids_dev;  /* accepted, not dereferenced */
     cudaStream_t stream = (cudaStream_t)cuda_stream;
     size_t need = (size_t)(n_experts + 1);
     if (s->offs_cap < need) {
@@ -1082,8 +1225,10 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
         if (s->offs_pinned[i + 1] > s->offs_pinned[i])
             rows.push_back((uint64_t)i);
     /* census: last active-row set for this key set (single consumer, like
-     * the residency table itself) */
-    s->csr_census[std::vector<uint32_t>(key_ids, key_ids + n_keys)] = rows;
+     * the residency table itself); recorded only while ei_set_census is on */
+    if (s->census_on)
+        s->csr_census[std::vector<uint32_t>(key_ids, key_ids + n_keys)] =
+            rows;
     if (rows.empty()) {
         *n_out = 0;
         if (n_active_out) *n_active_out = 0;
@@ -1300,8 +1445,222 @@ int ei_residency_get(EiSource *s, uint32_t key_id, uint64_t row,
 
 int ei_residency_clear(EiSource *s, char *eb, size_t ebn) {
     if (!s) return EI_ERR_INVALID;
+    /* drop attached pools too: the cursors and row lists are pool state,
+     * and a fault must never admit into arenas the caller has released.
+     * Marks created outside any pool (direct ei_residency_set) die here as
+     * before. */
     s->residency.clear();
+    s->pool_list.clear();
+    s->pool_index.clear();
     return EI_OK;
+}
+
+int ei_set_census(EiSource *s, int on) {
+    if (!s) return EI_ERR_INVALID;
+    s->census_on = on != 0;
+    return EI_OK;
+}
+
+int ei_pool_attach(EiSource *s, const uint32_t *key_ids, int n_keys,
+                   const uint64_t *field_off, uint64_t slot_bytes,
+                   void *gpu_arena, void *cpu_arena, uint64_t gpu_budget,
+                   uint64_t cpu_budget, char *eb, size_t ebn) {
+    if (!s || n_keys <= 0 || !key_ids || !field_off || slot_bytes == 0 ||
+        (gpu_budget + cpu_budget) == 0 ||
+        (gpu_budget > 0 && !gpu_arena) || (cpu_budget > 0 && !cpu_arena)) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: ei_pool_attach: bad arguments",
+                     s ? s->label.c_str() : "none");
+        return EI_ERR_INVALID;
+    }
+    std::lock_guard<std::mutex> lk(s->mu);
+    EiPool pl;
+    for (int i = 0; i < n_keys; i++) {
+        auto it = s->key_index.find(key_ids[i]);
+        if (it == s->key_index.end()) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: pool attach: unknown key_id "
+                                  "%u",
+                         s->label.c_str(), key_ids[i]);
+            return EI_ERR_INVALID;
+        }
+        if (s->pool_index.count(key_ids[i])) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: pool attach: key %s already attached "
+                         "to a pool",
+                         s->label.c_str(), ename(s, key_ids[i]).c_str());
+            return EI_ERR_INVALID;
+        }
+        const uint64_t rb = s->keys[it->second].row_bytes;
+        if (field_off[i] > slot_bytes || slot_bytes - field_off[i] < rb) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: pool attach: key %s field_off %llu + "
+                         "row_bytes %llu exceeds slot_bytes %llu",
+                         s->label.c_str(), ename(s, key_ids[i]).c_str(),
+                         (unsigned long long)field_off[i],
+                         (unsigned long long)rb,
+                         (unsigned long long)slot_bytes);
+            return EI_ERR_INVALID;
+        }
+        pl.key_ids.push_back(key_ids[i]);
+        pl.field_off.push_back(field_off[i]);
+    }
+    pl.gpu = gpu_arena;
+    pl.cpu = cpu_arena;
+    pl.slot_bytes = slot_bytes;
+    pl.gpu_budget = gpu_budget;
+    pl.cpu_budget = cpu_budget;
+    size_t idx = s->pool_list.size();
+    s->pool_list.push_back(std::move(pl));
+    for (uint32_t kid : s->pool_list[idx].key_ids)
+        s->pool_index[kid] = idx;
+    return EI_OK;
+}
+
+int ei_pool_prefill(EiSource *s, const uint32_t *key_ids, int n_keys,
+                    const uint64_t *rows, int n_rows, int tier, char *eb,
+                    size_t ebn) {
+    if (!s || n_keys <= 0 || !key_ids || tier < 1 || tier > 2) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: ei_pool_prefill: bad arguments",
+                     s ? s->label.c_str() : "none");
+        return EI_ERR_INVALID;
+    }
+    EiPool *pl = pool_for(s, key_ids, n_keys);
+    if (!pl) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: pool prefill: no pool attached for these "
+                     "keys (call ei_pool_attach first)",
+                     s->label.c_str());
+        return EI_ERR_INVALID;
+    }
+    std::vector<uint64_t> rset;
+    for (int i = 0; i < n_rows; i++) rset.push_back(rows[i]);
+    std::sort(rset.begin(), rset.end());
+    rset.erase(std::unique(rset.begin(), rset.end()), rset.end());
+    if (rset.empty()) return 0;
+    uint64_t budget = tier == 1 ? pl->gpu_budget : pl->cpu_budget;
+    uint64_t used0 = tier == 1 ? pl->gpu_used : pl->cpu_used;
+    for (uint64_t r : rset) {
+        for (int i = 0; i < n_keys; i++) {
+            const EiKeySpec &ks = s->keys[s->key_index[key_ids[i]]];
+            if (r >= ks.n_rows) {
+                if (eb && ebn)
+                    snprintf(eb, ebn,
+                             "expert_io: %s: pool prefill row %llu out of "
+                             "range [0,%llu) for key %s",
+                             s->label.c_str(), (unsigned long long)r,
+                             (unsigned long long)ks.n_rows,
+                             ename(s, key_ids[i]).c_str());
+                return EI_ERR_INVALID;
+            }
+            auto kit = s->residency.find(key_ids[i]);
+            if (kit != s->residency.end() && kit->second.slots.count(r)) {
+                if (eb && ebn)
+                    snprintf(eb, ebn,
+                             "expert_io: %s: pool prefill row %llu already "
+                             "resident (key %s) -- pools are non-overlapping",
+                             s->label.c_str(), (unsigned long long)r,
+                             ename(s, key_ids[i]).c_str());
+                return EI_ERR_INVALID;
+            }
+        }
+    }
+    if (used0 + rset.size() > budget) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: pool tier %d budget overflow: %llu held "
+                     "+ %zu new > budget %llu",
+                     s->label.c_str(), tier, (unsigned long long)used0,
+                     rset.size(), (unsigned long long)budget);
+        return EI_ERR_INVALID;
+    }
+    /* one batched cpu-target fault reads every row from the fd (the pool
+     * admission path is gpu-target only, so nothing sticks yet); then each
+     * entry lands in its arena slot and is marked. */
+    uint64_t handles[1024];
+    int nh = 0;
+    int rc = fault_expanded(s, key_ids, n_keys, rset.data(),
+                            (int)rset.size(), false, nullptr, handles, 1024,
+                            &nh, eb, ebn);
+    if (rc != EI_OK) return rc;
+    for (int i = 0; i < nh; i++) {
+        Chunk *c = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(s->mu);
+            auto it = s->chunks.find(handles[i]);
+            if (it != s->chunks.end()) c = it->second;
+        }
+        if (!c) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: pool prefill: lost handle %llu",
+                         s->label.c_str(), (unsigned long long)handles[i]);
+            rc = EI_ERR_INVALID;
+            break;
+        }
+        for (auto &e : c->entries) {
+            auto rp = std::lower_bound(rset.begin(), rset.end(), e.row);
+            uint64_t slot = used0 + (rp - rset.begin());
+            int fpos = pool_field(*pl, e.key_id);
+            char *dst = (char *)(tier == 1 ? pl->gpu : pl->cpu) +
+                        slot * pl->slot_bytes + pl->field_off[fpos];
+            if (tier == 2) {
+                memcpy(dst, (char *)c->slab->host + e.offset_in_slab,
+                       e.length);
+            } else {
+                cudaError_t ce = cudaMemcpy(
+                    dst, (char *)c->slab->host + e.offset_in_slab, e.length,
+                    cudaMemcpyHostToDevice);
+                if (ce != cudaSuccess) {
+                    if (eb && ebn)
+                        snprintf(eb, ebn,
+                                 "expert_io: %s: pool prefill H2D row %llu: %s",
+                                 s->label.c_str(),
+                                 (unsigned long long)e.row,
+                                 cudaGetErrorString(ce));
+                    rc = EI_ERR_CUDA;
+                    break;
+                }
+            }
+            mark_resident(s, e.key_id, e.row, tier, dst, e.length);
+        }
+        if (rc != EI_OK) break;
+    }
+    char e2[256];
+    for (int i = 0; i < nh; i++)
+        if (ei_release(s, handles[i], e2, sizeof(e2)) != EI_OK)
+            fprintf(stderr, "expert_io: %s: pool prefill release: %s\n",
+                    s->label.c_str(), e2);
+    if (rc != EI_OK) return rc;
+    if (tier == 1) {
+        pl->gpu_used += rset.size();
+        pl->gpu_rows.insert(pl->gpu_rows.end(), rset.begin(), rset.end());
+    } else {
+        pl->cpu_used += rset.size();
+        pl->cpu_rows.insert(pl->cpu_rows.end(), rset.begin(), rset.end());
+    }
+    return (int)rset.size();
+}
+
+int ei_pool_rows(EiSource *s, const uint32_t *key_ids, int n_keys, int tier,
+                 uint64_t *rows_out, int cap, char *eb, size_t ebn) {
+    if (!s || n_keys <= 0 || !key_ids || tier < 1 || tier > 2 || !rows_out ||
+        cap <= 0) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: ei_pool_rows: bad arguments",
+                     s ? s->label.c_str() : "none");
+        return EI_ERR_INVALID;
+    }
+    EiPool *pl = pool_for(s, key_ids, n_keys);
+    if (!pl) return -1;
+    const std::vector<uint64_t> &v = tier == 1 ? pl->gpu_rows : pl->cpu_rows;
+    int n = (int)std::min((size_t)cap, v.size());
+    for (int i = 0; i < n; i++) rows_out[i] = v[i];
+    return (int)v.size();
 }
 
 int ei_handle_entry_addrs(EiSource *s, uint64_t handle,

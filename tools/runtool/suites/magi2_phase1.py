@@ -83,6 +83,16 @@ _MARKERS = {
     # like expert_engine_path; exactly one presence per model load
     "expert_apply_path":
         r"expert apply path: (?P<path>kernel|loop|legacy)",
+    # residency pool tier: arm line (setup_pools print) and the teardown
+    # drain line naming the row totals the engine held (pool membership,
+    # slots and admission are engine state -- see ei_pool_attach)
+    "expert_pools_armed":
+        r"magi2: expert pools on: layout=(?P<layout>\w+) "
+        r"slot_bytes=(?P<slot_bytes>\d+) layers=(?P<layers>\d+) "
+        r"gpu (?P<gpu_gb>[\d.e+-]+) GB .*cpu (?P<cpu_gb>[\d.e+-]+) GB",
+    "expert_pools_drained":
+        r"magi2: expert pools drained: (?P<gpu_rows>\d+) gpu rows / "
+        r"(?P<cpu_rows>\d+) cpu rows across (?P<layers>\d+) layers",
     # T2 kernel-probe verdict (grader prints exactly one)
     "kernel_probe_verdict":
         r"magi2 kernel probe: (?P<verdict>convention-verified|failed)",

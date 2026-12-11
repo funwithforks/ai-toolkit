@@ -42,7 +42,6 @@ num_experts = 12 * 256 = 3072`` per MoE layer (config
 GEMM only through ``_expert_apply``, which runs the producer algorithm over
 the packed rows -- a transient per-row dequant lives only inside its GEMM
 group, so no dequantized bf16 experts exist as module state anywhere here.
-The grouped-launch / native-OMMA kernel pass (T3 proper) replaces that loop.
 """
 
 from __future__ import annotations
@@ -1251,10 +1250,8 @@ def _nvfp4_dequant_row(codes: torch.Tensor, bscale: torch.Tensor,
     the producer contract bit-for-bit (nvfp4.py:198-204): e2m1 nibble
     values (high nibble = even N), times (e4m3 block scale x fp32 per-expert
     global scale) computed in fp32, with a single rounding to bf16 at the
-    end. The result is TRANSIENT -- held only for this GEMM group and freed;
-    no dequantized state persists on the module (owner policy:
-    native-packed compute is the optimization target; this transient row
-    dequant is the tested first vehicle, spec section 2b.8).
+    end. The result is TRANSIENT -- held only for this GEMM group and
+    freed; no dequantized state persists on the module.
 
     Block scales are one E4M3 byte per 16 elements along K per output
     column; the two nibbles of a byte consume adjacent columns' scale
@@ -1314,11 +1311,11 @@ class _ExpertLayerFn(torch.autograd.Function):
     re-pull) and differentiates the identical aten math against local
     leaves. Gradient agreement with autograd-through-the-loop is then
     structural, not claimed. Frozen packed experts make weight grads
-    impossible by construction (owner: LoRA focus, dgrad-only); grads
-    flow to x_heads and the router probs only.
+    impossible by construction; grads flow to x_heads and the router probs
+    only.
 
-    On the kernel arm (kernel pass T6) BOTH directions go through the
-    grouped custom ops: forward = the T4/T5 launches, backward = a full
+    On the kernel arm BOTH directions go through the
+    grouped custom ops: forward = the grouped launches, backward = a full
     recompute through the same pure ops plus three grouped dgrad launches
     (W_down feeds grad_hidden, the swiglu backward runs eager on the
     recomputed pre-activations, W_gate/W_up feed the input grad through
@@ -1367,7 +1364,7 @@ class _ExpertLayerFn(torch.autograd.Function):
         topk_indices = ctx.topk_indices
         if moe.expert_apply_path == "kernel":
             # dgrad through the same grouped custom ops, recomputing the
-            # forward (kernel pass T6): no mixed forward-kernel/
+            # forward: no mixed forward-kernel/
             # backward-loop path exists and nothing expert-width survives
             # the call
             grad_x, grad_p = moe._expert_backward_kernel(
@@ -1380,10 +1377,9 @@ class _ExpertLayerFn(torch.autograd.Function):
                 src.release_held(moe.expert_prefix)
             return (None, grad_x, None, grad_p, None, None)
         # LEGACY: loop-serving backward branch -- interim Python row loop
-        # recompute-and-differentiate. Successor: grouped tl.dot_scaled
-        # kernels (_expert_backward_kernel). Reachable only as the runtool
-        # campaign's loop/legacy arms (ruling B.1); the deletion commit
-        # removes this branch together with the loop machinery.
+        # recompute-and-differentiate, reachable only through the
+        # 'loop'/'legacy' expert_apply_path states; removed with the loop
+        # machinery. _expert_backward_kernel is the kernel path.
         E, DH = moe.num_experts, moe.d_head
         S = x_heads.size(0)
         device = x_heads.device
@@ -1434,9 +1430,9 @@ class CoreMultiHeadMoE(nn.Module):
     with a shared leading dimension flatten_num_experts = num_heads *
     num_experts -- the expert id IS a row index; the batched tensors are the
     table, no directory. No dequantized expert weight state ever persists:
-    the first compute vehicle dequantizes a single row transiently inside
-    one GEMM group (spec section 2b.8); the native-packed kernel pass
-    replaces even that.
+    the loop dequantizes a single row transiently inside one GEMM group,
+    and the grouped kernel arm consumes packed rows without bf16 experts
+    on the module.
     """
 
     _EXPERT_PARAM_NAMES = ("W_gate", "W_up", "W_down")
@@ -1521,8 +1517,8 @@ class CoreMultiHeadMoE(nn.Module):
         # expert_kernel once (Magi2Model._load_transformer) and assigns this
         # on every module -- single source of truth for BOTH the forward
         # (_expert_apply) and the backward recompute (_ExpertLayerFn).
-        # 'kernel' = grouped nvfp4 tl.dot_scaled arm (cards T4/T5); 'loop' =
-        # interim shipped default; 'legacy' = loop over the get_rows supply
+        # 'kernel' = grouped nvfp4 tl.dot_scaled arm; 'loop' =
+        # interim Python row loop; 'legacy' = loop over the get_rows supply
         # (supply enforced at the holder read). The pre-load default is a
         # placeholder: a module running forward without the holder
         # assignment is a wiring bug.
@@ -1679,7 +1675,7 @@ class CoreMultiHeadMoE(nn.Module):
         retain: bool = True,
     ) -> tuple:
         """Interim loop's producer algorithm over the packed rows this
-        module owns (spec section 2b.8): per active row a TRANSIENT row
+        module owns: per active row a TRANSIENT row
         dequant (freed after the group), fp32 gate/up GEMMs, swiglu7 in
         fp32, bf16 hidden into the fp32 down GEMM, probability weighting
         (already route_scale-multiplied by the router), and an fp32
@@ -1692,15 +1688,13 @@ class CoreMultiHeadMoE(nn.Module):
         into them (backward re-runs ``_expert_row_math`` per row and
         differentiates locally -- recompute, not retention).
 
-        LEGACY: per-row interim loop (first compute vehicle, spec section
-        2b.8). Successor: grouped tl.dot_scaled kernels
-        (_expert_apply_kernel); reachable only as the runtool campaign's
-        loop/legacy arms (ruling B.1) and removed by the deletion commit.
-        Persistent or whole-layer dequantized bf16 state
-        remains forbidden; the packed tier bytes stay file-exact."""
+        LEGACY: per-row interim loop, reachable only through the
+        'loop'/'legacy' expert_apply_path states; removed with the loop
+        machinery (_expert_apply_kernel is the kernel path).
+        Persistent or whole-layer dequantized bf16 state is not held here;
+        the packed tier bytes stay file-exact."""
         if self.expert_apply_path == "kernel":
-            # the kernel arm never serves from this loop (ruling B.2); it
-            # dispatches to its own implementation below
+            # the kernel arm dispatches to its own implementation below
             operands = self._expert_apply_kernel(
                 x_heads, gather_ids, probs, expert_offsets, topk_indices,
                 retain=retain)
@@ -1751,12 +1745,11 @@ class CoreMultiHeadMoE(nn.Module):
     def _expert_apply_kernel(self, x_heads, gather_ids, probs,
                              expert_offsets, topk_indices,
                              retain: bool = True):
-        """Grouped nvfp4 expert path (kernel pass T4/T5): activation quant +
-        one grouped gate/up launch, hidden-operand quant + one grouped down
-        launch, and a fixed-slot-order device-side reduction. The Python
-        per-row loop never runs on this arm (ruling B.1/B.2): the loop stays
-        reachable only as the campaign's loop/legacy arms. Any kernel
-        failure raises; there is no fallback.
+        """Grouped nvfp4 expert path: activation quant + one grouped gate/up
+        launch, hidden-operand quant + one grouped down launch, and a
+        fixed-slot-order device-side reduction. The Python per-row loop
+        never runs on this arm. Any kernel failure raises; there is no
+        fallback.
 
         ``retain`` controls the backward's operand copies (pre-activations
         and the un-weighted down rows). The autograd node passes False
@@ -1827,7 +1820,7 @@ class CoreMultiHeadMoE(nn.Module):
     def _expert_backward_kernel(self, x_heads, gather_ids, probs,
                                 expert_offsets, topk_indices, gy, gate_pre,
                                 up_pre, out_rows):
-        """Grouped nvfp4 dgrad (kernel pass T6): three grouped dgrad
+        """Grouped nvfp4 dgrad: three grouped dgrad
         launches -- W_down rows feed grad_hidden, the swiglu backward runs
         eager on the forward's saved pre-activations, and W_gate/W_up feed
         the input grad through the T5 slot/reduce pair (fixed-order
@@ -1837,8 +1830,7 @@ class CoreMultiHeadMoE(nn.Module):
         expert forward that produced them is the pass that staged this
         layer's bytes, so the forward is not run a second time here. No
         weight grad exists by construction: the tier bytes are never touched
-        by autograd. Any kernel failure raises; there is no fallback (ruling
-        B.2)."""
+        by autograd. Any kernel failure raises; there is no fallback."""
         from .magi2_moe_kernels import _check_err
         NH, DH = self.num_heads, self.d_head
         HE = self.flatten_num_experts
@@ -1849,10 +1841,10 @@ class CoreMultiHeadMoE(nn.Module):
         # The staged bytes arrive through the engine hold flow: the
         # checkpointing recompute of this layer's forward prefetched with
         # hold=True (same CSR table pass), and this backward consumes the
-        # device tables it wrote (ruling: the card's sanctioned grad-step
-        # shape; a missing held table raises through the source's named
-        # refusal, it never fetches). The resident/attached arm keeps the
-        # host-side derivation -- no engine exists on that path.
+        # device tables it wrote; a missing held table raises through the
+        # source's named refusal, it never fetches. The resident/attached
+        # arm keeps the host-side derivation -- no engine exists on that
+        # path.
         src = getattr(self, "expert_source", None)
         if (getattr(self, "experts_detached", False) and src is not None
                 and getattr(src, "engine_enabled", False)):
@@ -2009,9 +2001,8 @@ class CoreMultiHeadMoE(nn.Module):
         computation, used by the forward loop and (recomputed per row)
         by ``_ExpertLayerFn.backward``.
 
-        LEGACY: row math of the interim loop only; successor is the
-        grouped dot_scaled kernel pair. Campaign-arm reachability
-        (ruling B.1); removed with the loop by the deletion commit.
+        LEGACY: row math of the interim loop only, reachable through the
+        'loop'/'legacy' expert_apply_path states; removed with the loop.
         The grader-side reference implementations are separate
         (_independent_nvfp4_row_ref) and are NOT this marker's scope. ``x`` [m, d_head] float, ``wb`` the
         nine packed tensors, ``p`` [m] row probabilities. Dequants feed the

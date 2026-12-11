@@ -442,8 +442,8 @@ class WeightSource:
         return out
 
     def fault_from_csr_table(self, keys, gather_ids, expert_offsets, device):
-        """CSR fault plus the engine's own placement table (kernel pass
-        T3): same fail-loud validation and delivery as
+        """CSR fault plus the engine's own placement table: same
+        fail-loud validation and delivery as
         ``fault_from_csr``, and the real ``gather_ids`` device pointer is
         forwarded through the reserved ABI argument (validated by the
         front-end, consumed by the contract). Returns
@@ -480,13 +480,12 @@ class WeightSource:
         return table, out, kid_map
 
     def fault_table(self, keys, rows, device):
-        """Batched fault plus the engine placement table (kernel pass
-        T3): identical bytes to ``fault`` for the same keys/rows, and an
+        """Batched fault plus the engine placement table: identical bytes to
+        ``fault`` for the same keys/rows, and an
         int64 (n_entries, 4) CUDA tensor of ``(key_id, row, address,
         byte_length)`` from the engine's own ``ei_handle_info`` entries.
         The tensors pin the slab lifetime exactly as in ``fault``. ONE
-        engine read serves both the tensors and the table -- the transfer
-        budget is the whole point of this program."""
+        engine read serves both the tensors and the table."""
         import torch
         keys, regs, resolved = self._fault_prepare(keys, rows)
         key_ids = [r[0] for r in regs]
@@ -516,16 +515,17 @@ class WeightSource:
                                      device):
         """Router hand-off fault: one engine call faults the active rows AND
         writes the kernel addressing in the same pass -- placement table
-        (device int64 ``(n_active*9, 2)`` of ``(address, byte_length)``,
-        fields in ``keys`` order, rows ascending) and dense rowmap (device
+        (device int64 ``(n_active*len(keys), 2)`` of ``(address,
+        byte_length)``, fields in ``keys`` order, rows ascending) and dense rowmap (device
         int32 ``(E,)``, ``-1`` = not staged). Nothing about the active set
         is derived on the host: the returned tensors are the same device
         buffers the engine filled, and the delivered per-row tensors pin
         the slabs the table addresses. Returns
         ``(table, rowmap, n_active, {key: {row: tensor}})``.
 
-        Same fail-loud CSR validation as ``fault_from_csr``; keys must be
-        the nine expert fields of one layer (engine table contract)."""
+        Same fail-loud CSR validation as ``fault_from_csr``; ``keys`` are
+        the field keys of one layer, in the order the consumer's kernels
+        address them."""
         import torch
         keys, n_experts = self._csr_validate(keys, gather_ids, expert_offsets)
         if device is None:
@@ -539,7 +539,8 @@ class WeightSource:
         stream = torch.cuda.current_stream(dev).cuda_stream
         # the engine writes every rowmap slot on a non-empty batch; -1 fills
         # the empty-batch case (nothing staged, kernels skip all experts).
-        table = torch.empty((n_experts * 9, 2), dtype=torch.int64, device=dev)
+        table = torch.empty((n_experts * len(keys), 2), dtype=torch.int64,
+                            device=dev)
         rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
         n_active, triples = self._engine().fault_csr_tables(
             [r[0] for r in regs], expert_offsets.data_ptr(), n_experts,
