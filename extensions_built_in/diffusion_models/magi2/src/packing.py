@@ -200,9 +200,14 @@ def build_stream_inputs(
 
     coords = [get_coords((T, h, w), (T, h, w), device=device, dtype=torch.float32)]
     if Sa:
+        # producer grid (preview_data_proxy time_positions): multi-frame
+        # clips put audio rows on the physical 25 Hz axis,
+        # arange(L) * 8/25; single-frame images keep the row index
+        audio_tp = (torch.arange(Sa, device=device, dtype=torch.float32)
+                    * 8.0 / 25.0) if T > 1 else None
         coords.append(get_coords(
             (Sa, 1, 1), ((Sa - 1) // 8 + 1, 1, 1),
-            device=device, dtype=torch.float32))
+            device=device, dtype=torch.float32, time_positions=audio_tp))
     if St:
         coords.append(get_coords(
             (St, 1, 1), (1, 1, 1), offset_thw=(-St, 0, 0),
