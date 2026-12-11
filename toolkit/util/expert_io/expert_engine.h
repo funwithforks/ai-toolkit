@@ -56,6 +56,15 @@ typedef struct {
     uint64_t length;         /* bytes (== row_bytes of the key) */
 } EiEntry;
 
+/* Residency slot: where a resident row's bytes live. tier 1 = gpu pool
+ * (buf is a device pointer), tier 2 = cpu pool (buf is a host pointer);
+ * tier 0 means "not resident". */
+typedef struct {
+    int tier;
+    void *buf;
+    uint64_t len;
+} EiResidentSlot;
+
 /* backend: EI_BACKEND_AUTO probes uring then falls to the preadv pool
  * (the choice + reason prints once at ei_open); the forced values are
  * test entry points so a harness can exercise each backend explicitly. */
@@ -135,6 +144,21 @@ int ei_handle_info(EiSource *src, uint64_t handle, void **host_ptr,
 
 /* "uring" or "preadv-pool" -- the backend actually selected. */
 const char *ei_backend_name(EiSource *src);
+
+/* Residency: mark a row as held in a GPU or CPU pool so the fault path does
+ * not re-read it from the fd. tier 1 = gpu pool, tier 2 = cpu pool. The row
+ * must be within the key's registered range; buf is the caller-owned buffer
+ * holding the row's bytes (device pointer for gpu, host pointer for cpu). */
+int ei_residency_set(EiSource *src, uint32_t key_id, uint64_t row,
+                     int tier, void *buf, uint64_t len,
+                     char *errbuf, size_t errbuf_len);
+
+/* Look up one row's residency. out->tier is 0 when the row is not resident. */
+int ei_residency_get(EiSource *src, uint32_t key_id, uint64_t row,
+                     EiResidentSlot *out, char *errbuf, size_t errbuf_len);
+
+/* Drop all residency marks. */
+int ei_residency_clear(EiSource *src, char *errbuf, size_t errbuf_len);
 
 #ifdef __cplusplus
 } /* extern "C" */

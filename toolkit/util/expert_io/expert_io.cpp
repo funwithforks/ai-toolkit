@@ -196,6 +196,21 @@ struct JobCtx {
     long long off;   /* file offset, for error strings */
 };
 
+/* Residency: rows held in a GPU or CPU pool instead of re-read from the fd.
+ * tier 1 = gpu pool (bytes in a device buffer), tier 2 = cpu pool (bytes in
+ * the pinned host arena). The bitmap is the fast dedup check; slots carry
+ * the buffer location for a resident row. */
+struct ResidentSlot {
+    int tier;      /* 1 = gpu, 2 = cpu */
+    void *buf;     /* row bytes: device pointer (gpu) or host pointer (cpu) */
+    uint64_t len;  /* bytes */
+};
+
+struct EiKeyResidency {
+    std::vector<uint64_t> bitmap;            /* bit r = row r resident */
+    std::map<uint64_t, ResidentSlot> slots;  /* row -> buffer */
+};
+
 struct EiSource {
     int fd = -1;
     std::string label;
@@ -221,6 +236,11 @@ struct EiSource {
 
     int64_t *offs_pinned = nullptr;  /* CSR offsets D2H scratch */
     size_t offs_cap = 0;
+
+    /* Residency table: key_id -> per-row bitmap + buffer slots. Populated at
+     * attach time; consulted before issuing reads so resident rows are not
+     * re-read from the fd. */
+    std::map<uint32_t, EiKeyResidency> residency;
 };
 
 static std::string ename(EiSource *s, uint32_t key_id) {
@@ -941,6 +961,64 @@ int ei_handle_info(EiSource *s, uint64_t handle, void **host_ptr,
 const char *ei_backend_name(EiSource *s) {
     if (!s) return "none";
     return s->backend == EI_BACKEND_URING ? "uring" : "preadv-pool";
+}
+
+int ei_residency_set(EiSource *s, uint32_t key_id, uint64_t row, int tier,
+                     void *buf, uint64_t len, char *eb, size_t ebn) {
+    if (!s) return EI_ERR_INVALID;
+    if (tier != 1 && tier != 2) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: residency tier must be 1 (gpu) or "
+                     "2 (cpu)",
+                     s->label.c_str());
+        return EI_ERR_INVALID;
+    }
+    auto it = s->key_index.find(key_id);
+    if (it == s->key_index.end()) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: unknown key_id %u",
+                     s->label.c_str(), key_id);
+        return EI_ERR_INVALID;
+    }
+    const EiKeySpec &ks = s->keys[it->second];
+    if (row >= ks.n_rows) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: residency row %llu out of range [0,%llu) "
+                     "for key %s",
+                     s->label.c_str(), (unsigned long long)row,
+                     (unsigned long long)ks.n_rows, ename(s, key_id).c_str());
+        return EI_ERR_INVALID;
+    }
+    EiKeyResidency &kr = s->residency[key_id];
+    size_t words = (ks.n_rows + 63) / 64;
+    if (kr.bitmap.size() != words) kr.bitmap.assign(words, 0);
+    kr.bitmap[row >> 6] |= (uint64_t)1 << (row & 63);
+    kr.slots[row] = ResidentSlot{tier, buf, len};
+    return EI_OK;
+}
+
+int ei_residency_get(EiSource *s, uint32_t key_id, uint64_t row,
+                     EiResidentSlot *out, char *eb, size_t ebn) {
+    if (!s || !out) return EI_ERR_INVALID;
+    out->tier = 0;
+    out->buf = nullptr;
+    out->len = 0;
+    auto kit = s->residency.find(key_id);
+    if (kit == s->residency.end()) return EI_OK;
+    auto sit = kit->second.slots.find(row);
+    if (sit == kit->second.slots.end()) return EI_OK;
+    out->tier = sit->second.tier;
+    out->buf = sit->second.buf;
+    out->len = sit->second.len;
+    return EI_OK;
+}
+
+int ei_residency_clear(EiSource *s, char *eb, size_t ebn) {
+    if (!s) return EI_ERR_INVALID;
+    s->residency.clear();
+    return EI_OK;
 }
 
 }  /* extern "C" */
