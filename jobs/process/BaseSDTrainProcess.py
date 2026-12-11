@@ -4013,6 +4013,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
         ###################################################################
         ##  END TRAIN LOOP
         ###################################################################
+        # the transformer phase is over: model-owned expert residency pools
+        # drain at this boundary (no-op on every other model)
+        self.sd.release_expert_pools()
         self.accelerator.wait_for_everyone()
         if self.progress_bar is not None:
             self.progress_bar.close()

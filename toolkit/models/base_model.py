@@ -469,7 +469,14 @@ class BaseModel:
         # the transformer phase. Models that hold nothing beyond the text
         # encoder keep this no-op.
         pass
-        
+
+    def release_expert_pools(self):
+        # drains model-owned expert residency pools (staging references,
+        # engine marks, arenas). Runs at the transformer's release points:
+        # the end of the training phase, and an early drop before a decode.
+        # Models without a tiered expert pool keep this no-op.
+        pass
+
     def get_model_has_grad(self):
         raise NotImplementedError(
             "get_model_has_grad must be implemented in child classes")
@@ -964,11 +971,10 @@ class BaseModel:
                 MemoryManager.free(self.unet)
                 self.unet = None
                 self.transformer_dropped = True
-                if hasattr(self, "release_expert_pools"):
-                    # model-owned expert residency pools (magi2 tier): drain
-                    # staging and engine marks before the arenas go, so no
-                    # delivered descriptor outlives the bytes it addresses
-                    self.release_expert_pools()
+                # model-owned expert residency pools (magi2 tier): drain
+                # staging and engine marks before the arenas go, so no
+                # delivered descriptor outlives the bytes it addresses
+                self.release_expert_pools()
                 MemoryManager.release_cached_memory()
             if hasattr(self, "decode_staged_samples"):
                 # model owns the entire decode phase (e.g. H3 loads and
