@@ -1336,8 +1336,14 @@ class _ExpertLayerFn(torch.autograd.Function):
                 topk_indices):
         # the operand copies exist for THIS node's backward; with no
         # grad-bearing input there is no backward and no consumer, so the
-        # sampling pass never pays expert-width retention (~2x T*NE fp32)
-        retain = torch.is_grad_enabled() and any(ctx.needs_input_grad[1:5])
+        # sampling pass never pays expert-width retention (~2x T*NE fp32).
+        # needs_input_grad is the signal: it reads True on BOTH non-reentrant
+        # checkpoint passes (the discarded forward and the recompute) even
+        # with grad recording off, so retention -- and the saved-tensor
+        # width the checkpoint metadata check compares -- stay identical
+        # between them; it reads False on the sampling arms, keeping their
+        # width (all-None) equally identical.
+        retain = any(ctx.needs_input_grad[1:5])
         y, operands = moe._expert_apply(x_heads, gather_ids, probs,
                                         expert_offsets,
                                         topk_indices=topk_indices,
