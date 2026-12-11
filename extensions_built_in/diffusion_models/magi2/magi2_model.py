@@ -1051,18 +1051,22 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 raise ValueError(
                     "magi2: expert pools need the engine path "
                     "(expert_engine=true) -- residency lives in the engine")
+            # rows stick by use (sticky-on-use fill); an explicit
+            # expert_residency_list pre-loads first (the future epoch pass),
+            # and anything the pools still hold free fills from faults
+            rows_by_prefix = {}
             list_path = self.model_config.model_kwargs.get(
                 "expert_residency_list")
-            if not list_path:
-                raise ValueError(
-                    f"magi2: expert_gpu_gb={gpu_gb:g} expert_cpu_gb={cpu_gb:g} "
-                    "given without model_kwargs expert_residency_list -- an "
-                    "armed, empty pool is a silent no-op, so refusing; "
-                    "provide the JSON resident-row list or set both budgets "
-                    "to 0")
-            rows_by_prefix = self._read_residency_list(list_path)
+            if list_path:
+                rows_by_prefix = self._read_residency_list(list_path)
             if source.setup_pools(gpu_gb, cpu_gb, self.device_torch):
-                self._populate_expert_pools(source, rows_by_prefix)
+                if rows_by_prefix:
+                    self._populate_expert_pools(source, rows_by_prefix)
+                self.print_and_status_update(
+                    f" - expert pools armed: gpu {gpu_gb:g} GB / cpu "
+                    f"{cpu_gb:g} GB budgets, sticky-on-use fill"
+                    + (f" after pre-load ({len(rows_by_prefix)} layers)"
+                       if rows_by_prefix else ""))
                 self._expert_source = source
         return transformer
 

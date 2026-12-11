@@ -351,6 +351,12 @@ class Magi2ExpertSource:
             for r in sorted(int(x) for x in field_dicts[names[0]]):
                 staged[(r, dev_tag)] = {n: field_dicts[n][r] for n in names}
         self._staged[moe_prefix] = staged
+        # sticky-on-use fill (forward only): rows just faulted stick in the
+        # GPU pool until its row budget is full, then overflow to the CPU
+        # pool until its budget is full; the backward recompute stages the
+        # same rows and admits nothing new
+        if not hold:
+            self._admit_staged_rows(moe_prefix, dev_tag)
         self._staged_tables[moe_prefix] = staged_tables
         if hold:
             self._held.add(moe_prefix)
@@ -639,6 +645,67 @@ class Magi2ExpertSource:
                 None if host is None
                 else host_base + idx * pl["slot_bytes"] + off,
                 dev_base + idx * pl["slot_bytes"] + off, row_bytes)
+
+    def _admit_staged_rows(self, moe_prefix: str, dev_tag: str) -> int:
+        """Sticky-on-use fill (owner ruling 2026-12-11): rows the router just
+        faulted stick in the GPU pool until that layer's row budget is full;
+        overflow goes to the CPU pool until its budget is full; once both
+        are full nothing further happens. No selection, no eviction, no
+        second consideration. Returns the number of rows admitted."""
+        if self._pools is None or moe_prefix not in self._pools:
+            return 0
+        pl = self._pools[moe_prefix]
+        gpu_budget, cpu_budget = pl["budget"]
+        if (len(pl["gpu_map"]) >= gpu_budget
+                and len(pl["cpu_map"]) >= cpu_budget):
+            return 0
+        staged = self._staged.get(moe_prefix, {})
+        admitted = 0
+        for (row, tag) in sorted(staged):
+            if tag != dev_tag:
+                continue
+            if row in pl["gpu_map"] or row in pl["cpu_map"]:
+                continue
+            if len(pl["gpu_map"]) < gpu_budget:
+                tier = 1
+            elif len(pl["cpu_map"]) < cpu_budget:
+                tier = 2
+            else:
+                break
+            self._admit_row_from_staged(moe_prefix, row, tier, dev_tag)
+            admitted += 1
+        return admitted
+
+    def _admit_row_from_staged(self, moe_prefix: str, row: int, tier: int,
+                               dev_tag: str) -> None:
+        """Copy one just-faulted row (its staged tensors are on device) into
+        the tier's arenas and register residency -- the sticky path reuses
+        the bytes the fault already paid for; no second fd read."""
+        pl = self._pools[moe_prefix]
+        taken = pl["gpu_map"] if tier == 1 else pl["cpu_map"]
+        idx = max(taken.values(), default=-1) + 1
+        dev = self._pool_arena(moe_prefix, tier, 1 if tier == 1 else 3)
+        host = self._pool_arena(moe_prefix, 2, 2) if tier == 2 else None
+        field_tensors = self._staged[moe_prefix][(row, dev_tag)]
+        lay = self._blob_layout()
+        if lay is not None:
+            spans = [(f["name"], f["offset"], f["length"])
+                     for f in lay["fields"]]
+        else:
+            spans = [(name, off, rb) for (_key, name, off, rb)
+                     in pl["fields"]]
+        for name, off, length in spans:
+            src = field_tensors[name].reshape(-1).contiguous().view(
+                torch.uint8)
+            if src.numel() != length:
+                raise RuntimeError(
+                    f"magi2: sticky admit length {src.numel()} != {length} "
+                    f"for {moe_prefix} row {row} field {name}")
+            if host is not None:
+                host[idx, off:off + length].copy_(src, non_blocking=True)
+            dev[idx, off:off + length].copy_(src, non_blocking=True)
+        taken[row] = idx
+        self._register_pool_row(moe_prefix, row, tier, idx)
 
     def copy_pool_rows(self, moe_prefix: str, device=None) -> int:
         """Bulk H2D of the cpu tier before a step's row loops (owner ruling:
