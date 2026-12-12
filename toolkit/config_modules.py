@@ -86,6 +86,13 @@ class SampleItem:
 class SampleConfig:
     def __init__(self, **kwargs):
         self.sampler: str = kwargs.get('sampler', 'ddpm')
+        # sample-time schedule selection consumed through
+        # toolkit/samplers/sigma_grids.py by models that opt in. None means
+        # the model keeps its own default schedule.
+        scheduler = kwargs.get('scheduler', None)
+        self.scheduler: Optional[str] = None if scheduler in (None, '', 'default') else str(scheduler)
+        shift = kwargs.get('shift', None)
+        self.shift: Optional[float] = None if shift is None else float(shift)
         self.sample_every: int = kwargs.get('sample_every', 100)
         self.sample_start_step: int = kwargs.get('sample_start_step', 0)
         self.width: int = kwargs.get('width', 512)

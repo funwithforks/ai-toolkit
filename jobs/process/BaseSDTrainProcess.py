@@ -435,7 +435,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 self.sd.drop_transformer_for_decode = True
 
             # send to be generated
-            self.sd.generate_images(gen_img_config_list, sampler=sample_config.sampler)
+            self.sd.generate_images(
+                gen_img_config_list,
+                sampler=sample_config.sampler,
+                scheduler=sample_config.scheduler,
+                shift=sample_config.shift,
+            )
 
             if self.vae_training_mode in ('reload', 'unload'):
                 # free it again until the next sample round (also catches the vae

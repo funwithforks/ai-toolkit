@@ -23,6 +23,12 @@ class GenerateConfig:
     def __init__(self, **kwargs):
         self.prompts: List[str]
         self.sampler = kwargs.get('sampler', 'ddpm')
+        # sample-time schedule selection (see toolkit/samplers/sigma_grids.py);
+        # None keeps the model's own default schedule.
+        scheduler = kwargs.get('scheduler', None)
+        self.scheduler: Optional[str] = None if scheduler in (None, '', 'default') else str(scheduler)
+        shift = kwargs.get('shift', None)
+        self.shift: Optional[float] = None if shift is None else float(shift)
         self.width = kwargs.get('width', 512)
         self.height = kwargs.get('height', 512)
         self.size_list: Union[List[int], None] = kwargs.get('size_list', None)
@@ -164,7 +170,12 @@ class GenerateProcess(BaseProcess):
                         add_prompt_file=self.generate_config.prompt_file
                     ))
             # generate images
-            self.sd.generate_images(prompt_image_configs, sampler=self.generate_config.sampler)
+            self.sd.generate_images(
+                prompt_image_configs,
+                sampler=self.generate_config.sampler,
+                scheduler=self.generate_config.scheduler,
+                shift=self.generate_config.shift,
+            )
 
             print("Done generating images")
             # cleanup

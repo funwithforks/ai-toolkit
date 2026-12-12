@@ -1737,10 +1737,34 @@ export default function SimpleJob({
                       value={jobConfig.config.process[0].sample.sampler}
                       onChange={value => setJobConfig(value, 'config.process[0].sample.sampler')}
                       options={[
+                        { value: 'euler', label: 'Euler' },
                         { value: 'flowmatch', label: 'FlowMatch' },
                         { value: 'ddpm', label: 'DDPM' },
                       ]}
                     />
+                    <SelectInput
+                      label="Scheduler"
+                      className="pt-2"
+                      value={jobConfig.config.process[0].sample.scheduler ?? 'default'}
+                      onChange={value => setJobConfig(value, 'config.process[0].sample.scheduler')}
+                      options={[
+                        { value: 'default', label: 'Model Default' },
+                        { value: 'simple', label: 'Simple' },
+                        { value: 'normal', label: 'Normal' },
+                        { value: 'shifted', label: 'Shifted' },
+                      ]}
+                    />
+                    {(jobConfig.config.process[0].sample.scheduler ?? 'default') !== 'normal' && (
+                      <NumberInput
+                        label="Shift"
+                        className="pt-2"
+                        value={jobConfig.config.process[0].sample.shift ?? null}
+                        onChange={value => setJobConfig(value, 'config.process[0].sample.shift')}
+                        placeholder="model default"
+                        min={0}
+                        allowEmpty
+                      />
+                    )}
                     <NumberInput
                       label="Guidance Scale"
                       value={jobConfig.config.process[0].sample.guidance_scale}

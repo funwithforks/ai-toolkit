@@ -1,7 +1,8 @@
 import { SampleConfig } from "@/types";
 
 export const defaultSampleConfig: SampleConfig = {
-  sampler: 'flowmatch',
+  sampler: 'euler',
+  scheduler: 'simple',
   sample_every: 250,
   sample_start_step: 0,
   width: 1024,
@@ -406,7 +407,8 @@ It's Converging!
 
 
 export const defaultIdeogramSamplesConfig: SampleConfig = {
-  sampler: 'flowmatch',
+  sampler: 'euler',
+  scheduler: 'simple',
   sample_every: 250,
   sample_start_step: 0,
   width: 1024,

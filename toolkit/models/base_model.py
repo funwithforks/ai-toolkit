@@ -587,13 +587,45 @@ class BaseModel:
                     continue  # unreadable/partial file: regenerate it
         return completed
 
+    def get_sample_settings(self):
+        """The job's sample.sampler/scheduler/shift for the current sample
+        round. Models whose sampling path consumes them set
+        ``consumes_sample_settings = True`` and build their grid with
+        ``toolkit.samplers.sigma_grids.make_grid``.
+        """
+        return dict(getattr(self, "_sample_settings", {}))
+
+    # models whose sampling path reads the job's sample.sampler/scheduler/shift
+    # settings set this True and consume them through get_sample_settings()
+    # (grid construction: toolkit/samplers/sigma_grids.py). Models that
+    # leave it False print once per job that the settings are ignored.
+    consumes_sample_settings = False
+
     def generate_images(
             self,
             image_configs: List[GenerateImageConfig],
             sampler=None,
+            scheduler=None,
+            shift=None,
             pipeline: Union[None, StableDiffusionPipeline,
                             StableDiffusionXLPipeline] = None,
     ):
+        self._sample_settings = {
+            'sampler': sampler,
+            'scheduler': scheduler,
+            'shift': shift,
+        }
+        if not self.consumes_sample_settings:
+            # the untouched legacy default triple is not a user request
+            if sampler not in (None, 'ddpm') or scheduler is not None or shift is not None:
+                if not getattr(self, '_sample_settings_warned', False):
+                    self._sample_settings_warned = True
+                    name = getattr(self, 'display_name', type(self).__name__)
+                    print_acc(
+                        f"Model '{name}' does not read sample.sampler/scheduler/shift"
+                        f" yet (sampler={sampler!r}, scheduler={scheduler!r},"
+                        f" shift={shift!r}); values ignored"
+                    )
         network = self.network
         merge_multiplier = 1.0
         staged_samples: list = []
