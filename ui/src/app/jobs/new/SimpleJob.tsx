@@ -1751,6 +1751,7 @@ export default function SimpleJob({
                         { value: 'simple', label: 'Simple' },
                         { value: 'normal', label: 'Normal' },
                         { value: 'shifted', label: 'Shifted' },
+                        { value: 'flux_shift', label: 'Flux Shift' },
                         { value: 'krea2_mu_shift', label: 'Krea2 Mu-Shift' },
                       ]}
                     />
@@ -1766,6 +1767,52 @@ export default function SimpleJob({
                         min={0}
                         allowEmpty
                       />
+                    )}
+                    {['flux_shift', 'krea2_mu_shift'].includes(
+                      jobConfig.config.process[0].sample.scheduler ?? 'simple',
+                    ) && (
+                      <>
+                        <NumberInput
+                          label="Base Shift"
+                          className="pt-2"
+                          value={jobConfig.config.process[0].sample.base_shift ?? null}
+                          onChange={value => setJobConfig(value, 'config.process[0].sample.base_shift')}
+                          placeholder="eg. 0.5"
+                          min={0}
+                          allowEmpty
+                        />
+                        <NumberInput
+                          label="Max Shift"
+                          className="pt-2"
+                          value={jobConfig.config.process[0].sample.max_shift ?? null}
+                          onChange={value => setJobConfig(value, 'config.process[0].sample.max_shift')}
+                          placeholder="eg. 1.15"
+                          min={0}
+                          allowEmpty
+                        />
+                      </>
+                    )}
+                    {(jobConfig.config.process[0].sample.scheduler ?? 'simple') === 'krea2_mu_shift' && (
+                      <>
+                        <NumberInput
+                          label="Min Res"
+                          className="pt-2"
+                          value={jobConfig.config.process[0].sample.min_res ?? null}
+                          onChange={value => setJobConfig(value, 'config.process[0].sample.min_res')}
+                          placeholder="eg. 256"
+                          min={16}
+                          allowEmpty
+                        />
+                        <NumberInput
+                          label="Max Res"
+                          className="pt-2"
+                          value={jobConfig.config.process[0].sample.max_res ?? null}
+                          onChange={value => setJobConfig(value, 'config.process[0].sample.max_res')}
+                          placeholder="eg. 1280"
+                          min={16}
+                          allowEmpty
+                        />
+                      </>
                     )}
                     <NumberInput
                       label="Guidance Scale"

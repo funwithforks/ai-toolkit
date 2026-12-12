@@ -14,15 +14,18 @@ sample.scheduler/sample.shift reach the pipeline through
 toolkit/samplers/sigma_grids.make_grid and print one
 "Krea2 sample grid:" line per distinct (schedule, resolution, steps).
 
-Switch channels: sampler, scheduler and shift are param-owned sample-config
-switches (full provenance in config_resolved; scheduler is written by
-default so the record states the schedule that ran); 'unset' keeps whatever
-the template carries. Known names: normal, shifted, simple (shared) and
-krea2_mu_shift (the pipeline's resolution-interpolated mu computation); a
-name the model does not implement raises in the run, it is not silently
-replaced. Krea2 requires the config to state what it runs: sample.scheduler
-must be set and sampler must be euler (its one integrator). simple/shifted
-arms must pass shift.
+Switch channels: sampler, scheduler, shift, base_shift, max_shift, min_res,
+max_res and mu are param-owned sample-config switches (full provenance in
+config_resolved; scheduler is written by default so the record states the
+schedule that ran); 'unset' keeps whatever the template carries. Krea2
+requires the config to state what it runs: sample.scheduler must be set and
+sampler must be euler (its one integrator). Known names: normal, shifted,
+simple (shared) and flux_shift (ComfyUI ModelSamplingFlux: mu linear in
+token count between 256 and 4096) and krea2_mu_shift (the same
+interpolation with pixel-configurable endpoints); a name the model does not
+implement raises in the run, it is not silently replaced. simple/shifted
+arms must pass shift; the base-model default arm is simple at shift 1.15
+(ComfyUI's default sampling_settings table for bare krea2).
 
 Job naming (kit mechanism):
 KREA2_<kind>_<dataset>_bs<N>[_<flags>][_purpose]_v<N>. Dataset folder
@@ -51,17 +54,41 @@ _kit = TrainerKit(
                  "keeps whatever the template carries",
         ),
         "scheduler": Param(
-            "enum", default="krea2_mu_shift",
-            choices=("krea2_mu_shift", "normal", "shifted", "simple", "unset"),
+            "enum", default="simple",
+            choices=("simple", "normal", "shifted", "flux_shift", "krea2_mu_shift", "unset"),
             desc="sample.scheduler override (grid name through "
                  "toolkit/samplers/sigma_grids.make_grid; written so the "
-                 "record's config states what ran; unset keeps the template)",
+                 "record's config states what ran; unset keeps the "
+                 "template). Default simple = ComfyUI's default ladder "
+                 "table for bare krea2",
         ),
         "shift": Param(
             "float", default="unset", min=0.1, max=20.0,
             desc="sample.shift override (required in the config for "
                  "simple/shifted arms; ignored by normal, not consumed by "
-                 "krea2_mu_shift)",
+                 "flux_shift/krea2_mu_shift)",
+        ),
+        "base_shift": Param(
+            "float", default="unset", min=0.0, max=5.0,
+            desc="sample.base_shift (flux_shift / krea2_mu_shift "
+                 "mu-interpolation lower endpoint value)",
+        ),
+        "max_shift": Param(
+            "float", default="unset", min=0.0, max=5.0,
+            desc="sample.max_shift (flux_shift / krea2_mu_shift "
+                 "mu-interpolation upper endpoint value)",
+        ),
+        "min_res": Param(
+            "int", default="unset", min=16, max=4096,
+            desc="sample.min_res (krea2_mu_shift pixel->token map lower end)",
+        ),
+        "max_res": Param(
+            "int", default="unset", min=16, max=4096,
+            desc="sample.max_res (krea2_mu_shift pixel->token map upper end)",
+        ),
+        "mu": Param(
+            "float", default="unset", min=-5.0, max=10.0,
+            desc="sample.mu pins krea2_mu_shift independent of resolution",
         ),
         "skip_first": Param(
             "bool", default=False,

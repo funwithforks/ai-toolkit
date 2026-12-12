@@ -3,6 +3,7 @@ import { SampleConfig } from "@/types";
 export const defaultSampleConfig: SampleConfig = {
   sampler: 'euler',
   scheduler: 'simple',
+  shift: 1.15,
   sample_every: 250,
   sample_start_step: 0,
   width: 1024,

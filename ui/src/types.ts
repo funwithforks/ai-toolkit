@@ -263,6 +263,11 @@ export interface SampleConfig {
   sampler: string;
   scheduler?: string;
   shift?: number | null;
+  base_shift?: number | null;
+  max_shift?: number | null;
+  min_res?: number | null;
+  max_res?: number | null;
+  mu?: number | null;
   sample_every: number;
   sample_start_step: number;
   width: number;

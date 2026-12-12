@@ -2186,6 +2186,11 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "config.process[0].sample.width": [768, 1024],
       "config.process[0].sample.height": [1280, 1024],
       "config.process[0].sample.samples": [[], defaultSampleConfig.samples],
+      // sampling enters the contract with its defaults written into the
+      // config: bare ComfyUI krea2 behaviour is euler + simple at shift 1.15
+      "config.process[0].sample.sampler": ["euler", "euler"],
+      "config.process[0].sample.scheduler": ["simple", "simple"],
+      "config.process[0].sample.shift": [1.15, 1.15],
     },
     disableSections: ["network.conv"],
     additionalSections: ["model.low_vram", "model.layer_offloading"],
