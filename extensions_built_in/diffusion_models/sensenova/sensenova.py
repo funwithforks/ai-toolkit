@@ -27,7 +27,7 @@ import torch
 from toolkit.accelerator import unwrap_model
 from toolkit.advanced_prompt_embeds import AdvancedPromptEmbeds
 from toolkit.basic import flush
-from toolkit.config_modules import ModelConfig
+from toolkit.config_modules import GenerateImageConfig, ModelConfig
 from toolkit.metadata import get_meta_for_safetensors
 from toolkit.models.base_model import BaseModel
 from toolkit.models.phased_load import PhasedLoadMixin
@@ -38,6 +38,7 @@ from toolkit.unloader import FakeTextEncoder, unload_text_encoder
 
 from .src.loader import load_component, load_tokenizer
 from .src.model import SenseNovaParams, SenseNovaPrefix, resolution_noise_scale
+from .src.pipeline import SenseNovaPipeline
 from .src.prefix_encoder import SenseNovaPrefixEncoder
 from .src.prompt import prefix_layout, prepare_references, tokenize_prompt
 from .src.transformer import SenseNovaTransformer
@@ -52,23 +53,6 @@ DEFAULT_SHIFT = 3.0
 DEFAULT_LOSS_T_EPS = 0.05
 DEFAULT_SAMPLE_T_EPS = 0.02
 NUM_TRAIN_TIMESTEPS = 1000
-
-
-class _SamplerNotWired:
-    """Pipeline placeholder: holding it keeps load and caching jobs working
-    until the eager sampler (src/pipeline.py) lands; any sample attempt
-    raises rather than running a wrong loop."""
-
-    def __init__(self, holder: "SenseNovaModel"):
-        self.holder = holder
-
-    def __call__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "SenseNova in-process sampling is provided by the eager pipeline "
-            "in src/pipeline.py (T7); until it lands, sample rounds fail "
-            "here rather than run a wrong loop (training and cache jobs are "
-            "unaffected)"
-        )
 
 
 class SenseNovaModel(PhasedLoadMixin, BaseModel):
@@ -178,14 +162,36 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
         return tokenizer, prefix_encoder, {}
 
     def _build_pipeline(self):
-        return _SamplerNotWired(self)
+        return SenseNovaPipeline(self)
 
     def get_generation_pipeline(self):
-        # training sample rounds fetch the pipeline here, not via
-        # _build_pipeline; same loud placeholder until the eager sampler in
-        # src/pipeline.py (T7) provides the real one. A pre-T7 job sets
-        # train.disable_sampling (or skip_first_sample) to skip the round.
-        return _SamplerNotWired(self)
+        # sample rounds fetch the pipeline here; the inference/save channel
+        # (_build_pipeline) carries the same eager sampler
+        return SenseNovaPipeline(self)
+
+    def generate_single_image(
+        self,
+        pipeline: SenseNovaPipeline,
+        gen_config: GenerateImageConfig,
+        conditional_embeds: AdvancedPromptEmbeds,
+        unconditional_embeds: AdvancedPromptEmbeds,
+        generator: torch.Generator,
+        extra: dict,
+    ):
+        sc = self.get_bucket_divisibility()
+        gen_config.width = int(gen_config.width // sc * sc)
+        gen_config.height = int(gen_config.height // sc * sc)
+        return pipeline(
+            conditional_embeds=conditional_embeds,
+            unconditional_embeds=unconditional_embeds,
+            height=gen_config.height,
+            width=gen_config.width,
+            num_inference_steps=gen_config.num_inference_steps,
+            guidance_scale=gen_config.guidance_scale,
+            latents=gen_config.latents,
+            generator=generator,
+            shift=self.shift,
+        )[0]
 
     # ------------------------------------------------------------------
     # phase 2: prompt embeds (the prefix encoder is the text encoder)

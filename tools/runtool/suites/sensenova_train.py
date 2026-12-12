@@ -12,9 +12,11 @@ serves every arm through the patchable train.phases vocabulary: a
 phases:[1] pixel-cache prep job, a phases:[3] warm door-load probe, the
 train-step measurement run, and the steps:0 sample-only numerics preview.
 
-No model switches are exposed yet: per the per-model rollout rule a switch
-(varlen/frost/etc.) enters this file only once its model-level env exists
-and has been measured on THIS model and card.
+Switch channels: shift and sample_t_eps are param-owned model_kwargs
+switches (numerics config, full provenance). Optimization switches
+(varlen/frost/etc.) are not exposed yet: per the per-model rollout rule one
+enters this file only once its model-level env exists and has been measured
+on THIS model and card.
 
 Markers: the shared trainer markers plus the three model-owned gate prints
 -- the identity-vae reason and the two door-stream reasons -- so every
@@ -37,11 +39,33 @@ last logged step and the train loop does not log iteration 0, so a complete
 run of N steps ends at N-1 (expect min N-1).
 """
 
+from ..registry import Param
 from ..trainer_kit import METRICS, TrainerKit, parse_metrics
+
+_MK = "config.process[0].model.model_kwargs"
 
 _kit = TrainerKit(
     namespace="SENSENOVA",
     module="tools.runtool.suites.sensenova_train",
+    extra_params={
+        # sampler/train numerics exposed as param-owned switches: values
+        # land in artifacts/config.yaml + provenance, never a side channel;
+        # 'unset' keeps whatever the template carries
+        "shift": Param(
+            "float", default="unset", min=0.1, max=20.0,
+            desc="model_kwargs.shift override (sampling grid + train "
+                 "scheduler shift, single source)",
+        ),
+        "sample_t_eps": Param(
+            "float", default="unset", min=1e-4, max=1.0,
+            desc="model_kwargs.sample_t_eps override (sampler velocity "
+                 "denominator floor)",
+        ),
+    },
+    switches={
+        "shift": _MK + ".shift",
+        "sample_t_eps": _MK + ".sample_t_eps",
+    },
     parse=lambda paths, params: (
         # a steps:0 job runs no training steps and never opens a loss db
         {k: None for k in METRICS}
@@ -65,6 +89,7 @@ _kit = TrainerKit(
         # resolution scale, per-sample loss weight)
         "sn_noise_scale": "SenseNova add_noise:",
         "sn_scale_loss": "SenseNova scale_loss:",
+        "sn_sampler": "SenseNova sampler:",
     },
 )
 
