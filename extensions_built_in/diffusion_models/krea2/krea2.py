@@ -605,7 +605,7 @@ class Krea2Model(PhasedLoadMixin, BaseModel):
         from toolkit.metadata import get_meta_for_safetensors
 
         total = len(staged_samples)
-        mkw = self.model_config.model_kwargs
+        settings = self.get_sample_settings()
         for gen_config, idx, payload in staged_samples:
             latent = payload.detach().to('cpu').float().squeeze(0)
             stem = os.path.splitext(
@@ -624,7 +624,10 @@ class Krea2Model(PhasedLoadMixin, BaseModel):
                 'arch': self.arch,
                 'model': str(self.model_config.name_or_path),
                 'vae_id': str(self.vae_id),
-                'schedule_mu': str(mkw.get('schedule_mu', 'resolution_interpolated')),
+                'sampler': str(settings.get('sampler')),
+                'scheduler': str(settings.get('scheduler')),
+                'shift': str(settings.get('shift')),
+                'mu': str(settings.get('mu')),
                 'latent_channels': str(latent.shape[0]),
             }
             save_file(

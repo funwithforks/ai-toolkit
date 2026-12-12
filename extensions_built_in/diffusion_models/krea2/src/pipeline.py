@@ -260,15 +260,16 @@ class Krea2Pipeline:
         pass
 
     def _resolve_sample_grid(self, model, steps, seq_len, align):
-        """Sample grid from the job config: sample.sampler/scheduler/shift.
+        """Sample grid from the job config: sample.sampler/scheduler/shift
+        and the sample.base_shift/max_shift/min_res/max_res/mu parameters.
 
         Every value that changes what is sampled comes from the config;
-        the pipeline raises if the config does not state it. The
-        resolution->mu interpolation is computed here from model
-        geometry (patch/vae factors and the model_kwargs endpoint
-        parameters); the grid itself is built by the shared ``make_grid``.
+        the pipeline raises if the config does not state it (defaults are
+        written by the model's entry in the UI default config, not here).
+        The token count (seq_len) and the pixel->token divisor (align) are
+        model geometry computed by the caller; the grid math itself is the
+        shared ``make_grid``.
         """
-        mkw = model.model_config.model_kwargs
         settings = model.get_sample_settings()
         sampler = settings.get("sampler")
         if sampler != "euler":
@@ -280,23 +281,48 @@ class Krea2Pipeline:
         if name is None:
             raise ValueError(
                 "Krea2 requires sample.scheduler in the job config "
-                "(known names: normal, shifted, simple, krea2_mu_shift)"
+                "(known names: normal, shifted, simple, flux_shift, "
+                "krea2_mu_shift)"
             )
-        shift = settings.get("shift")
         if name == "krea2_mu_shift":
-            mu = mkw.get("schedule_mu", None)
+            # linear mu in token count between (min_res, base_shift) and
+            # (max_res, max_shift) pixels, or a config-pinned mu
+            mu = settings.get("mu")
             if mu is None:
-                y1 = float(mkw.get("schedule_y1", 0.5))
-                y2 = float(mkw.get("schedule_y2", 1.15))
-                minres = int(mkw.get("schedule_min_res", 256))
-                maxres = int(mkw.get("schedule_max_res", 1280))
-                x1 = (minres // align) ** 2
-                x2 = (maxres // align) ** 2
-                slope = (y2 - y1) / (x2 - x1)
-                mu = slope * seq_len + (y1 - slope * x1)
+                base = settings.get("base_shift")
+                top = settings.get("max_shift")
+                minres = settings.get("min_res")
+                maxres = settings.get("max_res")
+                missing = [
+                    n for n, v in
+                    (("sample.base_shift", base), ("sample.max_shift", top),
+                     ("sample.min_res", minres), ("sample.max_res", maxres))
+                    if v is None
+                ]
+                if missing:
+                    raise ValueError(
+                        f"krea2_mu_shift requires {', '.join(missing)} "
+                        "in the config (or sample.mu to pin it)"
+                    )
+                x1 = (int(minres) // align) ** 2
+                x2 = (int(maxres) // align) ** 2
+                slope = (float(top) - float(base)) / (x2 - x1)
+                mu = slope * seq_len + (float(base) - slope * x1)
             ts = make_grid("shifted", steps, mu=float(mu))
             source = f"krea2_mu_shift(mu={float(mu):.4f})"
+        elif name == "flux_shift":
+            ts = make_grid(
+                name, steps,
+                base_shift=settings.get("base_shift"),
+                max_shift=settings.get("max_shift"),
+                seq_len=seq_len,
+            )
+            source = (
+                f"flux_shift(base_shift={settings.get('base_shift')}, "
+                f"max_shift={settings.get('max_shift')})"
+            )
         else:
+            shift = settings.get("shift")
             ts = make_grid(name, steps, shift=shift)
             source = f"{name}(shift={shift})"
         # one line per distinct (schedule, resolution, steps) per pipeline
