@@ -2393,7 +2393,10 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "config.process[0].model.qtype": ["convrot8", "convrot8"],
       "config.process[0].model.quantize_te": [true, true],
       "config.process[0].model.qtype_te": ["convrot8", "convrot8"],
-      "config.process[0].sample.sampler": ["flowmatch", "flowmatch"],
+      "config.process[0].sample.sampler": ["euler", "euler"],
+      // vendor sampling grid: ComfyUI default simple at data-table shift 3.0
+      "config.process[0].sample.scheduler": ["simple", "simple"],
+      "config.process[0].sample.shift": [3.0, 3.0],
       "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
       "config.process[0].sample.width": [1024, 1024],
       "config.process[0].sample.height": [1024, 1024],

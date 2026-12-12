@@ -13,10 +13,13 @@ phases:[1] pixel-cache prep job, a phases:[3] warm door-load probe, the
 train-step measurement run, and the steps:0 sample-only numerics preview.
 
 Switch channels: shift and sample_t_eps are param-owned model_kwargs
-switches (numerics config, full provenance). Optimization switches
-(varlen/frost/etc.) are not exposed yet: per the per-model rollout rule one
-enters this file only once its model-level env exists and has been measured
-on THIS model and card.
+switches (train numerics config); sampler/scheduler/sample_shift are the
+sample-contract switches onto the sample block (grid math:
+toolkit/samplers/sigma_grids.py -- the pipeline raises on names or fields
+the config does not state). Optimization switches (varlen/frost/etc.) are
+not exposed yet: per the per-model rollout rule one enters this file only
+once its model-level env exists and has been measured on THIS model and
+card.
 
 Markers: the shared trainer markers plus the three model-owned gate prints
 -- the identity-vae reason and the two door-stream reasons -- so every
@@ -53,18 +56,40 @@ _kit = TrainerKit(
         # 'unset' keeps whatever the template carries
         "shift": Param(
             "float", default="unset", min=0.1, max=20.0,
-            desc="model_kwargs.shift override (sampling grid + train "
-                 "scheduler shift, single source)",
+            desc="model_kwargs.shift override (train scheduler shift)",
         ),
         "sample_t_eps": Param(
             "float", default="unset", min=1e-4, max=1.0,
             desc="model_kwargs.sample_t_eps override (sampler velocity "
                  "denominator floor)",
         ),
+        # sampling schedule: the sample contract channels (grid math:
+        # toolkit/samplers/sigma_grids.py; the pipeline raises on names or
+        # fields the config does not state)
+        "sampler": Param(
+            "enum", default="euler", choices=("euler", "unset"),
+            desc="sample.sampler override; euler is the integrator "
+                 "sensenova implements",
+        ),
+        "scheduler": Param(
+            "enum", default="simple",
+            choices=("simple", "normal", "shifted", "flux_shift", "unset"),
+            desc="sample.scheduler override (simple at shift 3.0 = the "
+                 "vendor/ComfyUI data-table grid; written so the record's "
+                 "config states what ran)",
+        ),
+        "sample_shift": Param(
+            "float", default="unset", min=0.1, max=20.0,
+            desc="sample.shift override (required for simple/shifted; the "
+                 "template carries the data-table 3.0)",
+        ),
     },
     switches={
         "shift": _MK + ".shift",
         "sample_t_eps": _MK + ".sample_t_eps",
+        "sampler": "config.process[0].sample.sampler",
+        "scheduler": "config.process[0].sample.scheduler",
+        "sample_shift": "config.process[0].sample.shift",
     },
     parse=lambda paths, params: (
         # a steps:0 job runs no training steps and never opens a loss db
