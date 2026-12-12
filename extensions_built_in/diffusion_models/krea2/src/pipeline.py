@@ -13,7 +13,6 @@ convention, so unlike ideogram4 there is no flipping or negation -- the toolkit
 
 from __future__ import annotations
 
-import math
 from typing import List, Optional
 
 import torch
@@ -239,39 +238,6 @@ def predict_velocity(
 
 
 # ---------------------------------------------------------------------------
-# Resolution-aware flow-matching timestep schedule.
-# ---------------------------------------------------------------------------
-
-
-def timesteps(
-    seq_len: int,
-    steps: int,
-    x1: float,
-    x2: float,
-    y1: float = 0.5,
-    y2: float = 1.15,
-    sigma: float = 1.0,
-    mu: Optional[float] = None,
-) -> List[float]:
-    """Resolution-aware flow-matching timestep schedule (t: 1 -> 0).
-
-    ``mu`` is interpolated linearly in image-sequence length between (x1, y1) and
-    (x2, y2), then used to time-shift a uniform 1->0 grid. Pass an explicit ``mu``
-    to pin a constant shift regardless of resolution (the distilled turbo
-    checkpoint was trained at a fixed mu=1.15).
-
-    LEGACY: superseded by ``Krea2Pipeline._resolve_sample_grid`` building on
-    ``toolkit.samplers.sigma_grids.make_grid``.
-    """
-    ts = torch.linspace(1, 0, steps + 1)
-    if mu is None:
-        slope = (y2 - y1) / (x2 - x1)
-        mu = slope * seq_len + (y1 - slope * x1)
-    ts = math.exp(mu) / (math.exp(mu) + (1.0 / ts - 1.0) ** sigma)
-    return ts.tolist()
-
-
-# ---------------------------------------------------------------------------
 # Minimal sampling pipeline (for training previews).
 # ---------------------------------------------------------------------------
 
@@ -296,14 +262,15 @@ class Krea2Pipeline:
     def _resolve_sample_grid(self, model, steps, seq_len, align):
         """Sample grid from the job's sample.scheduler/sample.shift.
 
-        Resolution order: job config, then the ``sample_schedule`` model
-        kwarg, then the model default (resolution-interpolated mu-shift).
-        The resolution->mu law is model geometry and stays here; the grid
+        The scheduler name is the job config's; when unset the model's
+        ``default_sample_schedule`` applies. Shift defaults for schedules
+        that take one live in ``sample_schedule_defaults``. The
+        resolution->mu law is model geometry and stays here; the grid
         itself is built by the shared ``make_grid``.
         """
         mkw = model.model_config.model_kwargs
         settings = model.get_sample_settings()
-        name = settings.get("scheduler") or mkw.get("sample_schedule", "mu_shift")
+        name = settings.get("scheduler") or model.default_sample_schedule
         shift = settings.get("shift")
         if name == "mu_shift":
             mu = mkw.get("schedule_mu", None)
@@ -319,8 +286,8 @@ class Krea2Pipeline:
             ts = make_grid("shifted", steps, mu=float(mu))
             source = f"mu_shift(mu={float(mu):.4f})"
         else:
-            if name == "simple" and shift is None:
-                shift = float(mkw.get("sample_schedule_simple_shift", 1.15))
+            if shift is None:
+                shift = model.sample_schedule_defaults.get(name)
             ts = make_grid(name, steps, shift=shift)
             source = f"{name}(shift={shift})"
         # one line per distinct (schedule, resolution, steps) per pipeline
@@ -388,7 +355,6 @@ class Krea2Pipeline:
             uncond_feats, uncond_mask = pad_text_features(
                 unconditional_embeds.text_embeds, device, dtype
             )
-        # min_res / max_res define the (x1,y1)-(x2,y2) interpolation endpoints for mu.
         ts = self._resolve_sample_grid(
             model, num_inference_steps, gh * gw, ae_scale * patch
         )

@@ -499,6 +499,11 @@ class Krea2Model(PhasedLoadMixin, BaseModel):
 
     display_name = "Krea 2"
     consumes_sample_settings = True
+    # schedule shown when the job leaves sample.scheduler unset, and the
+    # shift defaults for schedules that take one (grid math:
+    # toolkit/samplers/sigma_grids.py)
+    default_sample_schedule = "mu_shift"
+    sample_schedule_defaults = {"simple": 1.15}
 
     def _transformer_pre_post_load(self, transformer):
         # load assistant lora if specified
