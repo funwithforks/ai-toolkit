@@ -1,0 +1,88 @@
+"""krea2_train suite: Krea-2 sample-grid contract acceptance and
+training-step measurement.
+
+All generic machinery lives in tools/runtool/trainer_kit.py; this module
+keeps only what is specific to Krea-2, following the sensenova_train
+template (kit-compliant: extra_params + switches + extra_markers + the
+steps:0 parse guard).
+
+Owner-template rule: the tool changes name/steps/batch/sampling/ckpt/save
+only (loud-merged); everything else ships as the owner set it. Base
+template: folder/test/krea2_sample.yaml (machine-local, gitignored). The
+steps=0 sample=true arm exercises the shared sigma-grid contract:
+sample.scheduler/sample.shift reach the pipeline through
+toolkit/samplers/sigma_grids.make_grid and print one
+"Krea2 sample grid:" line per distinct (schedule, resolution, steps).
+
+Switch channels: scheduler and shift are param-owned sample-config
+switches (full provenance in config_resolved); 'unset' keeps whatever the
+template carries. Known names: normal, shifted, simple (shared) and
+krea2_mu_shift (model law: resolution-interpolated mu); a name the model
+does not implement raises in the run, it is not silently replaced.
+
+Job naming (kit mechanism):
+KREA2_<kind>_<dataset>_bs<N>[_<flags>][_purpose]_v<N>. Dataset folder
+paths never live in tracked code: they resolve at run time from the
+machine-local registry (gitignored).
+
+steps_done is the last logged step and the train loop does not log
+iteration 0, so a complete run of N steps ends at N-1 (expect min N-1);
+a steps:0 job runs no training steps and never opens a loss db.
+"""
+
+from ..registry import Param
+from ..trainer_kit import METRICS, TrainerKit, parse_metrics
+
+_SAMPLE = "config.process[0].sample"
+
+_kit = TrainerKit(
+    namespace="KREA2",
+    module="tools.runtool.suites.krea2_train",
+    extra_params={
+        "scheduler": Param(
+            "enum", default="unset",
+            choices=("unset", "normal", "shifted", "simple", "krea2_mu_shift"),
+            desc="sample.scheduler override (grid name through "
+                 "toolkit/samplers/sigma_grids.make_grid; unset keeps the "
+                 "model default krea2_mu_shift)",
+        ),
+        "shift": Param(
+            "float", default="unset", min=0.1, max=20.0,
+            desc="sample.shift override (schedules that consume a scalar "
+                 "shift; unset keeps the model-declared default, simple=1.15)",
+        ),
+    },
+    switches={
+        "scheduler": _SAMPLE + ".scheduler",
+        "shift": _SAMPLE + ".shift",
+    },
+    parse=lambda paths, params: (
+        {k: None for k in METRICS}
+        if int(params.get("steps", 1)) == 0
+        else parse_metrics(paths, params)
+    ),
+    extra_markers={
+        # the grid the euler loop walks, printed by the pipeline with its
+        # config source (extensions_built_in/diffusion_models/krea2/src/
+        # pipeline.py _resolve_sample_grid)
+        "krea2_grid": "Krea2 sample grid:",
+        # must be ABSENT: Krea2Model sets consumes_sample_settings=True;
+        # this is the not-yet-migrated notice from BaseSDModel.generate_images
+        "sample_settings_ignored": "does not read sample.sampler/scheduler/shift",
+    },
+)
+
+
+SUITE = _kit.suite(
+    suite_id="krea2_train",
+    variants=("v1",),
+    timeout_s=3600,  # local int8 rail load + a short sample round
+    desc="Krea-2 sample-grid contract acceptance (steps:0 sample arm) and "
+         "training-step measurement (run.py, sqlite-structured metrics)",
+)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(_kit.main())
