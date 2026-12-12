@@ -443,6 +443,11 @@ def import_comfy_quantized_layers(
                 persistent=False,
             )
             module.cr8_rot_size = rot
+            if conf.get("full_precision_matrix_mult"):
+                # marker data only: the checkpoint records this layer's matmul
+                # as running on unquantized activations (W8A16); consumers
+                # read the stamp to pick their compute path
+                module.aitk_fpm_matrix_mult = True
         elif fmt == "nvfp4":
             quantizer = get_ostris_quantizer("nvfp4")
             # normalize comfy_kitchen's storage to the toolkit's conventions:

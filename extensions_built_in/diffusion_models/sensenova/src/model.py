@@ -201,7 +201,18 @@ class MLP(nn.Module):
 
     def forward(self, x):
         h = F.silu(self.gate_proj(x)) * self.up_proj(x)
-        return self.down_proj(h)
+        w = self.down_proj
+        q = getattr(w, "ostris_quantizer", None)
+        if q is not None and getattr(w, "aitk_fpm_matrix_mult", False):
+            # the checkpoint's int8_tensorwise + full_precision_matrix_mult
+            # marker: this layer's matmul runs on unquantized activations
+            # (W8A16), dequantized per forward through the fork's convrot
+            # primitives in the same op order as the reference path
+            from toolkit.util.convrot_quant import rotate
+
+            weight = q._dequantize_rotated(w, h.dtype)
+            return F.linear(rotate(h, q._rot(w)), weight, w.bias)
+        return w(h)
 
 
 class DecoderLayer(nn.Module):
