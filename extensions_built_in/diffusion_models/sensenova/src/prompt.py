@@ -5,14 +5,19 @@ turn prefilled with an empty think block and ``<img>``. Unconditional (empty
 prompt): no system prompt, empty user turn; with references it becomes the
 vendor's text-unconditional form, the references alone in the user turn.
 References are inserted at the start of the user turn (``Image-k:`` labels
-when there are several) and resized like the vendor's ``load_image_native``.
+when there are several) and downscaled with the fork's dataset resize
+(PIL LANCZOS via ``_resize_lanczos``, the same helper the bucket path
+uses).
 """
 
 import math
 from collections.abc import Sequence
 
+import numpy as np
 import torch
-import torch.nn.functional as F
+from PIL import Image
+
+from toolkit.video_ingest.image_pixel_loader import _resize_lanczos
 
 IMAGE_CONTEXT_ID = 151669
 IMAGE_START_ID = 151670
@@ -106,9 +111,15 @@ def prepare_references(images: Sequence[torch.Tensor]) -> list[torch.Tensor]:
         image = image[:, :3].float()
         h, w = reference_size(image.shape[-2], image.shape[-1], len(images))
         if (h, w) != tuple(image.shape[-2:]):
-            image = F.interpolate(
-                image, size=(h, w), mode="bicubic", antialias=True, align_corners=False
-            ).clamp(0, 1)
+            arr = (image[0].permute(1, 2, 0).clamp(0, 1) * 255.0).round()
+            pil = Image.fromarray(arr.to(torch.uint8).cpu().numpy())
+            pil = _resize_lanczos(pil, w, h)
+            image = (
+                torch.from_numpy(np.asarray(pil, dtype=np.float32).transpose(2, 0, 1))
+                .div(255.0)
+                .unsqueeze(0)
+                .to(image.device)
+            )
         mean = image.new_tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
         std = image.new_tensor(IMAGENET_STD).view(1, 3, 1, 1)
         out.append((image - mean) / std)
