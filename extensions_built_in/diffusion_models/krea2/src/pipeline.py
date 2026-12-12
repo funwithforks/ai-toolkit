@@ -272,7 +272,7 @@ class Krea2Pipeline:
         settings = model.get_sample_settings()
         name = settings.get("scheduler") or model.default_sample_schedule
         shift = settings.get("shift")
-        if name == "mu_shift":
+        if name == "krea2_mu_shift":
             mu = mkw.get("schedule_mu", None)
             if mu is None:
                 y1 = float(mkw.get("schedule_y1", 0.5))
@@ -284,7 +284,7 @@ class Krea2Pipeline:
                 slope = (y2 - y1) / (x2 - x1)
                 mu = slope * seq_len + (y1 - slope * x1)
             ts = make_grid("shifted", steps, mu=float(mu))
-            source = f"mu_shift(mu={float(mu):.4f})"
+            source = f"krea2_mu_shift(mu={float(mu):.4f})"
         else:
             if shift is None:
                 shift = model.sample_schedule_defaults.get(name)

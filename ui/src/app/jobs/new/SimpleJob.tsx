@@ -1752,6 +1752,7 @@ export default function SimpleJob({
                         { value: 'simple', label: 'Simple' },
                         { value: 'normal', label: 'Normal' },
                         { value: 'shifted', label: 'Shifted' },
+                        { value: 'krea2_mu_shift', label: 'Krea2 Mu-Shift' },
                       ]}
                     />
                     {(jobConfig.config.process[0].sample.scheduler ?? 'default') !== 'normal' && (
