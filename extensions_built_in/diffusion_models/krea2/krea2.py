@@ -498,6 +498,7 @@ class Krea2Model(PhasedLoadMixin, BaseModel):
         ]
 
     display_name = "Krea 2"
+    consumes_sample_settings = True
 
     def _transformer_pre_post_load(self, transformer):
         # load assistant lora if specified

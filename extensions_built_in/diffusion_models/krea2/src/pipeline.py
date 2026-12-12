@@ -22,6 +22,7 @@ from PIL import Image
 from diffusers.utils.torch_utils import randn_tensor
 
 from .mmdit import SingleStreamDiT
+from toolkit.samplers.sigma_grids import make_grid
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +259,9 @@ def timesteps(
     (x2, y2), then used to time-shift a uniform 1->0 grid. Pass an explicit ``mu``
     to pin a constant shift regardless of resolution (the distilled turbo
     checkpoint was trained at a fixed mu=1.15).
+
+    LEGACY: superseded by ``Krea2Pipeline._resolve_sample_grid`` building on
+    ``toolkit.samplers.sigma_grids.make_grid``.
     """
     ts = torch.linspace(1, 0, steps + 1)
     if mu is None:
@@ -289,6 +293,49 @@ class Krea2Pipeline:
     def set_progress_bar_config(self, **kwargs):
         pass
 
+    def _resolve_sample_grid(self, model, steps, seq_len, align):
+        """Sample grid from the job's sample.scheduler/sample.shift.
+
+        Resolution order: job config, then the ``sample_schedule`` model
+        kwarg, then the model default (resolution-interpolated mu-shift).
+        The resolution->mu law is model geometry and stays here; the grid
+        itself is built by the shared ``make_grid``.
+        """
+        mkw = model.model_config.model_kwargs
+        settings = model.get_sample_settings()
+        name = settings.get("scheduler") or mkw.get("sample_schedule", "mu_shift")
+        shift = settings.get("shift")
+        if name == "mu_shift":
+            mu = mkw.get("schedule_mu", None)
+            if mu is None:
+                y1 = float(mkw.get("schedule_y1", 0.5))
+                y2 = float(mkw.get("schedule_y2", 1.15))
+                minres = int(mkw.get("schedule_min_res", 256))
+                maxres = int(mkw.get("schedule_max_res", 1280))
+                x1 = (minres // align) ** 2
+                x2 = (maxres // align) ** 2
+                slope = (y2 - y1) / (x2 - x1)
+                mu = slope * seq_len + (y1 - slope * x1)
+            ts = make_grid("shifted", steps, mu=float(mu))
+            source = f"mu_shift(mu={float(mu):.4f})"
+        else:
+            if name == "simple" and shift is None:
+                shift = float(mkw.get("sample_schedule_simple_shift", 1.15))
+            ts = make_grid(name, steps, shift=shift)
+            source = f"{name}(shift={shift})"
+        # one line per distinct (schedule, resolution, steps) per pipeline
+        # instance: the grid the euler loop will walk, with its reason.
+        key = (source, seq_len, steps)
+        if not hasattr(self, "_grid_logged"):
+            self._grid_logged = set()
+        if key not in self._grid_logged:
+            self._grid_logged.add(key)
+            print(
+                f"Krea2 sample grid: scheduler={source}, steps={steps}, "
+                f"seq_len={seq_len}, first={ts[0]:g}, last_nonzero={ts[-2]:g}"
+            )
+        return ts
+
     @torch.no_grad()
     def __call__(
         self,
@@ -310,14 +357,6 @@ class Krea2Pipeline:
         transformer: SingleStreamDiT = model.transformer
         patch = model.patch_size
         ae_scale = model.vae_scale_factor  # 8
-
-        mkw = model.model_config.model_kwargs
-        y1 = float(mkw.get("schedule_y1", 0.5))
-        y2 = float(mkw.get("schedule_y2", 1.15))
-        minres = int(mkw.get("schedule_min_res", 256))
-        maxres = int(mkw.get("schedule_max_res", 1280))
-        mu = mkw.get("schedule_mu", None)
-        mu = float(mu) if mu is not None else None
 
         do_cfg = guidance_scale > 0 and unconditional_embeds is not None
 
@@ -350,25 +389,9 @@ class Krea2Pipeline:
                 unconditional_embeds.text_embeds, device, dtype
             )
         # min_res / max_res define the (x1,y1)-(x2,y2) interpolation endpoints for mu.
-        align = ae_scale * patch
-        x1 = (minres // align) ** 2
-        x2 = (maxres // align) ** 2
-        if mkw.get("sample_schedule", "mu_shift") == "simple":
-            # ComfyUI simple_scheduler: index-uniform sampling of the model's
-            # sigma table (ModelSamplingDiscreteFlow: time_snr_shift with the
-            # krea2 shift), descending with a trailing 0.0. Same flow-time
-            # space as timesteps() — the Euler loop below consumes any
-            # monotone grid ending at 0. The mu/seq_len args are unused on
-            # this path.
-            sh = float(mkw.get("sample_schedule_simple_shift", 1.15))
-            n = 1000
-            tt = torch.arange(1, n + 1, dtype=torch.float64) / n
-            table = (sh * tt) / (1 + (sh - 1) * tt)
-            ss = n / num_inference_steps
-            ts = [float(table[-(1 + int(x * ss))]) for x in range(num_inference_steps)]
-            ts.append(0.0)
-        else:
-            ts = timesteps(gh * gw, num_inference_steps, x1, x2, y1=y1, y2=y2, mu=mu)
+        ts = self._resolve_sample_grid(
+            model, num_inference_steps, gh * gw, ae_scale * patch
+        )
 
         # With the kv_cache model kwarg (isolated ref attention) the ref K/V
         # are step-invariant, so the very first model call doubles as the
