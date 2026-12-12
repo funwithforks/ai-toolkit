@@ -270,6 +270,12 @@ class Krea2Pipeline:
         """
         mkw = model.model_config.model_kwargs
         settings = model.get_sample_settings()
+        sampler = settings.get("sampler")
+        if sampler not in (None, "euler"):
+            raise ValueError(
+                f"Krea2 sampling implements the euler integrator only, "
+                f"got sampler={sampler!r}"
+            )
         name = settings.get("scheduler") or model.default_sample_schedule
         shift = settings.get("shift")
         if name == "krea2_mu_shift":
@@ -298,8 +304,9 @@ class Krea2Pipeline:
         if key not in self._grid_logged:
             self._grid_logged.add(key)
             print(
-                f"Krea2 sample grid: scheduler={source}, steps={steps}, "
-                f"seq_len={seq_len}, first={ts[0]:g}, last_nonzero={ts[-2]:g}"
+                f"Krea2 sample grid: sampler=euler, scheduler={source}, "
+                f"steps={steps}, seq_len={seq_len}, first={ts[0]:g}, "
+                f"last_nonzero={ts[-2]:g}"
             )
         return ts
 
