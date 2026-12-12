@@ -3059,6 +3059,26 @@ class TextEmbeddingCachingMixin:
         # old hand-written per-pair dedupe checks: caption/dop aliasing when
         # no trigger appears, and a triggerless tokenless item's class side
         # aliasing onto the '' blank).
+        if (
+            not getattr(self.sd, 'supports_stochastic_controls', True)
+            and getattr(file_item, 'control_path', None) is not None
+            and (
+                self.dataset_config.control_from_same_folder
+                or getattr(file_item, 'aug_replay_spatial_transforms', None) is not None
+            )
+        ):
+            # a model that caches control images INTO the embed tensors
+            # cannot serve per-epoch random control modes: the cache key is
+            # content-addressed, so same-folder re-pairing or spatial aug
+            # replay would silently serve stale K/V. Refuse at plan time
+            # rather than train on wrong conditioning.
+            raise ValueError(
+                f"{type(self.sd).__name__} caches prompt embeddings with the "
+                f"reference images baked in; stochastic controls "
+                f"(control_from_same_folder / spatial augmentation replay) are "
+                f"not supported. Use fixed control images. Offending item: "
+                f"{file_item.path}"
+            )
         encode_targets = []
         dropout_target_paths = set()
         dopsd_targets = []

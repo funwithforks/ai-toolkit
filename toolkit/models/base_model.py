@@ -113,6 +113,14 @@ class BaseModel:
     # into a NotImplementedError. Default True: every existing model unchanged.
     has_text_encoder = True
 
+    # whether per-epoch stochastic control modes (same-folder re-pairing,
+    # spatial aug replay) are servable alongside this arch's prompt caches.
+    # Models whose phase-2 embed caches bake the control images into the
+    # cached tensors declare False; the dataloader then refuses those modes
+    # at plan time instead of serving stale conditioning. Default True:
+    # every existing model unchanged.
+    supports_stochastic_controls = True
+
     def __init__(
             self,
             device,

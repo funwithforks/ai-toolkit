@@ -13,8 +13,9 @@ from .moss_train import SUITE as MOSS_TRAIN
 from .qwen38_train import SUITE as QWEN38_TRAIN
 from .wan22_train import SUITE as WAN22_TRAIN
 from .magi2_phase1 import SUITE as MAGI2_PHASE1
+from .sensenova_train import SUITE as SENSENOVA_TRAIN
 
 ALL = (H3_TRAIN, ATTN_MICRO, PARK_REFILL, H3_PROBE, H3_VAE_FIXTURES,
        H3_LATENT_AB,
        LTX2_TRAIN, LTX23_TRAIN, FLUX3_TRAIN, MOSS_TRAIN, QWEN38_TRAIN,
-       WAN22_TRAIN, MAGI2_PHASE1)
+       WAN22_TRAIN, MAGI2_PHASE1, SENSENOVA_TRAIN)

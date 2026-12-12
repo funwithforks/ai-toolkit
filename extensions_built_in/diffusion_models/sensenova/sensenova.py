@@ -24,6 +24,7 @@ import os
 import torch
 
 from toolkit.accelerator import unwrap_model
+from toolkit.advanced_prompt_embeds import AdvancedPromptEmbeds
 from toolkit.basic import flush
 from toolkit.config_modules import ModelConfig
 from toolkit.metadata import get_meta_for_safetensors
@@ -32,9 +33,12 @@ from toolkit.models.phased_load import PhasedLoadMixin
 from toolkit.samplers.custom_flowmatch_sampler import (
     CustomFlowMatchEulerDiscreteScheduler,
 )
+from toolkit.unloader import FakeTextEncoder, unload_text_encoder
 
 from .src.loader import load_component, load_tokenizer
+from .src.model import SenseNovaParams
 from .src.prefix_encoder import SenseNovaPrefixEncoder
+from .src.prompt import prefix_layout, prepare_references, tokenize_prompt
 from .src.transformer import SenseNovaTransformer
 
 # vendor flow-schedule and loss-weight numerics; every one is config-
@@ -69,6 +73,10 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
     # pixel-space identity vae (sensenova_vae_id.py): the latent caches are
     # raw fp32 pixels stored under this id
     vae_id = "sensenova_u16"
+    # K/V is baked into the embed cache; per-epoch random control modes
+    # (same-folder re-pairing, spatial aug replay) would serve stale
+    # conditioning, so the dataloader plan-time gate refuses them
+    supports_stochastic_controls = False
 
     # sampling-grid shift; class value is the arch default, the instance
     # value comes from model_kwargs (read once -- single source)
@@ -97,6 +105,9 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
         # references are resized from the raw images in prepare_references
         self.use_raw_control_images = True
         self.has_multiple_control_images = True
+        # references ride the prefix, so the caption-cache key carries the
+        # control paths/content signatures (dataloader_mixins content keying)
+        self.encode_control_in_text_embeddings = True
         self._loss_sigmas: torch.Tensor | None = None
         mc = self.model_config
         self.shift = float(mc.model_kwargs.get("shift", DEFAULT_SHIFT))
@@ -169,6 +180,110 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
         # src/pipeline.py (T7) provides the real one. A pre-T7 job sets
         # train.disable_sampling (or skip_first_sample) to skip the round.
         return _SamplerNotWired(self)
+
+    # ------------------------------------------------------------------
+    # phase 2: prompt embeds (the prefix encoder is the text encoder)
+    # ------------------------------------------------------------------
+    def _ensure_prefix(self):
+        # connectors contract: the prefix loads on first use with a printed
+        # reason and never crosses the phase-2 boundary. The mixin's
+        # load_text_encoder already ran it when the gate loaded the TE; this
+        # covers a live get_prompt_embeds call after the gate skipped it.
+        te = getattr(self, "text_encoder", None)
+        if te is not None and not isinstance(te, FakeTextEncoder):
+            return
+        self.print_and_status_update(
+            "Loading prefix encoder - producing prompt embeddings"
+        )
+        self.load_text_encoder()
+
+    def get_prompt_embeds(self, prompt, control_images=None, target_size=None):
+        # per-item cache entry: (1, L) token ids + every layer's post-RoPE
+        # K/V (42x2 bf16 tensors) + the prefix's time/lengths bookkeeping.
+        # Training reads these off disk; the prefix never loads for a step.
+        if isinstance(prompt, str):
+            prompt = [prompt]
+        self._ensure_prefix()
+        references = prepare_references(control_images) if control_images else []
+        items = []
+        ids_list = []
+        for text in prompt:
+            ids = tokenize_prompt(self.tokenizer, text)
+            layout_ids, indexes, mask, slots = prefix_layout(ids, references)
+            items.append((layout_ids, indexes, mask, slots, references))
+            ids_list.append(layout_ids[None])
+        prefix = self.text_encoder.encode(items, dtype=self.text_encoder.dtype)
+        pe = AdvancedPromptEmbeds(
+            text_embeds=[t.detach().cpu() for t in ids_list]
+        )
+        for i, (k, v) in enumerate(zip(prefix.keys, prefix.values)):
+            # layer K/V are transposed views; safetensors requires dense
+            pe.update(**{
+                f"prefix_k_{i:02d}": k.detach().cpu().contiguous(),
+                f"prefix_v_{i:02d}": v.detach().cpu().contiguous(),
+            })
+        pe.update(prefix_time=prefix.time.detach().cpu(),
+                  prefix_lengths=torch.tensor(prefix.lengths, dtype=torch.long))
+        # every non-float key is declared frozen: fixed/validation writers
+        # .to(dtype) embeds in-memory before saving, and an undeclared int
+        # key is silently recast to the float dtype on those paths
+        pe.frozen_dtype_keys = [
+            "text_embeds", "prefix_time", "prefix_lengths"
+        ] + [
+            f"prefix_{s}_{i:02d}" for i in range(len(prefix.keys)) for s in ("k", "v")
+        ]
+        del prefix
+        return pe
+
+    def embed_file_valid(self, path: str) -> bool:
+        # a SenseNova embed cache is an AdvancedPromptEmbeds holding the
+        # layout ids plus the complete num_layers x 2 post-RoPE K/V set and
+        # the time/lengths bookkeeping. The expected key set comes from the
+        # arch layer count, never the file's own tally: a truncated but
+        # self-consistent cache must not pass. K/V must be bf16 and the id/
+        # bookkeeping int64, and frozen_dtype_keys must declare them -- a
+        # file missing that metadata trains on `.to(dtype)`-recast
+        # conditioning tensors. Anything not the current layout fails here
+        # and is re-encoded in phase 2. Only damaged/unreadable files count
+        # as invalid; both callers check existence first, so anything other
+        # than a real file error must propagate (a swallowed code bug here
+        # would silently re-encode every cache, forever).
+        from safetensors import _safetensors_rust, safe_open
+
+        n_layers = SenseNovaParams().num_layers
+        kv_keys = [
+            f"prefix_{s}_{i:02d}" for i in range(n_layers) for s in ("k", "v")
+        ]
+        int_keys = ["text_embeds", "prefix_time", "prefix_lengths"]
+        expected = set(kv_keys) | set(int_keys)
+        try:
+            with safe_open(path, framework="pt") as f:
+                meta = f.metadata() or {}
+                if meta.get("class_name", "") != "AdvancedPromptEmbeds":
+                    return False
+                if set(f.keys()) != expected:
+                    return False
+                frozen = set((meta.get("frozen_dtype_keys") or "").split(","))
+                if not set(kv_keys + ["text_embeds"]) <= frozen:
+                    return False
+                for k in kv_keys:
+                    if f.get_slice(k).get_dtype() != "BF16":
+                        return False
+                for k in int_keys:
+                    if f.get_slice(k).get_dtype() != "I64":
+                        return False
+        except (_safetensors_rust.SafetensorError, OSError):
+            return False
+        return True
+
+    def release_encode_phase_components(self):
+        # end of the embedding phase: the per-item K/V caches carry the
+        # prefix's outputs, so the encoder frees here, not in phase 3.
+        te = getattr(self, "text_encoder", None)
+        if te is not None and not isinstance(te, FakeTextEncoder):
+            print("Prefix encoder released - K/V caches carry the embeddings")
+            unload_text_encoder(self)
+            flush()
 
     # ------------------------------------------------------------------
     # Saving / bookkeeping
