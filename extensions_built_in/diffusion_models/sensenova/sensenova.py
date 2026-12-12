@@ -20,6 +20,7 @@ transformer.
 """
 
 import os
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -36,10 +37,13 @@ from toolkit.samplers.custom_flowmatch_sampler import (
 from toolkit.unloader import FakeTextEncoder, unload_text_encoder
 
 from .src.loader import load_component, load_tokenizer
-from .src.model import SenseNovaParams
+from .src.model import SenseNovaParams, SenseNovaPrefix, resolution_noise_scale
 from .src.prefix_encoder import SenseNovaPrefixEncoder
 from .src.prompt import prefix_layout, prepare_references, tokenize_prompt
 from .src.transformer import SenseNovaTransformer
+
+if TYPE_CHECKING:
+    from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
 
 # vendor flow-schedule and loss-weight numerics; every one is config-
 # settable through model_kwargs and read once here (the instance value
@@ -109,6 +113,8 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
         # control paths/content signatures (dataloader_mixins content keying)
         self.encode_control_in_text_embeddings = True
         self._loss_sigmas: torch.Tensor | None = None
+        self._noise_scale_logged = False
+        self._scale_loss_logged = False
         mc = self.model_config
         self.shift = float(mc.model_kwargs.get("shift", DEFAULT_SHIFT))
         self.loss_t_eps = float(mc.model_kwargs.get("loss_t_eps", DEFAULT_LOSS_T_EPS))
@@ -284,6 +290,165 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
             print("Prefix encoder released - K/V caches carry the embeddings")
             unload_text_encoder(self)
             flush()
+
+    # ------------------------------------------------------------------
+    # phase 3: training hooks -- a step reads the cached K/V, never the encoder
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _batch_references(batch, batch_size: int):
+        # raw control images per item, [0, 1]: the DTO carries a list when
+        # has_multiple_control_images, a stacked tensor when single, None
+        # when the run has no controls
+        control = batch.control_tensor_list
+        if control is None:
+            control = batch.control_tensor
+        if control is None:
+            return [[] for _ in range(batch_size)]
+        if isinstance(control, torch.Tensor):
+            if control.dim() == 5:
+                return [list(item) for item in control]
+            return [[item] for item in control]
+        items = []
+        for item in control:
+            if isinstance(item, torch.Tensor):
+                item = [item] if item.dim() == 3 else list(item)
+            items.append([t for t in item if t is not None])
+        return items
+
+    def _cached_prefix(self, pe, batch_size):
+        # SenseNovaPrefix rebuilt from the per-item cache tensors: lists are
+        # the batch (concat_prompt_embeds extends, never pads), K/V columns
+        # are right-padded to the batch max length and the dataclass's
+        # key_mask re-derives from lengths -- the reader yields the identical
+        # structure the encoder's batched pass produces, so the transformer
+        # forward needs no knowledge of where the tensors came from.
+        lengths = [int(t.reshape(-1)[0]) for t in pe["prefix_lengths"]]
+        full = max(lengths)
+        ragged = any(n != full for n in lengths)
+        n_layers = SenseNovaParams().num_layers
+        keys, values = [], []
+        for i in range(n_layers):
+            for store, side in ((keys, "k"), (values, "v")):
+                per_item = pe[f"prefix_{side}_{i:02d}"]
+                if len(per_item) == 1:
+                    # one shared entry for the whole batch: keep it single,
+                    # transformer.forward repeats it (with lengths/time)
+                    store.append(per_item[0])
+                    continue
+                if len(per_item) != batch_size:
+                    raise ValueError(
+                        f"SenseNova cached conditioning has {len(per_item)} "
+                        f"tensors for a batch of {batch_size} - the embed "
+                        "store and the batch disagree"
+                    )
+                if not ragged:
+                    store.append(torch.cat(per_item, 0))
+                    continue
+                head = per_item[0]
+                out = torch.zeros(
+                    batch_size, head.shape[1], full, head.shape[3],
+                    dtype=head.dtype, device=head.device,
+                )
+                for b, t in enumerate(per_item):
+                    n = lengths[b]
+                    out[b, :, :n] = t[0, :, :n]
+                store.append(out)
+        time = torch.cat(pe["prefix_time"], 0)
+        return SenseNovaPrefix(keys, values, time, lengths)
+
+    def get_noise_prediction(
+        self,
+        latent_model_input: torch.Tensor,  # (B, 3, H, W) noisy pixels
+        timestep: torch.Tensor,  # 0..1000, 1000 = pure noise
+        text_embeddings: AdvancedPromptEmbeds,
+        batch: "DataLoaderBatchDTO" = None,
+        **kwargs,
+    ):
+        # conditioning is the cached K/V or nothing: the prefix encoder is a
+        # phase-2 connector and never loads for a step
+        batch_size = latent_model_input.shape[0]
+        want = ["text_embeds", "prefix_time", "prefix_lengths"] + [
+            f"prefix_{s}_{i:02d}"
+            for i in range(SenseNovaParams().num_layers)
+            for s in ("k", "v")
+        ]
+        missing = (
+            want
+            if text_embeddings is None or not hasattr(text_embeddings, "__contains__")
+            else [k for k in want if k not in text_embeddings]
+        )
+        if missing:
+            refs = (
+                [len(r) for r in self._batch_references(batch, batch_size)]
+                if batch is not None else None
+            )
+            self.print_and_status_update(
+                "SenseNova step invoked without cached prefix K/V - refusing"
+            )
+            raise ValueError(
+                "SenseNova training steps read the prefix K/V from the phase-2 "
+                f"embed caches; this call is missing {len(missing)} conditioning "
+                f"key(s) ({missing[:3]}{'...' if len(missing) > 3 else ''}) "
+                f"and the batch carries {refs} reference image(s) per item. "
+                "Run phases [1, 2] to populate the caches; the prefix encoder "
+                "never loads during phase 3."
+            )
+        transformer = unwrap_model(self.model)
+        prefix = self._cached_prefix(text_embeddings, batch_size)
+        t = 1.0 - timestep.to(self.device_torch, torch.float32).reshape(-1) / 1000.0
+        if t.shape[0] != batch_size:
+            t = t.expand(batch_size)
+        self._loss_sigmas = (1.0 - t).detach()
+        return transformer(latent_model_input, t, prefix)
+
+    def add_noise(self, original_samples, noise, timesteps, **kwargs):
+        # vendor noise law: std = min(sqrt(tokens/64) * noise_scale, 16) on
+        # the unit noise, applied before the flow-match interpolation; the
+        # sampler start (src/pipeline.py) is its consistency twin
+        height, width = original_samples.shape[-2:]
+        p = unwrap_model(self.model).params
+        scale = resolution_noise_scale(height, width, p)
+        if not self._noise_scale_logged:
+            self._noise_scale_logged = True
+            th = (height + p.token_px - 1) // p.token_px
+            tw = (width + p.token_px - 1) // p.token_px
+            print(
+                f"SenseNova add_noise: {height}x{width} -> {th * tw} tokens, "
+                f"noise scale = min(sqrt(tokens/{p.noise_base_tokens}) * "
+                f"{p.noise_scale}, {p.noise_scale_max}) = {scale:.6f}"
+            )
+        return super().add_noise(original_samples, noise * scale, timesteps, **kwargs)
+
+    def scale_loss(self, loss):
+        # the vendor loss: MSE between velocities derived from the x0
+        # prediction and the clean image, i.e. per-sample x0 error weighted
+        # by 1/max(sigma, loss_t_eps)^2. The vendor's per-image
+        # 1/sqrt(tokens) weight is a plain mean for same-size images (one
+        # bucket per batch), so it is not applied.
+        sigmas = self._loss_sigmas
+        self._loss_sigmas = None  # one loss per forward
+        if sigmas is None:
+            print(
+                "SenseNova scale_loss: no stored sigmas - the loss ran "
+                "without get_noise_prediction this step; returning unscaled"
+            )
+            return loss
+        if loss.dim() < 1 or loss.shape[0] != sigmas.shape[0]:
+            return loss
+        weight = sigmas.to(loss.device).clamp_min(self.loss_t_eps).pow(-2).to(loss.dtype)
+        if not self._scale_loss_logged:
+            self._scale_loss_logged = True
+            print(
+                f"SenseNova scale_loss: sigma={sigmas.detach().cpu().tolist()} "
+                f"weight=1/max(sigma,{self.loss_t_eps})^2="
+                f"{weight.detach().cpu().tolist()}"
+            )
+        return loss * weight.view(-1, *([1] * (loss.dim() - 1)))
+
+    def get_loss_target(self, *args, **kwargs):
+        # x0 target: the clean pixels (this model trains in pixel space, the
+        # latent cache holds raw fp32 pixels)
+        return kwargs.get("batch").latents.detach()
 
     # ------------------------------------------------------------------
     # Saving / bookkeeping

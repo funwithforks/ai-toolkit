@@ -20,20 +20,21 @@ Markers: the shared trainer markers plus the three model-owned gate prints
 -- the identity-vae reason and the two door-stream reasons -- so every
 component load/skip is gradable on the record.
 
-Job naming (kit mechanism, approved format):
+Job naming (kit mechanism):
 SENSENOVA_<kind>_<dataset>_bs<N>[_<flags>][_purpose]_v<N>. Dataset folder
 paths never live in tracked code: they resolve at run time from the
 machine-local registry (gitignored).
 
-Record history note: the first two cold boundary-free arms (tags kvcold2,
-t5hook) carry informational FAIL grades from a misconfigured expect -- they
-demanded the hook's own print (prefix_released present, te_unloaded absent)
-on caching-ON runs, where the trainer frees the encoder first by design and
-the hook is correctly silent. The paired expectations are: caching-ON cold
-runs -- te_unloaded present, prefix_released absent; caching-OFF +
-unload-OFF runs -- prefix_released present, te_unloaded absent. The
-hook-regime arm (t5hook2) and the owner-regime cold arm (ownercold) grade
-PASS under the correct pairings.
+Marker pairings per regime: a caching-ON run frees the encoder with the
+trainer's own unload (te_unloaded present, prefix_released absent); with
+cache_text_embeddings and unload_text_encoder both off, the boundary hook is
+the sole free (prefix_released present, te_unloaded absent). An expect must
+use the pairing that matches the arm's flags.
+
+phases_complete prints at the phases-exit of prep jobs; a full [1,2,3] train
+run never prints it, so do not expect it on the steps arm. steps_done is the
+last logged step and the train loop does not log iteration 0, so a complete
+run of N steps ends at N-1 (expect min N-1).
 """
 
 from ..trainer_kit import METRICS, TrainerKit, parse_metrics
@@ -60,6 +61,10 @@ _kit = TrainerKit(
         # only when the trainer unload did not run first
         "te_unloaded": "UNLOADING TEXT ENCODER",
         "prefix_released": "Prefix encoder released",
+        # one-shot acceptance prints from the phase-3 hooks (add_noise
+        # resolution scale, per-sample loss weight)
+        "sn_noise_scale": "SenseNova add_noise:",
+        "sn_scale_loss": "SenseNova scale_loss:",
     },
 )
 
