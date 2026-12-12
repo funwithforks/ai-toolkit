@@ -22,9 +22,10 @@ class GenerateConfig:
 
     def __init__(self, **kwargs):
         self.prompts: List[str]
-        self.sampler = kwargs.get('sampler', 'ddpm')
+        self.sampler = kwargs.get('sampler', 'euler')
         # sample-time schedule selection (see toolkit/samplers/sigma_grids.py);
-        # None keeps the model's own default schedule.
+        # None means the model's own sampling code decides; converted
+        # models require the value in the config.
         scheduler = kwargs.get('scheduler', None)
         self.scheduler: Optional[str] = None if scheduler in (None, '', 'default') else str(scheduler)
         shift = kwargs.get('shift', None)

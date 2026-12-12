@@ -1745,23 +1745,24 @@ export default function SimpleJob({
                     <SelectInput
                       label="Scheduler"
                       className="pt-2"
-                      value={jobConfig.config.process[0].sample.scheduler ?? 'default'}
+                      value={jobConfig.config.process[0].sample.scheduler ?? 'simple'}
                       onChange={value => setJobConfig(value, 'config.process[0].sample.scheduler')}
                       options={[
-                        { value: 'default', label: 'Model Default' },
                         { value: 'simple', label: 'Simple' },
                         { value: 'normal', label: 'Normal' },
                         { value: 'shifted', label: 'Shifted' },
                         { value: 'krea2_mu_shift', label: 'Krea2 Mu-Shift' },
                       ]}
                     />
-                    {(jobConfig.config.process[0].sample.scheduler ?? 'default') !== 'normal' && (
+                    {['simple', 'shifted'].includes(
+                      jobConfig.config.process[0].sample.scheduler ?? 'simple',
+                    ) && (
                       <NumberInput
                         label="Shift"
                         className="pt-2"
                         value={jobConfig.config.process[0].sample.shift ?? null}
                         onChange={value => setJobConfig(value, 'config.process[0].sample.shift')}
-                        placeholder="model default"
+                        placeholder="eg. 1.15"
                         min={0}
                         allowEmpty
                       />

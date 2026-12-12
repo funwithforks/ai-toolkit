@@ -18,10 +18,11 @@ Switch channels: sampler, scheduler and shift are param-owned sample-config
 switches (full provenance in config_resolved; scheduler is written by
 default so the record states the schedule that ran); 'unset' keeps whatever
 the template carries. Known names: normal, shifted, simple (shared) and
-krea2_mu_shift (model law: resolution-interpolated mu); a name the model
-does not implement raises in the run, it is not silently replaced. The
-pipeline implements the euler integrator only and raises on any other
-sampler value.
+krea2_mu_shift (the pipeline's resolution-interpolated mu computation); a
+name the model does not implement raises in the run, it is not silently
+replaced. Krea2 requires the config to state what it runs: sample.scheduler
+must be set and sampler must be euler (its one integrator). simple/shifted
+arms must pass shift.
 
 Job naming (kit mechanism):
 KREA2_<kind>_<dataset>_bs<N>[_<flags>][_purpose]_v<N>. Dataset folder
@@ -58,14 +59,21 @@ _kit = TrainerKit(
         ),
         "shift": Param(
             "float", default="unset", min=0.1, max=20.0,
-            desc="sample.shift override (schedules that consume a scalar "
-                 "shift; unset keeps the model-declared default, simple=1.15)",
+            desc="sample.shift override (required in the config for "
+                 "simple/shifted arms; ignored by normal, not consumed by "
+                 "krea2_mu_shift)",
+        ),
+        "skip_first": Param(
+            "bool", default=False,
+            desc="train.skip_first_sample: true skips the step-0 round, "
+                 "leaving one sample round for steps:0 acceptance arms",
         ),
     },
     switches={
         "sampler": _SAMPLE + ".sampler",
         "scheduler": _SAMPLE + ".scheduler",
         "shift": _SAMPLE + ".shift",
+        "skip_first": "config.process[0].train.skip_first_sample",
     },
     parse=lambda paths, params: (
         {k: None for k in METRICS}

@@ -260,23 +260,28 @@ class Krea2Pipeline:
         pass
 
     def _resolve_sample_grid(self, model, steps, seq_len, align):
-        """Sample grid from the job's sample.scheduler/sample.shift.
+        """Sample grid from the job config: sample.sampler/scheduler/shift.
 
-        The scheduler name is the job config's; when unset the model's
-        ``default_sample_schedule`` applies. Shift defaults for schedules
-        that take one live in ``sample_schedule_defaults``. The
-        resolution->mu law is model geometry and stays here; the grid
-        itself is built by the shared ``make_grid``.
+        Every value that changes what is sampled comes from the config;
+        the pipeline raises if the config does not state it. The
+        resolution->mu interpolation is computed here from model
+        geometry (patch/vae factors and the model_kwargs endpoint
+        parameters); the grid itself is built by the shared ``make_grid``.
         """
         mkw = model.model_config.model_kwargs
         settings = model.get_sample_settings()
         sampler = settings.get("sampler")
-        if sampler not in (None, "euler"):
+        if sampler != "euler":
             raise ValueError(
                 f"Krea2 sampling implements the euler integrator only, "
-                f"got sampler={sampler!r}"
+                f"got sampler={sampler!r}; set sample.sampler in the config"
             )
-        name = settings.get("scheduler") or model.default_sample_schedule
+        name = settings.get("scheduler")
+        if name is None:
+            raise ValueError(
+                "Krea2 requires sample.scheduler in the job config "
+                "(known names: normal, shifted, simple, krea2_mu_shift)"
+            )
         shift = settings.get("shift")
         if name == "krea2_mu_shift":
             mu = mkw.get("schedule_mu", None)
@@ -292,8 +297,6 @@ class Krea2Pipeline:
             ts = make_grid("shifted", steps, mu=float(mu))
             source = f"krea2_mu_shift(mu={float(mu):.4f})"
         else:
-            if shift is None:
-                shift = model.sample_schedule_defaults.get(name)
             ts = make_grid(name, steps, shift=shift)
             source = f"{name}(shift={shift})"
         # one line per distinct (schedule, resolution, steps) per pipeline
