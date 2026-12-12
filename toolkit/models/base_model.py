@@ -616,10 +616,8 @@ class BaseModel:
             'shift': shift,
         }
         if not self.consumes_sample_settings:
-            # euler is what every modern model's loop runs today, so an
-            # untouched or euler claim needs no notice; a scheduler or
-            # shift in the config is a claim the model does not back.
-            if sampler not in (None, 'euler') or scheduler is not None or shift is not None:
+            # any stated claim the model does not read deserves the notice
+            if sampler is not None or scheduler is not None or shift is not None:
                 if not getattr(self, '_sample_settings_warned', False):
                     self._sample_settings_warned = True
                     name = getattr(self, 'display_name', type(self).__name__)

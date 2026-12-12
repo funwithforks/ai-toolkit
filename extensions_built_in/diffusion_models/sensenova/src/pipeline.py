@@ -25,7 +25,11 @@ from PIL import Image
 
 from toolkit.accelerator import unwrap_model
 from toolkit.advanced_prompt_embeds import AdvancedPromptEmbeds
-from toolkit.samplers.sigma_grids import make_grid, schedule_names
+from toolkit.samplers.sigma_grids import (
+    make_grid,
+    resolve_sampler,
+    schedule_names,
+)
 
 from .model import resolution_noise_scale
 
@@ -68,12 +72,7 @@ class SenseNovaPipeline:
         # the sampling schedule comes from the job config; the velocity
         # denominator floor from the holder's numerics config
         settings = model.get_sample_settings()
-        sampler = settings.get("sampler")
-        if sampler != "euler":
-            raise ValueError(
-                f"SenseNova sampling implements the euler integrator only, "
-                f"got sampler={sampler!r}; set sample.sampler in the config"
-            )
+        step = resolve_sampler(settings.get("sampler"))
         scheduler = settings.get("scheduler")
         if scheduler is None:
             raise ValueError(
@@ -122,7 +121,7 @@ class SenseNovaPipeline:
         sigmas = torch.tensor(ts, dtype=torch.float32, device=device)
         num_inference_steps = len(sigmas) - 1
         print(
-            f"SenseNova sampler: sampler=euler, "
+            f"SenseNova sampler: sampler={settings.get('sampler')}, "
             f"scheduler={scheduler}(shift={settings.get('shift')}), "
             f"steps={num_inference_steps} "
             f"sigma[0]={sigmas[0].item():.6f} sigma[1]={sigmas[1].item():.6f} "
@@ -146,7 +145,7 @@ class SenseNovaPipeline:
             emit = getattr(model, "_emit_sample_step", None)
             if emit is not None and getattr(model, "sample_step_hook", None) is not None:
                 emit(latents - sigma * velocity, step_index, num_inference_steps)
-            latents = latents + (sigma_next - sigma) * velocity
+            latents = step(latents, velocity, sigma, sigma_next)
 
         # pixel-space model, [-1, 1] data range (the identity-vae caches are
         # the same convention): clamp, quantise, hand PIL to the harness

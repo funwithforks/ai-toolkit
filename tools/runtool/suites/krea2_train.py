@@ -18,8 +18,9 @@ Switch channels: sampler, scheduler, shift, base_shift, max_shift, min_res,
 max_res and mu are param-owned sample-config switches (full provenance in
 config_resolved; scheduler is written by default so the record states the
 schedule that ran); 'unset' keeps whatever the template carries. Krea2
-requires the config to state what it runs: sample.scheduler must be set and
-sampler must be euler (its one integrator). Known names: normal, shifted,
+requires the config to state what it runs: sample.scheduler and
+sample.sampler must be set (samplers resolve through the shared registry,
+toolkit/samplers/sigma_grids.SAMPLERS). Known schedules: normal, shifted,
 simple (shared) and flux_shift (ComfyUI ModelSamplingFlux: mu linear in
 token count between 256 and 4096) and krea2_mu_shift (the same
 interpolation with pixel-configurable endpoints); a name the model does not
@@ -39,6 +40,7 @@ a steps:0 job runs no training steps and never opens a loss db.
 
 from ..registry import Param
 from ..trainer_kit import METRICS, TrainerKit, parse_metrics
+from toolkit.samplers.sigma_grids import sampler_names, schedule_names
 
 _SAMPLE = "config.process[0].sample"
 
@@ -48,14 +50,14 @@ _kit = TrainerKit(
     extra_params={
         "sampler": Param(
             "enum", default="euler",
-            choices=("euler", "unset"),
-            desc="sample.sampler override; euler is the integrator krea2 "
-                 "implements (any other name raises in the run); unset "
-                 "keeps whatever the template carries",
+            choices=tuple(sampler_names()) + ("unset",),
+            desc="sample.sampler override; names resolve through the "
+                 "shared sampler registry (toolkit/samplers/"
+                 "sigma_grids.SAMPLERS); unset keeps the template",
         ),
         "scheduler": Param(
             "enum", default="simple",
-            choices=("simple", "normal", "shifted", "flux_shift", "krea2_mu_shift", "unset"),
+            choices=tuple(schedule_names()) + ("krea2_mu_shift", "unset"),
             desc="sample.scheduler override (grid name through "
                  "toolkit/samplers/sigma_grids.make_grid; written so the "
                  "record's config states what ran; unset keeps the "
@@ -108,7 +110,7 @@ _kit = TrainerKit(
         else parse_metrics(paths, params)
     ),
     extra_markers={
-        # the grid the euler loop walks, printed by the pipeline with its
+        # the grid the sampler walks, printed by the pipeline with its
         # config source (extensions_built_in/diffusion_models/krea2/src/
         # pipeline.py _resolve_sample_grid)
         "krea2_grid": "Krea2 sample grid:",

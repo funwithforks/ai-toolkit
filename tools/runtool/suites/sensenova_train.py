@@ -44,6 +44,7 @@ run of N steps ends at N-1 (expect min N-1).
 
 from ..registry import Param
 from ..trainer_kit import METRICS, TrainerKit, parse_metrics
+from toolkit.samplers.sigma_grids import sampler_names, schedule_names
 
 _MK = "config.process[0].model.model_kwargs"
 
@@ -67,13 +68,14 @@ _kit = TrainerKit(
         # toolkit/samplers/sigma_grids.py; the pipeline raises on names or
         # fields the config does not state)
         "sampler": Param(
-            "enum", default="euler", choices=("euler", "unset"),
-            desc="sample.sampler override; euler is the integrator "
-                 "sensenova implements",
+            "enum", default="euler", choices=tuple(sampler_names()) + ("unset",),
+            desc="sample.sampler override; names resolve through the "
+                 "shared sampler registry (toolkit/samplers/"
+                 "sigma_grids.SAMPLERS); unset keeps the template",
         ),
         "scheduler": Param(
             "enum", default="simple",
-            choices=("simple", "normal", "shifted", "flux_shift", "unset"),
+            choices=tuple(schedule_names()) + ("unset",),
             desc="sample.scheduler override (simple at shift 3.0 = the "
                  "vendor/ComfyUI data-table grid; written so the record's "
                  "config states what ran)",

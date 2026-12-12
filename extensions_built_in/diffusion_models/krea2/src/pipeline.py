@@ -21,7 +21,7 @@ from PIL import Image
 from diffusers.utils.torch_utils import randn_tensor
 
 from .mmdit import SingleStreamDiT
-from toolkit.samplers.sigma_grids import make_grid
+from toolkit.samplers.sigma_grids import make_grid, resolve_sampler, schedule_names
 
 
 # ---------------------------------------------------------------------------
@@ -271,18 +271,14 @@ class Krea2Pipeline:
         shared ``make_grid``.
         """
         settings = model.get_sample_settings()
-        sampler = settings.get("sampler")
-        if sampler != "euler":
-            raise ValueError(
-                f"Krea2 sampling implements the euler integrator only, "
-                f"got sampler={sampler!r}; set sample.sampler in the config"
-            )
+        step = resolve_sampler(settings.get("sampler"))
         name = settings.get("scheduler")
         if name is None:
             raise ValueError(
                 "Krea2 requires sample.scheduler in the job config "
-                "(known names: normal, shifted, simple, flux_shift, "
-                "krea2_mu_shift)"
+                "(known names: "
+                + ", ".join(sorted(set(schedule_names()) | {"krea2_mu_shift"}))
+                + ")"
             )
         if name == "krea2_mu_shift":
             # linear mu in token count between (min_res, base_shift) and
@@ -333,7 +329,8 @@ class Krea2Pipeline:
         if key not in self._grid_logged:
             self._grid_logged.add(key)
             print(
-                f"Krea2 sample grid: sampler=euler, scheduler={source}, "
+                f"Krea2 sample grid: sampler={settings.get('sampler')}, "
+                f"scheduler={source}, "
                 f"steps={steps}, seq_len={seq_len}, first={ts[0]:g}, "
                 f"last_nonzero={ts[-2]:g}"
             )
@@ -405,7 +402,7 @@ class Krea2Pipeline:
         if isolate and ref_latents is not None and any(len(r) > 0 for r in ref_latents):
             ref_cache = {"kv": None, "mask": None}
 
-        # Euler integration of the flow ODE (with optional CFG).
+        # ODE integration via the sampler resolved from the config
         num_steps = len(ts) - 1
         for i, (tcurr, tprev) in enumerate(zip(ts[:-1], ts[1:])):
             t = torch.full((latents.shape[0],), tcurr, dtype=dtype, device=device)
@@ -438,7 +435,7 @@ class Krea2Pipeline:
             emit = getattr(model, "_emit_sample_step", None)
             if emit is not None and getattr(model, "sample_step_hook", None) is not None:
                 emit(latents - float(tcurr) * v, i, num_steps)
-            latents = latents + (tprev - tcurr) * v
+            latents = step(latents, v, tcurr, tprev)
 
         if return_latents:
             # latent-output mode (staged sampling): the caller owns the

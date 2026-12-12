@@ -1738,8 +1738,7 @@ export default function SimpleJob({
                       onChange={value => setJobConfig(value, 'config.process[0].sample.sampler')}
                       options={[
                         { value: 'euler', label: 'Euler' },
-                        { value: 'flowmatch', label: 'FlowMatch' },
-                        { value: 'ddpm', label: 'DDPM' },
+                        { value: 'euler_ancestral', label: 'Euler Ancestral' },
                       ]}
                     />
                     <SelectInput
