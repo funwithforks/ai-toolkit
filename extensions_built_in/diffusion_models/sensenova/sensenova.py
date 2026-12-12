@@ -58,6 +58,7 @@ NUM_TRAIN_TIMESTEPS = 1000
 class SenseNovaModel(PhasedLoadMixin, BaseModel):
     arch = "sensenova_u16"
     display_name = "SenseNova U1.6"
+    consumes_sample_settings = True
     # pixel-space identity vae (sensenova_vae_id.py): the latent caches are
     # raw fp32 pixels stored under this id
     vae_id = "sensenova_u16"
@@ -66,8 +67,9 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
     # conditioning, so the dataloader plan-time gate refuses them
     supports_stochastic_controls = False
 
-    # sampling-grid shift; class value is the arch default, the instance
-    # value comes from model_kwargs (read once -- single source)
+    # train scheduler shift; class value is the arch default, the instance
+    # value comes from model_kwargs (read once). Sampling schedules are
+    # config-owned in the sample block (sample.scheduler / sample.shift)
     shift = DEFAULT_SHIFT
 
     def __init__(
@@ -190,7 +192,6 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
             guidance_scale=gen_config.guidance_scale,
             latents=gen_config.latents,
             generator=generator,
-            shift=self.shift,
         )[0]
 
     # ------------------------------------------------------------------

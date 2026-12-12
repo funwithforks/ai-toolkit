@@ -1,11 +1,14 @@
 """SenseNova preview sampler (steps:0 jobs / sample rounds).
 
-Eager-only: the port ships no CUDA-graph capture path. Matches the vendor's
-t2i / it2i generate: the model-owned shifted grid ``shift*s/(1+(shift-1)*s)``
-over linspace(1, 0, steps+1), a noise start scaled by the resolution law
-(train-time ``add_noise`` twin, keeping the two distributions symmetric),
-Euler on the velocity derived from the predicted clean image with the
-denominator clamped at the config floor, and CFG on that velocity.
+Eager-only: the port ships no CUDA-graph capture path. The sigma grid comes
+from the shared sample contract (``toolkit/samplers/sigma_grids.make_grid``
+on the job's ``sample.scheduler``/``sample.shift``; the vendor ladder is
+``simple`` at the data-table shift 3.0, equal to the shifted-uniform grid
+``shift*s/(1+(shift-1)*s)`` over linspace(1, 0, steps+1)), a noise start
+scaled by the resolution law (train-time ``add_noise`` twin, keeping the
+two distributions symmetric), Euler on the velocity derived from the
+predicted clean image with the denominator clamped at the config floor,
+and CFG on that velocity.
 
 Conditioning rides the phase-2 caches: the prefix K/V arrives inside the
 embeds the harness hands over (fixed-store entries written with the same
@@ -14,20 +17,17 @@ per image -- cond and uncond as one batch -- and every step replays it. No
 prefix encoder load or encode pass happens on this path.
 """
 
+import math
+
 import torch
 from diffusers.utils.torch_utils import randn_tensor
 from PIL import Image
 
 from toolkit.accelerator import unwrap_model
 from toolkit.advanced_prompt_embeds import AdvancedPromptEmbeds
+from toolkit.samplers.sigma_grids import make_grid, schedule_names
 
 from .model import resolution_noise_scale
-
-
-def sensenova_sigmas(num_steps: int, shift: float) -> torch.Tensor:
-    """The vendor sampling grid: shifted uniform progress, float64 -> float32."""
-    s = torch.linspace(1.0, 0.0, num_steps + 1, dtype=torch.float64)
-    return (shift * s / (1 + (shift - 1) * s)).float()
 
 
 class SenseNovaPipeline:
@@ -59,16 +59,27 @@ class SenseNovaPipeline:
         guidance_scale: float,
         latents: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
-        shift: float | None = None,
         **kwargs,
     ) -> list[Image.Image]:
         model = self.model
         device = model.device_torch
         transformer = unwrap_model(model.model)
         p = transformer.params
-        # shift and the velocity denominator floor come from the holder's
-        # single config source (model_kwargs); never literals here
-        shift = model.shift if shift is None else float(shift)
+        # the sampling schedule comes from the job config; the velocity
+        # denominator floor from the holder's numerics config
+        settings = model.get_sample_settings()
+        sampler = settings.get("sampler")
+        if sampler != "euler":
+            raise ValueError(
+                f"SenseNova sampling implements the euler integrator only, "
+                f"got sampler={sampler!r}; set sample.sampler in the config"
+            )
+        scheduler = settings.get("scheduler")
+        if scheduler is None:
+            raise ValueError(
+                f"SenseNova requires sample.scheduler in the job config "
+                f"(known names: {', '.join(schedule_names())})"
+            )
         floor = float(model.sample_t_eps)
 
         do_cfg = unconditional_embeds is not None and guidance_scale > 1.0
@@ -98,10 +109,22 @@ class SenseNovaPipeline:
             latents = latents.to(device, torch.float32)
         latents = latents * resolution_noise_scale(height, width, p)
 
-        sigmas = sensenova_sigmas(num_inference_steps, shift).to(device)
+        tokens = math.ceil(height / p.token_px) * math.ceil(width / p.token_px)
+        ts = make_grid(
+            scheduler,
+            num_inference_steps,
+            shift=settings.get("shift"),
+            base_shift=settings.get("base_shift"),
+            max_shift=settings.get("max_shift"),
+            mu=settings.get("mu"),
+            seq_len=tokens,
+        )
+        sigmas = torch.tensor(ts, dtype=torch.float32, device=device)
         num_inference_steps = len(sigmas) - 1
         print(
-            f"SenseNova sampler: steps={num_inference_steps} shift={shift} "
+            f"SenseNova sampler: sampler=euler, "
+            f"scheduler={scheduler}(shift={settings.get('shift')}), "
+            f"steps={num_inference_steps} "
             f"sigma[0]={sigmas[0].item():.6f} sigma[1]={sigmas[1].item():.6f} "
             f"sigma[-2]={sigmas[-2].item():.6f} "
             f"velocity floor={floor}"
