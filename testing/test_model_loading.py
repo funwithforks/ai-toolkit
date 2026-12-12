@@ -125,6 +125,30 @@ MODEL_TESTS = {
         },
         "sample": {**IMG, "num_inference_steps": 30, "guidance_scale": 3.0},
     },
+    "sensenova_u16": {
+        # pixel-space MoT: one int8 convrot repack carries both 8B halves
+        # (generation + understanding); the shipped int8 is the trained identity
+        "model": {
+            "name_or_path": "Comfy-Org/SenseNova-U1",
+            "quantize": True,
+            "quantize_te": True,
+            "qtype": "convrot8",
+            "qtype_te": "convrot8",
+        },
+        "sample": {**IMG, "num_inference_steps": 20, "guidance_scale": 4.0},
+    },
+    "sensenova_u16:edit": {
+        # edit is not a separate arch: dataset control images ride the prefix
+        "model": {
+            "name_or_path": "Comfy-Org/SenseNova-U1",
+            "quantize": True,
+            "quantize_te": True,
+            "qtype": "convrot8",
+            "qtype_te": "convrot8",
+        },
+        "sample": {**IMG, "num_inference_steps": 20, "guidance_scale": 4.0},
+        "needs_control_image": True,
+    },
     # ---- coverage for every UI-default arch (big downloads on first run) ----
     # the 14B arches carry the shipped int8 identity: the comfy door ranks
     # the int8-convrot experts/TE only under the Wan-AI i2v name, and the

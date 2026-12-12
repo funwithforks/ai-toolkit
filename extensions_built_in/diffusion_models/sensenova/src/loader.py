@@ -112,6 +112,53 @@ def resolve_checkpoint_path(
     return path
 
 
+def _stream_half(module, plan, device, name, orig_dtype):
+    """Stream one half's plan into a built module and apply the mixed-file
+    post load when the half landed pre-quantized."""
+    from toolkit.util.mixed_precision import attach_per_op_casting, pin_stored_fp32
+    from toolkit.util.weight_stream import plain_stream_load
+
+    num_quantized = plain_stream_load(
+        module, plan, device, name, orig_dtype=orig_dtype
+    )
+    if num_quantized:
+        attach_per_op_casting(module)
+        pin_stored_fp32(module)
+        module.aitk_is_quantized = True
+    return num_quantized
+
+
+def load_component(component, path, device, *, orig_dtype=torch.bfloat16):
+    """Stream one half of the both-halves file into a freshly built meta
+    shell (``component`` is the door role: "transformer" or
+    "text_encoder"). Each phase touches only its half's keys; quantize/
+    offload placement policy (``aitk_post_load``) belongs to the holder."""
+    from toolkit.basic import flush
+    from toolkit.util.weight_source import WeightSource
+
+    from .prefix_encoder import SenseNovaPrefixEncoder as _RegisteredPrefixEncoder
+    from .transformer import SenseNovaTransformer as _RegisteredTransformer
+
+    if component == "transformer":
+        cls, pick, name = _RegisteredTransformer, 0, "SenseNovaTransformer"
+    elif component == "text_encoder":
+        cls, pick, name = _RegisteredPrefixEncoder, 1, "SenseNovaPrefixEncoder"
+    else:
+        raise ValueError(
+            f'unknown SenseNova component {component!r}; expected "transformer" '
+            'or "text_encoder"'
+        )
+    source = WeightSource.open(str(path))
+    plan = _plans(source)[pick]
+    module = cls.aitk_from_config(
+        cls.aitk_config_from_state_dict(_shape_view(plan))
+    )
+    _stream_half(module, plan, device, name, orig_dtype)
+    del plan
+    flush()
+    return module
+
+
 def load_halves(path, transformer_device, prefix_device, *, orig_dtype=torch.bfloat16):
     """Stream both halves from one opened file into freshly built meta shells.
 
@@ -124,9 +171,7 @@ def load_halves(path, transformer_device, prefix_device, *, orig_dtype=torch.bfl
     strict-load stand-in); unmapped file keys are dropped per the key
     functions' documented exclusions."""
     from toolkit.basic import flush
-    from toolkit.util.mixed_precision import attach_per_op_casting, pin_stored_fp32
     from toolkit.util.weight_source import WeightSource
-    from toolkit.util.weight_stream import plain_stream_load
 
     from .prefix_encoder import SenseNovaPrefixEncoder as _RegisteredPrefixEncoder
     from .transformer import SenseNovaTransformer as _RegisteredTransformer
@@ -141,19 +186,12 @@ def load_halves(path, transformer_device, prefix_device, *, orig_dtype=torch.bfl
         _RegisteredPrefixEncoder.aitk_config_from_state_dict(_shape_view(p_plan))
     )
 
-    n_t = plain_stream_load(
-        transformer, t_plan, transformer_device, "SenseNovaTransformer",
-        orig_dtype=orig_dtype,
+    n_t = _stream_half(
+        transformer, t_plan, transformer_device, "SenseNovaTransformer", orig_dtype
     )
-    n_p = plain_stream_load(
-        prefix_encoder, p_plan, prefix_device, "SenseNovaPrefixEncoder",
-        orig_dtype=orig_dtype,
+    n_p = _stream_half(
+        prefix_encoder, p_plan, prefix_device, "SenseNovaPrefixEncoder", orig_dtype
     )
-    for module, num_quantized in ((transformer, n_t), (prefix_encoder, n_p)):
-        if num_quantized:
-            attach_per_op_casting(module)
-            pin_stored_fp32(module)
-            module.aitk_is_quantized = True
     del t_plan, p_plan
     flush()
     return transformer, prefix_encoder, n_t, n_p

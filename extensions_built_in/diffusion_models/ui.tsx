@@ -2373,6 +2373,49 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     hasMultiLinePrompts: true,
   },
   {
+    name: "sensenova_u16",
+    label: "SenseNova-U1.6-8B-MoT",
+    group: "image",
+    defaults: {
+      // default updates when [selected, unselected] in the UI
+      // one int8 convrot repack carries both 8B halves (generation +
+      // understanding); the shipped int8 is the trained identity
+      "config.process[0].model.name_or_path": [
+        "Comfy-Org/SenseNova-U1",
+        defaultNameOrPath,
+      ],
+      "config.process[0].model.quantize": [true, true],
+      "config.process[0].model.qtype": ["convrot8", "convrot8"],
+      "config.process[0].model.quantize_te": [true, true],
+      "config.process[0].model.qtype_te": ["convrot8", "convrot8"],
+      "config.process[0].sample.sampler": ["flowmatch", "flowmatch"],
+      "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
+      "config.process[0].sample.width": [1024, 1024],
+      "config.process[0].sample.height": [1024, 1024],
+      // vendor sampling recipe: CFG 4, 50 steps
+      "config.process[0].sample.guidance_scale": [4, 4],
+      "config.process[0].sample.sample_steps": [50, 25],
+      "config.process[0].network.linear": [16, defaultLinearRank],
+      "config.process[0].network.linear_alpha": [16, defaultLinearRank],
+      "config.process[0].network.conv": [undefined, 16],
+      "config.process[0].network.conv_alpha": [undefined, 16],
+      "config.process[0].train.optimizer": ["automagic2", "adamw8bit"],
+      "config.process[0].train.lr": [0.0001, 0.0001],
+      "config.process[0].train.steps": [1400, 3000],
+      "config.process[0].train.cache_text_embeddings": [true, false],
+      "config.process[0].save.save_every": [100, 250],
+      "config.process[0].sample.sample_every": [100, 250],
+      "config.process[0].sample.samples": [[], defaultSampleConfig.samples],
+    },
+    disableSections: ["network.conv"],
+    // edit is the same arch: dataset control images ride the prefix
+    additionalSections: [
+      "datasets.multi_control_paths",
+      "sample.multi_ctrl_imgs",
+    ],
+    hasMultiLinePrompts: true,
+  },
+  {
     name: "krea2:turbo",
     label: "Krea 2 Turbo (w/ Training Adapter)",
     generateNameOverride: "Krea 2 Turbo",

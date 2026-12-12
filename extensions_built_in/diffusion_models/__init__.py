@@ -26,6 +26,7 @@ from .moss_image import MossImageModel
 from .boogu_image import BooguImageModel, BooguImageEditModel
 from .mageflow import MageFlowModel, MageFlowEditModel
 from .magi2 import Magi2Model
+from .sensenova import SenseNovaModel
 from .minimax_h3 import (
     MinimaxH3Model,
     MinimaxH3Ref2VAModel,
@@ -81,4 +82,5 @@ AI_TOOLKIT_MODELS = [
     Fibo2Model,
     MossImageModel,
     Magi2Model,
+    SenseNovaModel,
 ]
