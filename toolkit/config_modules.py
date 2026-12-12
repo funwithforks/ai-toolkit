@@ -94,6 +94,19 @@ class SampleConfig:
         self.scheduler: Optional[str] = None if scheduler in (None, '', 'default') else str(scheduler)
         shift = kwargs.get('shift', None)
         self.shift: Optional[float] = None if shift is None else float(shift)
+        # schedule parameters consumed by the schedules that take them
+        # (see toolkit/samplers/sigma_grids.py); schedules ignore fields
+        # they do not use
+        base_shift = kwargs.get('base_shift', None)
+        self.base_shift: Optional[float] = None if base_shift is None else float(base_shift)
+        max_shift = kwargs.get('max_shift', None)
+        self.max_shift: Optional[float] = None if max_shift is None else float(max_shift)
+        min_res = kwargs.get('min_res', None)
+        self.min_res: Optional[int] = None if min_res is None else int(min_res)
+        max_res = kwargs.get('max_res', None)
+        self.max_res: Optional[int] = None if max_res is None else int(max_res)
+        mu = kwargs.get('mu', None)
+        self.mu: Optional[float] = None if mu is None else float(mu)
         self.sample_every: int = kwargs.get('sample_every', 100)
         self.sample_start_step: int = kwargs.get('sample_start_step', 0)
         self.width: int = kwargs.get('width', 512)

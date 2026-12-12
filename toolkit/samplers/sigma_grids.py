@@ -39,6 +39,40 @@ def normal_grid(steps: int, dtype: Optional[torch.dtype] = None) -> torch.Tensor
     return torch.linspace(1.0, 0.0, steps + 1, dtype=_grid_dtype(dtype))
 
 
+# ComfyUI ModelSamplingFlux fixed token endpoints (nodes_model_advanced.py
+# and model_sampling.py): mu interpolates linearly in token count between
+# (256, base_shift) and (4096, max_shift).
+FLUX_SHIFT_BASE_TOKENS = 256
+FLUX_SHIFT_MAX_TOKENS = 4096
+
+
+def flux_shift_grid(
+    steps: int,
+    base_shift: Optional[float] = None,
+    max_shift: Optional[float] = None,
+    seq_len: Optional[int] = None,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """ComfyUI ModelSamplingFlux: mu linear in token count between
+    (256, base_shift) and (4096, max_shift), then the uniform 1->0 ladder
+    through the timeshift map at S = e**mu. The shift values are mu
+    (log-shift), matching ComfyUI's flux_time_shift parameterization.
+    """
+    missing = [
+        name for name, v in
+        (("base_shift", base_shift), ("max_shift", max_shift), ("seq_len", seq_len))
+        if v is None
+    ]
+    if missing:
+        raise ValueError(f"flux_shift grid requires {', '.join(missing)}")
+    mm = (float(max_shift) - float(base_shift)) / (
+        FLUX_SHIFT_MAX_TOKENS - FLUX_SHIFT_BASE_TOKENS
+    )
+    b = float(base_shift) - mm * FLUX_SHIFT_BASE_TOKENS
+    mu = int(seq_len) * mm + b
+    return shifted_grid(steps, mu=mu, dtype=dtype)
+
+
 def shifted_grid(
     steps: int,
     shift: Optional[float] = None,
@@ -90,6 +124,7 @@ SCHEDULES: Dict[str, Callable] = {
     "normal": normal_grid,
     "shifted": shifted_grid,
     "simple": simple_grid,
+    "flux_shift": flux_shift_grid,
 }
 
 
