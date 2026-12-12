@@ -14,11 +14,14 @@ sample.scheduler/sample.shift reach the pipeline through
 toolkit/samplers/sigma_grids.make_grid and print one
 "Krea2 sample grid:" line per distinct (schedule, resolution, steps).
 
-Switch channels: scheduler and shift are param-owned sample-config
-switches (full provenance in config_resolved); 'unset' keeps whatever the
-template carries. Known names: normal, shifted, simple (shared) and
+Switch channels: sampler, scheduler and shift are param-owned sample-config
+switches (full provenance in config_resolved; scheduler is written by
+default so the record states the schedule that ran); 'unset' keeps whatever
+the template carries. Known names: normal, shifted, simple (shared) and
 krea2_mu_shift (model law: resolution-interpolated mu); a name the model
-does not implement raises in the run, it is not silently replaced.
+does not implement raises in the run, it is not silently replaced. The
+pipeline implements the euler integrator only and raises on any other
+sampler value.
 
 Job naming (kit mechanism):
 KREA2_<kind>_<dataset>_bs<N>[_<flags>][_purpose]_v<N>. Dataset folder
@@ -39,12 +42,19 @@ _kit = TrainerKit(
     namespace="KREA2",
     module="tools.runtool.suites.krea2_train",
     extra_params={
+        "sampler": Param(
+            "enum", default="euler",
+            choices=("euler", "unset"),
+            desc="sample.sampler override; euler is the integrator krea2 "
+                 "implements (any other name raises in the run); unset "
+                 "keeps whatever the template carries",
+        ),
         "scheduler": Param(
-            "enum", default="unset",
-            choices=("unset", "normal", "shifted", "simple", "krea2_mu_shift"),
+            "enum", default="krea2_mu_shift",
+            choices=("krea2_mu_shift", "normal", "shifted", "simple", "unset"),
             desc="sample.scheduler override (grid name through "
-                 "toolkit/samplers/sigma_grids.make_grid; unset keeps the "
-                 "model default krea2_mu_shift)",
+                 "toolkit/samplers/sigma_grids.make_grid; written so the "
+                 "record's config states what ran; unset keeps the template)",
         ),
         "shift": Param(
             "float", default="unset", min=0.1, max=20.0,
@@ -53,6 +63,7 @@ _kit = TrainerKit(
         ),
     },
     switches={
+        "sampler": _SAMPLE + ".sampler",
         "scheduler": _SAMPLE + ".scheduler",
         "shift": _SAMPLE + ".shift",
     },
