@@ -20,7 +20,6 @@ transformer.
 """
 
 import os
-from collections import OrderedDict
 from typing import TYPE_CHECKING
 
 import torch
@@ -38,7 +37,11 @@ from toolkit.samplers.custom_flowmatch_sampler import (
 from toolkit.unloader import FakeTextEncoder, unload_text_encoder
 
 from .src.loader import load_component, load_tokenizer
-from .src.model import SenseNovaParams, SenseNovaPrefix, resolution_noise_scale
+from .src.model import (
+    SenseNovaParams,
+    batch_prefix,
+    resolution_noise_scale,
+)
 from .src.pipeline import SenseNovaPipeline
 from .src.prefix_encoder import SenseNovaPrefixEncoder
 from .src.prompt import prefix_layout, prepare_references, tokenize_prompt
@@ -54,11 +57,6 @@ DEFAULT_SHIFT = 3.0
 DEFAULT_LOSS_T_EPS = 0.05
 DEFAULT_SAMPLE_T_EPS = 0.02
 NUM_TRAIN_TIMESTEPS = 1000
-# VRAM budget (MB) for the step-embeds GPU cache; 0 = disabled. Neutral on
-# step time at bs1 (paired 300-step arms), so it stays off until a batch
-# size where the per-step conditioning move shows on the critical path;
-# model_kwargs embeds_cache_mb > 0 enables it
-DEFAULT_EMBEDS_CACHE_MB = 0
 
 
 class SenseNovaModel(PhasedLoadMixin, BaseModel):
@@ -119,15 +117,6 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
         self.loss_t_eps = float(mc.model_kwargs.get("loss_t_eps", DEFAULT_LOSS_T_EPS))
         self.sample_t_eps = float(
             mc.model_kwargs.get("sample_t_eps", DEFAULT_SAMPLE_T_EPS)
-        )
-        # step-embeds GPU cache (prepare_step_embeds): LRU keyed by the embed
-        # files a batch was loaded from; entries carry the moved tensors and
-        # the built prefix so a warm step repeats no disk read, H2D or sync
-        self._embeds_cache: OrderedDict = OrderedDict()
-        self._embeds_cache_bytes = 0
-        self._embeds_cache_budget = (
-            float(mc.model_kwargs.get("embeds_cache_mb", DEFAULT_EMBEDS_CACHE_MB))
-            * 2**20
         )
 
     def get_bucket_divisibility(self):
@@ -293,9 +282,10 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
         self.load_text_encoder()
 
     def get_prompt_embeds(self, prompt, control_images=None, target_size=None):
-        # per-item cache entry: (1, L) token ids + every layer's post-RoPE
-        # K/V (42x2 bf16 tensors) + the prefix's time/lengths bookkeeping.
-        # Training reads these off disk; the prefix never loads for a step.
+        # the cache entry is the conditioning the transformer consumes:
+        # (1, L) token ids + every layer's post-RoPE K/V (42x2 bf16 tensors)
+        # + the prefix's time/lengths bookkeeping, one tensor per key.
+        # Training reads these off disk and batches them as they are.
         if isinstance(prompt, str):
             prompt = [prompt]
         self._ensure_prefix()
@@ -307,27 +297,29 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
             layout_ids, indexes, mask, slots = prefix_layout(ids, references)
             items.append((layout_ids, indexes, mask, slots, references))
             ids_list.append(layout_ids[None])
-        prefix = self.text_encoder.encode(items, dtype=self.text_encoder.dtype)
+        keys, values, time, lengths = self.text_encoder.encode(
+            items, dtype=self.text_encoder.dtype
+        )
         pe = AdvancedPromptEmbeds(
             text_embeds=[t.detach().cpu() for t in ids_list]
         )
-        for i, (k, v) in enumerate(zip(prefix.keys, prefix.values)):
+        for i, (k, v) in enumerate(zip(keys, values)):
             # layer K/V are transposed views; safetensors requires dense
             pe.update(**{
                 f"prefix_k_{i:02d}": k.detach().cpu().contiguous(),
                 f"prefix_v_{i:02d}": v.detach().cpu().contiguous(),
             })
-        pe.update(prefix_time=prefix.time.detach().cpu(),
-                  prefix_lengths=torch.tensor(prefix.lengths, dtype=torch.long))
+        pe.update(prefix_time=time.detach().cpu(),
+                  prefix_lengths=torch.tensor(lengths, dtype=torch.long))
         # every non-float key is declared frozen: fixed/validation writers
         # .to(dtype) embeds in-memory before saving, and an undeclared int
         # key is silently recast to the float dtype on those paths
         pe.frozen_dtype_keys = [
             "text_embeds", "prefix_time", "prefix_lengths"
         ] + [
-            f"prefix_{s}_{i:02d}" for i in range(len(prefix.keys)) for s in ("k", "v")
+            f"prefix_{s}_{i:02d}" for i in range(len(keys)) for s in ("k", "v")
         ]
-        del prefix
+        del keys, values, time, lengths
         return pe
 
     def embed_file_valid(self, path: str) -> bool:
@@ -383,130 +375,6 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
     # ------------------------------------------------------------------
     # phase 3: training hooks -- a step reads the cached K/V, never the encoder
     # ------------------------------------------------------------------
-    @staticmethod
-    def _batch_references(batch, batch_size: int):
-        # raw control images per item, [0, 1]: the DTO carries a list when
-        # has_multiple_control_images, a stacked tensor when single, None
-        # when the run has no controls
-        control = batch.control_tensor_list
-        if control is None:
-            control = batch.control_tensor
-        if control is None:
-            return [[] for _ in range(batch_size)]
-        if isinstance(control, torch.Tensor):
-            if control.dim() == 5:
-                return [list(item) for item in control]
-            return [[item] for item in control]
-        items = []
-        for item in control:
-            if isinstance(item, torch.Tensor):
-                item = [item] if item.dim() == 3 else list(item)
-            items.append([t for t in item if t is not None])
-        return items
-
-    def _embeds_entry_key(self, batch):
-        # entries key on the exact embed files the batch arrived from, with
-        # their on-disk signatures: a rewritten cache file changes the key
-        # and the entry rebuilds. A batch without per-item loaded paths (live
-        # encoding) has no key and is never cached.
-        if batch is None:
-            return None
-        items = getattr(batch, "file_items", None)
-        if not items:
-            return None
-        sig = []
-        for it in items:
-            p = getattr(it, "_loaded_text_embedding_path", None)
-            if p is None:
-                return None
-            try:
-                st = os.stat(p)
-            except OSError:
-                return None
-            sig.append((p, st.st_mtime_ns, st.st_size))
-        return tuple(sig)
-
-    def prepare_step_embeds(self, prompt_embeds, dtype, batch=None, device=None):
-        # the per-item prefix K/V is large immutable conditioning: move each
-        # batch's tensors to the train device once and hand the same GPU
-        # copies back on later steps (read-only). The built prefix rides the
-        # entry, so a warm step does no H2D, no lengths sync and no rebuild.
-        device = device if device is not None else self.device_torch
-        if self._embeds_cache_budget <= 0:
-            return prompt_embeds.clone().detach().to(device, dtype=dtype)
-        key = self._embeds_entry_key(batch)
-        if key is not None:
-            entry = self._embeds_cache.get(key)
-            if entry is not None and entry["embeds"]["prefix_k_00"][0].dtype == dtype:
-                self._embeds_cache.move_to_end(key)
-                return entry["embeds"]
-        moved = prompt_embeds.clone().detach().to(device, dtype=dtype)
-        if key is not None:
-            nbytes = sum(
-                t.numel() * t.element_size()
-                for k in moved.keys()  # noqa: SIM118  # no __iter__ on the container
-                for t in moved[k]
-            )
-            self._embeds_cache[key] = {"embeds": moved, "bytes": nbytes}
-            self._embeds_cache_bytes += nbytes
-            while (
-                self._embeds_cache_bytes > self._embeds_cache_budget
-                and len(self._embeds_cache) > 1
-            ):
-                _, evicted = self._embeds_cache.popitem(last=False)
-                self._embeds_cache_bytes -= evicted["bytes"]
-        return moved
-
-    def _cached_prefix(self, pe, batch_size, entry=None):
-        # SenseNovaPrefix rebuilt from the per-item cache tensors: lists are
-        # the batch (concat_prompt_embeds extends, never pads), K/V columns
-        # are right-padded to the batch max length and the dataclass's
-        # key_mask re-derives from lengths -- the reader yields the identical
-        # structure the encoder's batched pass produces, so the transformer
-        # forward needs no knowledge of where the tensors came from.
-        if entry is not None:
-            cached = entry.get("prefix")
-            if cached is not None:
-                return cached
-        lengths = [int(t.reshape(-1)[0]) for t in pe["prefix_lengths"]]
-        full = max(lengths)
-        ragged = any(n != full for n in lengths)
-        n_layers = SenseNovaParams().num_layers
-        keys, values = [], []
-        for i in range(n_layers):
-            for store, side in ((keys, "k"), (values, "v")):
-                per_item = pe[f"prefix_{side}_{i:02d}"]
-                if len(per_item) == 1:
-                    # one shared entry for the whole batch: keep it single,
-                    # transformer.forward repeats it (with lengths/time)
-                    store.append(per_item[0])
-                    continue
-                if len(per_item) != batch_size:
-                    raise ValueError(
-                        f"SenseNova cached conditioning has {len(per_item)} "
-                        f"tensors for a batch of {batch_size} - the embed "
-                        "store and the batch disagree"
-                    )
-                if not ragged:
-                    store.append(torch.cat(per_item, 0))
-                    continue
-                head = per_item[0]
-                out = torch.zeros(
-                    batch_size, head.shape[1], full, head.shape[3],
-                    dtype=head.dtype, device=head.device,
-                )
-                for b, t in enumerate(per_item):
-                    n = lengths[b]
-                    out[b, :, :n] = t[0, :, :n]
-                store.append(out)
-        time = torch.cat(pe["prefix_time"], 0)
-        prefix = SenseNovaPrefix(keys, values, time, lengths)
-        if entry is not None:
-            # the object carries its rope/mask caches in __dict__; one build
-            # per entry serves every later step
-            entry["prefix"] = prefix
-        return prefix
-
     def get_noise_prediction(
         self,
         latent_model_input: torch.Tensor,  # (B, 3, H, W) noisy pixels
@@ -529,33 +397,23 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
             else [k for k in want if k not in text_embeddings]
         )
         if missing:
-            refs = (
-                [len(r) for r in self._batch_references(batch, batch_size)]
-                if batch is not None else None
-            )
             self.print_and_status_update(
                 "SenseNova step invoked without cached prefix K/V - refusing"
             )
             raise ValueError(
                 "SenseNova training steps read the prefix K/V from the phase-2 "
                 f"embed caches; this call is missing {len(missing)} conditioning "
-                f"key(s) ({missing[:3]}{'...' if len(missing) > 3 else ''}) "
-                f"and the batch carries {refs} reference image(s) per item. "
+                f"key(s) ({missing[:3]}{'...' if len(missing) > 3 else ''}). "
                 "Run phases [1, 2] to populate the caches; the prefix encoder "
                 "never loads during phase 3."
             )
         transformer = unwrap_model(self.model)
-        if self._embeds_cache_budget > 0:
-            key = self._embeds_entry_key(batch)
-            entry = self._embeds_cache.get(key) if key is not None else None
-        else:
-            entry = None
-        prefix = self._cached_prefix(text_embeddings, batch_size, entry=entry)
+        keys, values, time, lengths = batch_prefix(text_embeddings, batch_size)
         t = 1.0 - timestep.to(self.device_torch, torch.float32).reshape(-1) / 1000.0
         if t.shape[0] != batch_size:
             t = t.expand(batch_size)
         self._loss_sigmas = (1.0 - t).detach()
-        return transformer(latent_model_input, t, prefix)
+        return transformer(latent_model_input, t, keys, values, time, lengths)
 
     def add_noise(self, original_samples, noise, timesteps, **kwargs):
         # vendor noise law: std = min(sqrt(tokens/64) * noise_scale, 16) on

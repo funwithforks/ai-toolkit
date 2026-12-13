@@ -175,8 +175,8 @@ _kit = TrainerKit(
         # branch via sensenova.py _load_transformer)
         "sn_rot_share": "sibling-rotation sharing",
         "sn_fused_rq": "training act-quant via the fused rotate",
-        # fused-kernel engagement banner (src/rope_fusion.py); the
-        # step-embeds cache and swiglu are silent mechanisms
+        # fused-kernel engagement banner (src/rope_fusion.py); the swiglu
+        # path is a silent mechanism
         "sn_rope_fused": "fused rope ACTIVE",
     },
 )

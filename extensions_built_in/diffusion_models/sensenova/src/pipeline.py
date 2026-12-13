@@ -12,9 +12,9 @@ and CFG on that velocity.
 
 Conditioning rides the phase-2 caches: the prefix K/V arrives inside the
 embeds the harness hands over (fixed-store entries written with the same
-controls), the holder's cached-prefix reader builds the batched prefix once
-per image -- cond and uncond as one batch -- and every step replays it. No
-prefix encoder load or encode pass happens on this path.
+controls), batched once per image from the cached tensors -- cond and
+uncond as one batch -- and every step replays it. No prefix encoder load or
+encode pass happens on this path.
 """
 
 import math
@@ -31,7 +31,7 @@ from toolkit.samplers.sigma_grids import (
     schedule_names,
 )
 
-from .model import resolution_noise_scale
+from .model import batch_prefix, resolution_noise_scale
 
 
 class SenseNovaPipeline:
@@ -84,18 +84,20 @@ class SenseNovaPipeline:
         do_cfg = unconditional_embeds is not None and guidance_scale > 1.0
         n_items = 2 if do_cfg else 1
         # cond (+uncond) as one batch: the fixed-store entries already carry
-        # this image's control conditioning in their K/V, so the cached-prefix
-        # reader serves it -- one prefix for every step. The harness hands
-        # over device tensors (base_model run_sample moves them with a dtype
-        # cast; the frozen-key contract keeps bf16 K/V and int bookkeeping
-        # exact across it).
+        # this image's control conditioning in their K/V, so the cached
+        # tensors are batched as they are -- one conditioning set for every
+        # step. The harness hands over device tensors (base_model run_sample
+        # moves them with a dtype cast; the frozen-key contract keeps bf16
+        # K/V and int bookkeeping exact across it).
         if do_cfg:
             embeds = AdvancedPromptEmbeds.concat_prompt_embeds(
                 [conditional_embeds, unconditional_embeds]
             )
         else:
             embeds = conditional_embeds
-        prefix = model._cached_prefix(embeds, n_items)
+        prefix_keys, prefix_values, prefix_time, prefix_lengths = batch_prefix(
+            embeds, n_items
+        )
 
         if latents is None:
             latents = randn_tensor(
@@ -135,7 +137,9 @@ class SenseNovaPipeline:
             x = latents.to(transformer.dtype).expand(n_items, -1, -1, -1)
             # toolkit direction: velocity = (noisy - clean_hat) / sigma
             velocity = (
-                latents - transformer(x, t, prefix).float()
+                latents - transformer(
+                    x, t, prefix_keys, prefix_values, prefix_time, prefix_lengths
+                ).float()
             ) / sigma.clamp_min(floor)
             if do_cfg:
                 velocity, velocity_uncond = velocity.chunk(2)

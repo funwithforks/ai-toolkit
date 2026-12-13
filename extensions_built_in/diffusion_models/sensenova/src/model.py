@@ -364,43 +364,69 @@ class ConvDecoder(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class SenseNovaPrefix:
-    """Per-layer keys / values of a batch of prefixes, right-padded to one
-    length (lengths = real tokens per item). key_mask (B, 1, 1, L) bool is None
-    when nothing is padded; time (B,) is the t position of the generated image."""
+def prefix_key_mask(
+    lengths: list[int], full: int, image_len: int, device: torch.device
+) -> torch.Tensor | None:
+    """(B, 1, 1, full + image_len) bool masking the padded prefix columns;
+    None when no row is padded. A pure function of the conditioning's own
+    lengths and the generated image size."""
+    if all(n == full for n in lengths):
+        return None
+    lens = torch.tensor(lengths, device=device)
+    prefix_ok = torch.arange(full, device=device)[None] < lens[:, None]
+    image_ok = torch.ones(len(lengths), image_len, dtype=torch.bool, device=device)
+    return torch.cat((prefix_ok, image_ok), dim=1)[:, None, None]
 
-    keys: list[torch.Tensor]
-    values: list[torch.Tensor]
-    time: torch.Tensor
-    lengths: list[int]
 
-    def key_mask(self, image_len: int) -> torch.Tensor | None:
-        # cached per image length: the mask depends only on (lengths, image_len)
-        cache = self.__dict__.setdefault("_key_masks", {})
-        if image_len not in cache:
-            full = self.keys[0].shape[2]
-            mask = None
-            if any(n != full for n in self.lengths):
-                device = self.keys[0].device
-                lengths = torch.tensor(self.lengths, device=device)
-                prefix_ok = torch.arange(full, device=device)[None] < lengths[:, None]
-                image_ok = torch.ones(
-                    len(self.lengths), image_len, dtype=torch.bool, device=device
-                )
-                mask = torch.cat((prefix_ok, image_ok), dim=1)[:, None, None]
-            cache[image_len] = mask
-        return cache[image_len]
-
-    def repeat(self, n: int) -> "SenseNovaPrefix":
-        if n == 1:
-            return self
-        return SenseNovaPrefix(
-            [k.repeat_interleave(n, 0) for k in self.keys],
-            [v.repeat_interleave(n, 0) for v in self.values],
-            self.time.repeat_interleave(n),
-            [x for x in self.lengths for _ in range(n)],
+def batch_prefix(pe, batch_size: int):
+    """Batch the cached conditioning tensors the way the phase-2 embed
+    entries store them (AdvancedPromptEmbeds: one tensor per batch item
+    under each key, lists extended -- never padded -- by concat). Returns
+    (keys, values, time, lengths): the tensors the transformer consumes,
+    K/V right-padded to the batch max length. Per-item cache entries were
+    each encoded alone, so their tensor shape is their real length; a
+    single batched tensor per key (a live multi-prompt encode) carries
+    padding and its real lengths come from the bookkeeping tensor."""
+    first = pe["prefix_k_00"]
+    if len(first) not in (1, batch_size):
+        raise ValueError(
+            f"SenseNova cached conditioning has {len(first)} tensors for "
+            f"a batch of {batch_size} - the embed store and the batch disagree"
         )
+    if len(first) == 1 and batch_size > 1:
+        # one shared entry standing in for the whole batch: forward repeats
+        # it (with lengths and time) once the image size is known
+        lengths = [int(n) for t in pe["prefix_lengths"] for n in t.reshape(-1)]
+    elif len(first) == 1 or all(t.shape[0] == 1 for t in first):
+        lengths = [int(t.shape[2]) for t in first]
+    else:
+        lengths = [int(n) for t in pe["prefix_lengths"] for n in t.reshape(-1)]
+    full = max(lengths)
+    ragged = any(n != full for n in lengths)
+    keys, values = [], []
+    for i in range(SenseNovaParams().num_layers):
+        for store, side in ((keys, "k"), (values, "v")):
+            per_item = pe[f"prefix_{side}_{i:02d}"]
+            if len(per_item) == 1:
+                store.append(per_item[0])
+                continue
+            if not ragged:
+                store.append(torch.cat(per_item, 0))
+                continue
+            head = per_item[0]
+            out = torch.zeros(
+                batch_size, head.shape[1], full, head.shape[3],
+                dtype=head.dtype, device=head.device,
+            )
+            for b, t in enumerate(per_item):
+                n = lengths[b]
+                out[b, :, :n] = t[0, :, :n]
+            store.append(out)
+    if len(pe["prefix_time"]) == 1:
+        time = pe["prefix_time"][0]
+    else:
+        time = torch.cat(pe["prefix_time"], 0)
+    return keys, values, time, lengths
 
 
 class _LanguageBackbone(nn.Module):
@@ -453,10 +479,12 @@ class SenseNovaPrefixEncoder(nn.Module, OstrisModelMixin):
         items: list[tuple],  # (ids (L,), indexes (3, L), mask (L, L) | None, slots (L,) | None, refs)
         dtype: torch.dtype,
         device: torch.device | None = None,
-    ) -> SenseNovaPrefix:
-        """One pass for a batch of prefixes, right-padded; the padding is
-        masked as keys here and in the generation pass (SenseNovaPrefix.lengths).
-        mask None = plain causal; refs are (1, 3, h, w) ImageNet-normalized."""
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor, list[int]]:
+        """One pass for a batch of prefixes, right-padded; returns
+        (keys, values, time, lengths) with the per-layer K/V and the real
+        token count per item -- the padding is masked as keys here and in the
+        generation pass (prefix_key_mask). mask None = plain causal;
+        refs are (1, 3, h, w) ImageNet-normalized."""
         device = device if device is not None else self.device
         lm = self.language_model.model
         lengths = [int(item[0].shape[0]) for item in items]
@@ -494,7 +522,7 @@ class SenseNovaPrefixEncoder(nn.Module, OstrisModelMixin):
             keys.append(k)
             values.append(v)
         time = torch.stack([item[1][0].max() + 1 for item in items]).to(device)
-        return SenseNovaPrefix(keys, values, time, lengths)
+        return keys, values, time, lengths
 
 
 # ---------------------------------------------------------------------------
@@ -543,7 +571,15 @@ class SenseNovaTransformer(nn.Module, OstrisModelMixin):
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
 
-    def forward(self, x: torch.Tensor, t: torch.Tensor, prefix: SenseNovaPrefix):
+    def forward(
+        self,
+        x: torch.Tensor,
+        t: torch.Tensor,
+        prefix_keys: list[torch.Tensor],
+        prefix_values: list[torch.Tensor],
+        prefix_time: torch.Tensor,
+        prefix_lengths: list[int],
+    ):
         p = self.params
         batch, _, height, width = x.shape
         if height % p.token_px or width % p.token_px:
@@ -552,10 +588,14 @@ class SenseNovaTransformer(nn.Module, OstrisModelMixin):
         n = th * tw
         dtype = self.dtype
         device = self.device
-        if prefix.keys[0].shape[0] != batch:
-            if batch % prefix.keys[0].shape[0]:
+        if prefix_keys[0].shape[0] != batch:
+            if batch % prefix_keys[0].shape[0]:
                 raise ValueError("batch must be a multiple of the prefix batch")
-            prefix = prefix.repeat(batch // prefix.keys[0].shape[0])
+            rep = batch // prefix_keys[0].shape[0]
+            prefix_keys = [k.repeat_interleave(rep, 0) for k in prefix_keys]
+            prefix_values = [v.repeat_interleave(rep, 0) for v in prefix_values]
+            prefix_time = prefix_time.repeat_interleave(rep)
+            prefix_lengths = [l for l in prefix_lengths for _ in range(rep)]
 
         t = t.to(device, torch.float32).reshape(-1).expand(batch)
         img = self.patch_embed(x.to(device, dtype))
@@ -563,25 +603,19 @@ class SenseNovaTransformer(nn.Module, OstrisModelMixin):
         temb = self.timestep_embedder(t) + self.noise_scale_embedder(torch.full_like(t, scale))
         img = img + temb[:, None].to(img.dtype)
 
-        # the rope table depends only on (prefix time, th*tw, dtype); the
-        # batch's prefix is immutable, so each resolution builds it once
-        ropes = prefix.__dict__.setdefault("_gen_ropes", {})
-        rope = ropes.get((n, img.dtype))
-        if rope is None:
-            pos = torch.arange(n, device=device)
-            indexes = torch.stack(
-                (
-                    prefix.time.to(device)[:, None].expand(batch, n),
-                    (pos // tw)[None].expand(batch, n),
-                    (pos % tw)[None].expand(batch, n),
-                )
+        pos = torch.arange(n, device=device)
+        indexes = torch.stack(
+            (
+                prefix_time.to(device)[:, None].expand(batch, n),
+                (pos // tw)[None].expand(batch, n),
+                (pos % tw)[None].expand(batch, n),
             )
-            rope = make_rope(indexes, p, img.dtype)
-            ropes[(n, img.dtype)] = rope
-        key_mask = prefix.key_mask(n)
+        )
+        rope = make_rope(indexes, p, dtype)
+        key_mask = prefix_key_mask(prefix_lengths, prefix_keys[0].shape[2], n, device)
 
         for i, layer in enumerate(self.layers):
-            args = (img, rope, prefix.keys[i], prefix.values[i], key_mask)
+            args = (img, rope, prefix_keys[i], prefix_values[i], key_mask)
             if self.gradient_checkpointing and torch.is_grad_enabled():
                 img = checkpoint(layer, *args, use_reentrant=False)
             else:
