@@ -2224,9 +2224,11 @@ class SDTrainer(BaseSDTrainProcess):
                     if self.train_config.unload_text_encoder or self.is_caching_text_embeddings:
                         with torch.set_grad_enabled(False):
                             if batch.prompt_embeds is not None:
-                                # use the cached embeds
-                                conditional_embeds = batch.prompt_embeds.clone().detach().to(
-                                    self.device_torch, dtype=dtype
+                                # use the cached embeds (the model decides
+                                # between a fresh move and a cached GPU copy)
+                                conditional_embeds = self.sd.prepare_step_embeds(
+                                    batch.prompt_embeds, dtype, batch=batch,
+                                    device=self.device_torch,
                                 )
                             else:
                                 # dropout / caption-less step: ALWAYS the

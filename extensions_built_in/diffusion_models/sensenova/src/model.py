@@ -20,6 +20,7 @@ Text tokens sit at h = w = 0 (identity rotation there).
 
 import math
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -167,6 +168,7 @@ class Attention(nn.Module):
         self.q_norm_hw = RMSNorm(hd // 2, p.eps)
         self.k_norm = RMSNorm(hd // 2, p.eps)
         self.k_norm_hw = RMSNorm(hd // 2, p.eps)
+        self._qk_w: dict = {}
 
     def _qk(self, x, proj, norm_t, norm_hw, heads, rope):
         # RMSNorm per half head (t / hw), each with its own weight
@@ -174,7 +176,13 @@ class Attention(nn.Module):
         half = self.p.head_dim // 2
         y = proj(x).view(b, n, heads, 2, half)
         y = F.rms_norm(y, (half,), eps=self.p.eps)
-        weight = torch.stack((norm_t.weight, norm_hw.weight)).to(y.dtype)
+        # the stacked half-head weight only changes with the norm weights or
+        # dtype; the frozen table is built once per key
+        wkey = (norm_t.weight.data_ptr(), norm_hw.weight.data_ptr(), y.dtype)
+        weight = self._qk_w.get(wkey)
+        if weight is None:
+            weight = torch.stack((norm_t.weight, norm_hw.weight)).to(y.dtype)
+            self._qk_w[wkey] = weight
         y = (y * weight).view(b, n, heads, 2 * half).transpose(1, 2)
         return _apply_rope(y, rope)
 
@@ -287,6 +295,8 @@ class VisionEmbeddings(nn.Module):
 
 
 class TimestepEmbedder(nn.Module):
+    _freqs: ClassVar[dict] = {}
+
     def __init__(self, hidden: int, freq_dim: int = 256):
         super().__init__()
         self.freq_dim = freq_dim
@@ -296,11 +306,15 @@ class TimestepEmbedder(nn.Module):
 
     def forward(self, t):
         half = self.freq_dim // 2
-        freqs = torch.exp(
-            -math.log(10000.0)
-            * torch.arange(half, dtype=torch.float32, device=t.device)
-            / half
-        )
+        fkey = (t.device, half)
+        freqs = self._freqs.get(fkey)
+        if freqs is None:
+            freqs = torch.exp(
+                -math.log(10000.0)
+                * torch.arange(half, dtype=torch.float32, device=t.device)
+                / half
+            )
+            self._freqs[fkey] = freqs
         args = t.float()[:, None] * freqs[None]
         emb = torch.cat((args.cos(), args.sin()), dim=-1)
         return self.mlp(emb.to(self.mlp[0].weight.dtype))
@@ -525,15 +539,21 @@ class SenseNovaTransformer(nn.Module, OstrisModelMixin):
         temb = self.timestep_embedder(t) + self.noise_scale_embedder(torch.full_like(t, scale))
         img = img + temb[:, None].to(img.dtype)
 
-        pos = torch.arange(n, device=device)
-        indexes = torch.stack(
-            (
-                prefix.time.to(device)[:, None].expand(batch, n),
-                (pos // tw)[None].expand(batch, n),
-                (pos % tw)[None].expand(batch, n),
+        # the rope table depends only on (prefix time, th*tw, dtype); the
+        # batch's prefix is immutable, so each resolution builds it once
+        ropes = prefix.__dict__.setdefault("_gen_ropes", {})
+        rope = ropes.get((n, img.dtype))
+        if rope is None:
+            pos = torch.arange(n, device=device)
+            indexes = torch.stack(
+                (
+                    prefix.time.to(device)[:, None].expand(batch, n),
+                    (pos // tw)[None].expand(batch, n),
+                    (pos % tw)[None].expand(batch, n),
+                )
             )
-        )
-        rope = make_rope(indexes, p, img.dtype)
+            rope = make_rope(indexes, p, img.dtype)
+            ropes[(n, img.dtype)] = rope
         key_mask = prefix.key_mask(n)
 
         for i, layer in enumerate(self.layers):

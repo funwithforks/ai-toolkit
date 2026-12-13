@@ -1185,6 +1185,15 @@ class BaseModel:
         noisy_latents = torch.cat(noisy_latents_chunks, dim=0)
         return noisy_latents
 
+    def prepare_step_embeds(self, prompt_embeds, dtype, batch=None, device=None):
+        # trainer handoff for disk-cached conditioning on a training step.
+        # The default moves the batch's CPU tensors to the train device every
+        # step; a model whose cached conditioning is large and immutable may
+        # serve GPU-resident tensors instead and reuse them across steps.
+        # Returned tensors must be treated read-only by the step.
+        device = device if device is not None else self.device_torch
+        return prompt_embeds.clone().detach().to(device, dtype=dtype)
+
     def predict_noise(
             self,
             latents: torch.Tensor,

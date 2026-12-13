@@ -16,10 +16,11 @@ Switch channels: shift and sample_t_eps are param-owned model_kwargs
 switches (train numerics config); sampler/scheduler/sample_shift are the
 sample-contract switches onto the sample block (grid math:
 toolkit/samplers/sigma_grids.py -- the pipeline raises on names or fields
-the config does not state). Optimization switches (varlen/frost/etc.) are
-not exposed yet: per the per-model rollout rule one enters this file only
-once its model-level env exists and has been measured on THIS model and
-card.
+the config does not state). The int8 kernel switches (int8_bwd,
+int8_epi_dot) ride model_kwargs and default to the eager backward /
+elementwise epilogue the model class ships. Other optimization switches
+(varlen/frost/etc.) are not exposed yet: one enters this file only once
+its model-level env exists and has been measured on THIS model and card.
 
 Markers: the shared trainer markers plus the three model-owned gate prints
 -- the identity-vae reason and the two door-stream reasons -- so every
@@ -42,9 +43,10 @@ last logged step and the train loop does not log iteration 0, so a complete
 run of N steps ends at N-1 (expect min N-1).
 """
 
+from toolkit.samplers.sigma_grids import sampler_names, schedule_names
+
 from ..registry import Param
 from ..trainer_kit import METRICS, TrainerKit, parse_metrics
-from toolkit.samplers.sigma_grids import sampler_names, schedule_names
 
 _MK = "config.process[0].model.model_kwargs"
 
@@ -85,6 +87,18 @@ _kit = TrainerKit(
             desc="sample.shift override (required for simple/shifted; the "
                  "template carries the data-table 3.0)",
         ),
+        "int8_bwd": Param(
+            "bool", default=False,
+            desc="model_kwargs int8_bwd: dequant-free int8 STE input-gradient "
+                 "backward on convrot linears (quantizes upstream grads); "
+                 "false keeps the eager backward the model class ships",
+        ),
+        "int8_epi_dot": Param(
+            "bool", default=False,
+            desc="model_kwargs int8_epi_dot: tensor-core (tl.dot) lora-fold "
+                 "epilogue kernel; false keeps the elementwise kernel the "
+                 "model class ships",
+        ),
     },
     switches={
         "shift": _MK + ".shift",
@@ -92,7 +106,13 @@ _kit = TrainerKit(
         "sampler": "config.process[0].sample.sampler",
         "scheduler": "config.process[0].sample.scheduler",
         "sample_shift": "config.process[0].sample.shift",
+        "int8_bwd": _MK + ".int8_bwd",
+        "int8_epi_dot": _MK + ".int8_epi_dot",
     },
+    extra_flags=lambda params: [
+        *(["i8bwd"] if params.get("int8_bwd") else []),
+        *(["epidot"] if params.get("int8_epi_dot") else []),
+    ],
     parse=lambda paths, params: (
         # a steps:0 job runs no training steps and never opens a loss db
         {k: None for k in METRICS}
@@ -117,6 +137,10 @@ _kit = TrainerKit(
         "sn_noise_scale": "SenseNova add_noise:",
         "sn_scale_loss": "SenseNova scale_loss:",
         "sn_sampler": "SenseNova sampler:",
+        # step-embeds GPU cache build print (sensenova.py
+        # prepare_step_embeds): fires once per cached batch; its count is
+        # the cache-miss tally
+        "sn_embeds_cached": "SenseNova step embeds moved to GPU",
     },
 )
 
