@@ -48,6 +48,7 @@ from toolkit.basic import flush
 
 if TYPE_CHECKING:
     from toolkit.lora_special import LoRASpecialNetwork
+    from toolkit.inference_lora import InferenceLoRA
     from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
 
 # tell it to shut up
@@ -162,6 +163,9 @@ class BaseModel:
 
         self.refiner_unet: Union[None, 'UNet2DConditionModel'] = None
         self.assistant_lora: Union[None, 'LoRASpecialNetwork'] = None
+        # inference (turbo/few-step distill) LoRA attached by forward hooks for
+        # the duration of one generate_images round, freed at its end.
+        self.inference_lora: Union['InferenceLoRA', None] = None
 
         # sdxl stuff
         self.logit_scale = None
@@ -641,11 +645,33 @@ class BaseModel:
             else:
                 self.assistant_lora.is_active = False
 
-        if self.model_config.inference_lora_path is not None:
-            print_acc("Loading inference lora")
-            self.assistant_lora.is_active = True
-            # move weights on to the device
-            self.assistant_lora.force_to(self.device_torch, self.torch_dtype)
+        if self.model_config.inference_lora:
+            from toolkit.inference_lora import InferenceLoRA
+            # a previous round that raised before teardown would stack a second
+            # set of hooks on the transformer; free it first
+            if self.inference_lora is not None:
+                self.inference_lora.detach()
+                self.inference_lora = None
+            spec = getattr(self, "inference_lora_spec", None)
+            if spec is None:
+                raise ValueError(
+                    f"model.inference_lora is enabled but {type(self).__name__} "
+                    "declares no inference_lora_spec"
+                )
+            self.inference_lora = InferenceLoRA(spec).load(self)
+            if not self.inference_lora.entries:
+                raise ValueError(
+                    f"Inference LoRA {spec} matched no modules of this model "
+                    f"({self.inference_lora.num_keys} keys, "
+                    f"{len(self.inference_lora.unmatched)} unmatched)"
+                )
+            self.inference_lora.attach()
+            print_acc(
+                f"Inference LoRA {self.inference_lora.name}: "
+                f"{len(self.inference_lora.entries)}/"
+                f"{len(self.inference_lora.entries) + len(self.inference_lora.unmatched)} "
+                "modules attached"
+            )
 
         if network is not None:
             network = unwrap_model(self.network)
@@ -1060,11 +1086,11 @@ class BaseModel:
             else:
                 self.assistant_lora.is_active = True
 
-        if self.model_config.inference_lora_path is not None:
-            print_acc("Unloading inference lora")
-            self.assistant_lora.is_active = False
-            # move weights off the device
-            self.assistant_lora.force_to('cpu', self.torch_dtype)
+        if self.inference_lora is not None:
+            # hooks off and refs dropped so no LoRA memory outlives the round
+            self.inference_lora.detach()
+            self.inference_lora = None
+            print_acc("Inference LoRA detached")
         flush()
 
     def get_latent_noise(

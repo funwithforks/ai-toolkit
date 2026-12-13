@@ -810,6 +810,10 @@ class ModelConfig:
         # mainly for decompression loras for distilled models
         self.assistant_lora_path = kwargs.get('assistant_lora_path', None)
         self.inference_lora_path = kwargs.get('inference_lora_path', None)
+        # enable the model's declared inference (turbo/few-step distill) LoRA
+        # for validation sampling rounds; the file comes from the class's
+        # inference_lora_spec through the resolver chain
+        self.inference_lora = kwargs.get('inference_lora', False)
         # a lora that stays inactive except during the unconditional (negative)
         # CFG pass -- used to learn the unconditional branch without a second model
         self.unconditional_lora_path = kwargs.get('unconditional_lora_path', None)

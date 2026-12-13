@@ -35,6 +35,7 @@ type AdditionalSections =
   | 'model.expert_swap'
   | 'model.layer_offloading'
   | 'model.low_vram'
+  | 'sample.inference_lora'
   | 'model.qie.match_target_res'
   | 'model.assistant_lora_path'
   | 'model.unconditional_lora_path'

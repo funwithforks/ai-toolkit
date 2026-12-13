@@ -2400,9 +2400,10 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "config.process[0].train.noise_scheduler": ["flowmatch", "flowmatch"],
       "config.process[0].sample.width": [1024, 1024],
       "config.process[0].sample.height": [1024, 1024],
-      // vendor sampling recipe: CFG 4, 50 steps
-      "config.process[0].sample.guidance_scale": [4, 4],
-      "config.process[0].sample.sample_steps": [50, 25],
+      // turbo recipe: distill LoRA live in sample rounds, CFG off, 8 steps
+      "config.process[0].model.inference_lora": [true, false],
+      "config.process[0].sample.guidance_scale": [1, 4],
+      "config.process[0].sample.sample_steps": [8, 25],
       "config.process[0].network.linear": [16, defaultLinearRank],
       "config.process[0].network.linear_alpha": [16, defaultLinearRank],
       "config.process[0].network.conv": [undefined, 16],
@@ -2416,10 +2417,17 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "config.process[0].sample.samples": [[], defaultSampleConfig.samples],
     },
     disableSections: ["network.conv"],
+    // the engine does not attach the training-side inference LoRA, so the
+    // Generate page keeps the vendor recipe (CFG 4, 50 steps)
+    generate: {
+      model: { inference_lora: false },
+      sample: { num_inference_steps: 50, guidance_scale: 4 },
+    },
     // edit is the same arch: dataset control images ride the prefix
     additionalSections: [
       "datasets.multi_control_paths",
       "sample.multi_ctrl_imgs",
+      "sample.inference_lora",
     ],
     hasMultiLinePrompts: true,
   },

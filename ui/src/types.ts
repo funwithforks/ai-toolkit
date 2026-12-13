@@ -232,6 +232,7 @@ export interface ModelConfig {
   layer_offloading_text_encoder_percent?: number;
   assistant_lora_path?: string;
   unconditional_lora_path?: string;
+  inference_lora?: boolean;
   compile?: boolean;
   block_compile?: boolean;
   compile_mode?: 'default' | 'max-autotune' | 'fastest';

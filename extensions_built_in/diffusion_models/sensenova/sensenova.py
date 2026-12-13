@@ -62,6 +62,13 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
     # pixel-space identity vae (sensenova_vae_id.py): the latent caches are
     # raw fp32 pixels stored under this id
     vae_id = "sensenova_u16"
+    # turbo (few-step distill) LoRA applied live during sample rounds when
+    # model.inference_lora is enabled; resolved through the lora file resolver
+    # (found under MODELS_PATH/loras, else downloaded from the hub)
+    inference_lora_spec = (
+        "Comfy-Org/SenseNova-U1/loras/"
+        "sensenova_u1.6_8b_mot_8step_lora_bf16.safetensors"
+    )
     # K/V is baked into the embed cache; per-epoch random control modes
     # (same-folder re-pairing, spatial aug replay) would serve stale
     # conditioning, so the dataloader plan-time gate refuses them

@@ -1831,6 +1831,13 @@ export default function SimpleJob({
                       min={1}
                       required
                     />
+                    {modelArch?.additionalSections?.includes('sample.inference_lora') && (
+                      <Checkbox
+                        label="Turbo Inference LoRA"
+                        checked={jobConfig.config.process[0].model.inference_lora || false}
+                        onChange={value => setJobConfig(value, 'config.process[0].model.inference_lora')}
+                      />
+                    )}
                   </>
                 )}
               </div>
