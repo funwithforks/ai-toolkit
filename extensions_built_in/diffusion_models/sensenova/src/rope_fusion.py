@@ -18,9 +18,10 @@ Backward is the exact adjoint of the constant-cos/sin graph:
 dx[i] = dy[i]*cos[i] + dy[p(i)]*sin[p(i)], p = the partner perm (an
 involution per segment). No cos/sin grads: they come from position ids.
 
-SENSENOVA_ROPE_FUSE=0 restores the eager path (kill switch for A/B). A
-launch failure prints once with the real shapes and falls back to eager --
-never silent.
+SENSENOVA_ROPE_FUSE=1 opts into the fused path (default off: measured
+neutral-to-slightly-negative at bs1 on this card -- the Triton launch cost
+offsets the per-call GPU win; revisit at larger batch). A launch failure
+prints once with the real shapes and falls back to eager -- never silent.
 """
 
 import os
@@ -47,7 +48,7 @@ except Exception as _e:  # noqa: BLE001  # pragma: no cover
 _FUSE_OK = (
     _HAS_TRITON
     and torch.cuda.is_available()
-    and os.environ.get("SENSENOVA_ROPE_FUSE", "1") != "0"
+    and os.environ.get("SENSENOVA_ROPE_FUSE", "0") == "1"
 )
 _engaged = False
 
@@ -59,47 +60,58 @@ if _HAS_TRITON:
     @triton.jit
     def _rope_kernel(
         x_ptr, y_ptr, c_ptr, s_ptr,
-        n_rows,               # B*H*L
-        L,                    # sequence length
-        HL,                   # H*L (rows per batch item)
-        D_: tl.constexpr,     # row width (head_dim)
-        TH: tl.constexpr,     # t/hw segment boundary
-        MODE: tl.constexpr,   # 0 forward, 1 backward
+        s_b, s_h, s_l,          # x strides (row dims); last dim must be 1
+        n_rows,                 # B*H*L
+        L,                      # sequence length
+        HL,                     # H*L (rows per batch item)
+        ROWS: tl.constexpr,     # rows per program
+        D_: tl.constexpr,       # row width (head_dim)
+        TH: tl.constexpr,       # t/hw segment boundary
+        MODE: tl.constexpr,     # 0 forward, 1 backward
     ):
         pid = tl.program_id(0)
+        rows = pid * ROWS + tl.arange(0, ROWS)
+        rm = rows < n_rows
+        l = rows % L
+        h = (rows // L) % (HL // L)
+        b = rows // HL
         cols = tl.arange(0, D_)
         # rotate-half partner: t pairs across 32 (half of its 64-wide span),
         # h/w pair across 16 (half of their 32-wide spans)
         part = tl.where(cols < TH, cols ^ (TH // 2), cols ^ ((D_ - TH) // 4))
-        l = pid % L
-        b = pid // HL
-        base = pid * D_
-        tbase = (b * L + l) * D_
-        x = tl.load(x_ptr + base + cols).to(tl.float32)
-        xp = tl.load(x_ptr + base + part).to(tl.float32)
-        c = tl.load(c_ptr + tbase + cols).to(tl.float32)
+        soff = b[:, None] * s_b + h[:, None] * s_h + l[:, None] * s_l
+        x = tl.load(x_ptr + soff + cols[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+        xp = tl.load(x_ptr + soff + part[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
+        toff = (b[:, None] * L + l[:, None]) * D_
+        c = tl.load(c_ptr + toff + cols[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
         if MODE == 0:
-            s = tl.load(s_ptr + tbase + cols).to(tl.float32)
+            s = tl.load(s_ptr + toff + cols[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
         else:
             # dx[i] = dy[i]*cos[i] + dy[p(i)]*sin[p(i)]
-            s = tl.load(s_ptr + tbase + part).to(tl.float32)
+            s = tl.load(s_ptr + toff + part[None, :], mask=rm[:, None], other=0.0).to(tl.float32)
         # round each product to the storage dtype before the add, matching
         # the separate bf16 kernels of the eager chain (no FMA contraction)
         m1 = (x * c).to(y_ptr.dtype.element_ty).to(tl.float32)
         m2 = (xp * s).to(y_ptr.dtype.element_ty).to(tl.float32)
-        tl.store(y_ptr + base + cols, (m1 + m2).to(y_ptr.dtype.element_ty))
+        tl.store(y_ptr + rows[:, None] * D_ + cols[None, :],
+                 (m1 + m2).to(y_ptr.dtype.element_ty), mask=rm[:, None])
 
     def _launch(x4, cos, sin, mode):
         b, h, l, d = x4.shape
-        x = x4.contiguous().view(-1)
-        cs = cos.contiguous().view(-1)
-        ss = sin.contiguous().view(-1)
-        y = torch.empty_like(x)
-        _rope_kernel[(b * h * l,)](
-            x, y, cs, ss, b * h * l, l, h * l,
-            D_=d, TH=T_HALF, MODE=mode, num_warps=4, enable_fp_fusion=False,
+        if x4.stride(3) != 1:
+            x4 = x4.contiguous()
+        cs = cos.contiguous()
+        ss = sin.contiguous()
+        y = torch.empty((b, h, l, d), device=x4.device, dtype=x4.dtype)
+        n_rows = b * h * l
+        _rope_kernel[(triton.cdiv(n_rows, 8),)](
+            x4, y, cs, ss,
+            x4.stride(0), x4.stride(1), x4.stride(2),
+            n_rows, l, h * l,
+            ROWS=8, D_=d, TH=T_HALF, MODE=mode,
+            num_warps=4, enable_fp_fusion=False,
         )
-        return y.view(x4.shape)
+        return y
 
     class _RopeApply(torch.autograd.Function):
         @staticmethod

@@ -99,11 +99,16 @@ _kit = TrainerKit(
                  "epilogue kernel; false keeps the elementwise kernel the "
                  "model class ships",
         ),
-        "fuses": Param(
-            "enum", default="on", choices=("on", "off"),
-            desc="fused step kernels: SENSENOVA_ROPE_FUSE (Triton rope) and "
-                 "LIGER_FUSIONS (swiglu); off runs the eager elementwise "
-                 "chains for A/B controls",
+        "rope": Param(
+            "bool", default=False,
+            desc="SENSENOVA_ROPE_FUSE: fused Triton rope (bitwise vs the "
+                 "eager chain); off runs the eager mul/gather/add (the "
+                 "measured-best state at bs1 on the 5090)",
+        ),
+        "swiglu": Param(
+            "bool", default=False,
+            desc="SENSENOVA_SWIGLU: liger fused swiglu in the MLP; off "
+                 "runs the eager silu*mul (the measured-best state at bs1)",
         ),
     },
     switches={
@@ -118,11 +123,12 @@ _kit = TrainerKit(
     extra_flags=lambda params: [
         *(["i8bwd"] if params.get("int8_bwd") else []),
         *(["epidot"] if params.get("int8_epi_dot") else []),
-        *(["nofuses"] if params.get("fuses") == "off" else []),
+        *(["rope"] if params.get("rope") else []),
+        *(["swiglu"] if params.get("swiglu") else []),
     ],
     build_env=lambda params, paths: {
-        "SENSENOVA_ROPE_FUSE": "0" if params.get("fuses") == "off" else "1",
-        "LIGER_FUSIONS": "0" if params.get("fuses") == "off" else "1",
+        "SENSENOVA_ROPE_FUSE": "1" if params.get("rope") else "0",
+        "SENSENOVA_SWIGLU": "1" if params.get("swiglu") else "0",
     },
     parse=lambda paths, params: (
         # a steps:0 job runs no training steps and never opens a loss db

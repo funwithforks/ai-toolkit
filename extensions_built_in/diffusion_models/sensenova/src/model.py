@@ -19,6 +19,7 @@ Text tokens sit at h = w = 0 (identity rotation there).
 """
 
 import math
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -32,6 +33,11 @@ from toolkit.util.liger_fusions import LIGER_OK as _LIGER_OK
 from toolkit.util.liger_fusions import liger_swiglu as _liger_swiglu
 
 from .rope_fusion import fused_apply_rope
+
+# fused swiglu opt-in; measured neutral-to-slightly-negative at bs1 on the
+# 5090 (eager silu*mul dispatches overlap better than the single launch
+# saves), so it ships off and SENSENOVA_SWIGLU=1 is the A/B switch
+_SWIGLU_OK = _LIGER_OK and os.environ.get("SENSENOVA_SWIGLU", "0") == "1"
 
 PAD_ID = 151643
 
@@ -223,7 +229,7 @@ class MLP(nn.Module):
     def forward(self, x):
         g = self.gate_proj(x)
         u = self.up_proj(x)
-        if _LIGER_OK and _liger_swiglu is not None and g.is_cuda:
+        if _SWIGLU_OK and _liger_swiglu is not None and g.is_cuda:
             h = _liger_swiglu(g, u)
         else:
             h = F.silu(g) * u
