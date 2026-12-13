@@ -1188,11 +1188,30 @@ class BaseModel:
     def prepare_step_embeds(self, prompt_embeds, dtype, batch=None, device=None):
         # trainer handoff for disk-cached conditioning on a training step.
         # The default moves the batch's CPU tensors to the train device every
-        # step; a model whose cached conditioning is large and immutable may
-        # serve GPU-resident tensors instead and reuse them across steps.
-        # Returned tensors must be treated read-only by the step. The device
-        # move allocates fresh storage, so no clone is needed first.
+        # step (the device move allocates fresh storage, so no clone is
+        # needed); a model whose cached conditioning is large and immutable
+        # may serve GPU-resident tensors instead. Returned tensors must be
+        # treated read-only by the step. The keyed-container form walks the
+        # store once; container-level detach()+to() would rebuild it twice.
         device = device if device is not None else self.device_torch
+        if (
+            hasattr(prompt_embeds, "keys")
+            and hasattr(prompt_embeds, "frozen_dtype_keys")
+            and hasattr(prompt_embeds, "__setitem__")
+        ):
+            moved = type(prompt_embeds)()
+            frozen = set(prompt_embeds.frozen_dtype_keys)
+            moved.frozen_dtype_keys = list(prompt_embeds.frozen_dtype_keys)
+            for k in prompt_embeds.keys():  # noqa: SIM118  # no __iter__ on the container
+                tensors = prompt_embeds[k]
+                if k in frozen:
+                    moved[k] = [t.detach().to(device, non_blocking=True)
+                                for t in tensors]
+                else:
+                    moved[k] = [t.detach().to(device, dtype=dtype,
+                                              non_blocking=True)
+                                for t in tensors]
+            return moved
         return prompt_embeds.detach().to(device, dtype=dtype, non_blocking=True)
 
     def predict_noise(
