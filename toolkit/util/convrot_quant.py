@@ -224,6 +224,38 @@ def _fused_rotate_quant(x2d: torch.Tensor, rot_size: int, qmax: int):
     return q, s
 
 
+# sibling-share for the fused path, mirroring _rot_share/_actq_share: q/k/v/
+# gate/up quantize the identical activation, so one butterfly launch per
+# unique (tensor, version) serves the group. Each cache entry owns its q/s
+# buffers (the _fused_rq_buffers pool is keyed by shape and would alias
+# same-shape activations across layers), and the weakref+version guard means
+# a recycled data_ptr or in-place mutation can never return stale rows.
+_fused_share: dict = {}
+
+
+def _fused_rq_shared(x2d: torch.Tensor, rot: int, qmax: int):
+    if not x2d.is_cuda or torch.compiler.is_compiling():
+        return _fused_rotate_quant(x2d, rot, qmax)
+    key = (x2d.data_ptr(), x2d._version, tuple(x2d.shape), rot, qmax)
+    ent = _fused_share.get(key)
+    if ent is not None and ent[0]() is x2d and ent[1] == x2d._version:
+        return ent[2], ent[3]
+    ext = _get_fused_rq_ext()
+    if ext is None or ext is False:
+        return None
+    M, K = x2d.shape
+    if K * 4 + 1024 > 49152:  # same shared-memory budget as the plain path
+        return None
+    Mpad = (M + 31) // 32 * 32
+    q = torch.zeros(Mpad, K, device=x2d.device, dtype=torch.int8)
+    s = torch.ones(Mpad, device=x2d.device, dtype=torch.float32)
+    ext.rot_fht_quant(x2d, q, s, qmax)
+    if len(_fused_share) > 6:
+        _fused_share.pop(next(iter(_fused_share)))
+    _fused_share[key] = (weakref.ref(x2d), x2d._version, q, s)
+    return q, s
+
+
 def to_blocked(m: torch.Tensor) -> torch.Tensor:
     """Rearrange an (R, C) scale matrix into the swizzled layout torch._scaled_mm
     expects for block-scaled fp4 (cublas 128x4-tile layout)."""
@@ -1660,9 +1692,15 @@ def _int8_linear_ste_op(
     cutlass_bwd: str = "off",
     lora2_r: Optional[torch.Tensor] = None,
     lora2_u: Optional[torch.Tensor] = None,
+    aq: Optional[torch.Tensor] = None,
+    a_scales: Optional[torch.Tensor] = None,
+    rot_size: int = 1,
 ) -> torch.Tensor:
     m = x2d.shape[0]
-    aq, a_s = _int8_act_quant_padded(x2d, act_qmax)
+    if aq is None:
+        aq, a_s = _int8_act_quant_padded(x2d, act_qmax)
+    else:
+        a_s = a_scales
     if cutlass_gemm:
         if lora2_r is not None:
             raise RuntimeError(
@@ -1711,6 +1749,9 @@ def _int8_linear_ste_fake(
     cutlass_bwd="off",
     lora2_r=None,
     lora2_u=None,
+    aq=None,
+    a_scales=None,
+    rot_size=1,
 ):
     return torch.empty(
         x2d.shape[0], qdata.shape[0], device=x2d.device, dtype=getattr(torch, out_dtype)
@@ -1733,10 +1774,16 @@ def _int8_linear_ste_setup(ctx, inputs, output):
         _cutlass_bwd,
         lora2_r,
         lora2_u,
+        aq,
+        a_scales,
+        rot_size,
     ) = inputs
     ctx.bwd_mode = str(bwd_mode)
     ctx.act_qmax = int(act_qmax)
     ctx.cutlass_bwd = str(_cutlass_bwd)
+    # when act-quant rode the fused rotate+quant kernel, x2d entered the op
+    # unrotated and backward's dx must cross the rotation back (self-inverse)
+    ctx.fused_rot = int(rot_size) if aq is not None else 0
     ctx.save_for_backward(qdata, w_scales_u8, lora_r, lora_u, lora2_r, lora2_u)
 
 
@@ -1808,6 +1855,10 @@ def _int8_linear_ste_backward(ctx, grad):
             d_u2 = None
             if lora2_u is not None:
                 d_u2 = grad.to(lora2_r.dtype).t() @ lora2_r
+            if ctx.fused_rot > 1:
+                # forward act-quant rode the fused kernel: dx is in the
+                # rotated domain, the rotation is self-inverse
+                dx = rotate(dx, ctx.fused_rot)
             return (
                 dx,
                 None,
@@ -1823,6 +1874,9 @@ def _int8_linear_ste_backward(ctx, grad):
                 None,
                 d_r2,
                 d_u2,
+                None,
+                None,
+                None,
             )
         global _int8_bwd_warned
         if not big and mode != "int8_force":
@@ -1859,8 +1913,11 @@ def _int8_linear_ste_backward(ctx, grad):
     d_u2 = grad.to(lora2_r.dtype).t() @ lora2_r if lora2_u is not None else None
     w_scales = w_scales_u8.view(torch.float32).to(grad.dtype)
     w = qdata.to(grad.dtype) * w_scales.unsqueeze(1)
+    dx = grad @ w
+    if getattr(ctx, "fused_rot", 0) > 1:
+        dx = rotate(dx, ctx.fused_rot)
     return (
-        grad @ w,
+        dx,
         None,
         None,
         None,
@@ -1874,6 +1931,9 @@ def _int8_linear_ste_backward(ctx, grad):
         None,
         d_r2,
         d_u2,
+        None,
+        None,
+        None,
     )
 
 
@@ -2259,6 +2319,9 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
         out_dtype: str,
         cr8_lora: tuple | None = None,
         cr8_lora2: tuple | None = None,
+        aq: torch.Tensor | None = None,
+        a_scales: torch.Tensor | None = None,
+        rot_size: int = 1,
     ) -> torch.Tensor:
         """Hardware STE linear for the training path. For int8 the saved qdata is
         the resident buffer itself, so autograd holds only a free reference."""
@@ -2303,6 +2366,9 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
             str(getattr(module, "cr8_cutlass_bwd", "off")),
             cr8_lora2[0] if cr8_lora2 is not None else None,
             cr8_lora2[1] if cr8_lora2 is not None else None,
+            aq,
+            a_scales,
+            int(rot_size),
         )
 
     def fake_quant_rotated_weight(self, module, w_rot: torch.Tensor) -> torch.Tensor:
@@ -2376,13 +2442,48 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
                 # cublas matmul: an in-kernel tl.dot rotation was tried and measured
                 # SLOWER on every shape (small-tile dots at low tensor-core
                 # utilization, computed twice for the amax and quant passes, cost
-                # more than the activation round-trips they saved)
+                # more than the activation round-trips they saved).
+                # cr8_rot_share (module opt-in) routes through _rotate_shared so
+                # sibling linears collapse to one rotate + one act-quant per
+                # pass; it merges the siblings' backward contributions before the
+                # rotate matmul backward, a bf16 ulp-level change from the
+                # per-sibling graph, so models keep their shipped identity
+                # until measured.
+                # cr8_fused_rq (module opt-in) replaces the rotate + act-quant
+                # chain with one fused CUDA launch per unique activation
+                # (shared-memory butterfly + amax + int8); the codes differ
+                # from the chain at the ulp level, so it is per-model by
+                # measurement.
+                aq = a_s = None
+                x2d = None
+                if (
+                    getattr(module, "cr8_fused_rq", False)
+                    and rot == 256
+                    and x.dtype == torch.bfloat16
+                ):
+                    ext = _get_fused_rq_ext()
+                    if ext is not None and ext is not False:
+                        xr = x.reshape(-1, in_f)
+                        if not xr.is_contiguous():
+                            xr = xr.contiguous()
+                        rq = _fused_rq_shared(xr, rot, self.act_qmax)
+                        if rq is not None:
+                            aq, a_s = rq
+                            x2d = xr
+                if x2d is None:
+                    if getattr(module, "cr8_rot_share", False):
+                        x2d = _rotate_shared(x, rot, in_f)
+                    else:
+                        x2d = rotate(x, rot).reshape(-1, in_f)
                 out = self._linear_ste(
                     module,
-                    rotate(x, rot).reshape(-1, in_f),
+                    x2d,
                     str(x.dtype).split(".")[-1],
                     cr8_lora=cr8_lora,
                     cr8_lora2=cr8_lora2,
+                    aq=aq,
+                    a_scales=a_s,
+                    rot_size=rot if aq is not None else 1,
                 )
                 return out.reshape(*x.shape[:-1], out_f)
             if cr8_lora is not None or cr8_lora2 is not None:

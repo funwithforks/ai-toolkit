@@ -99,6 +99,18 @@ _kit = TrainerKit(
                  "epilogue kernel; false keeps the elementwise kernel the "
                  "model class ships",
         ),
+        "rot_share": Param(
+            "bool", default=False,
+            desc="model_kwargs rot_share: _rotate_shared collapses sibling "
+                 "linears' rotate + act-quant to one launch per activation "
+                 "(bitwise-identical)",
+        ),
+        "int8_fused_rotate": Param(
+            "bool", default=False,
+            desc="model_kwargs int8_fused_rotate: fused CUDA rotate+quant "
+                 "butterfly replaces the gemm chain in the training "
+                 "forward; quantization rounding shifts ~1e-2",
+        ),
         "rope": Param(
             "bool", default=False,
             desc="SENSENOVA_ROPE_FUSE: fused Triton rope (bitwise vs the "
@@ -119,12 +131,16 @@ _kit = TrainerKit(
         "sample_shift": "config.process[0].sample.shift",
         "int8_bwd": _MK + ".int8_bwd",
         "int8_epi_dot": _MK + ".int8_epi_dot",
+        "rot_share": _MK + ".rot_share",
+        "int8_fused_rotate": _MK + ".int8_fused_rotate",
     },
     extra_flags=lambda params: [
         *(["i8bwd"] if params.get("int8_bwd") else []),
         *(["epidot"] if params.get("int8_epi_dot") else []),
         *(["rope"] if params.get("rope") else []),
         *(["swiglu"] if params.get("swiglu") else []),
+        *(["rotsh"] if params.get("rot_share") else []),
+        *(["frq"] if params.get("int8_fused_rotate") else []),
     ],
     build_env=lambda params, paths: {
         "SENSENOVA_ROPE_FUSE": "1" if params.get("rope") else "0",
@@ -158,6 +174,10 @@ _kit = TrainerKit(
         # prepare_step_embeds): fires once per cached batch; its count is
         # the cache-miss tally
         "sn_embeds_cached": "SenseNova step embeds moved to GPU",
+        # STE-path opt-in prints (toolkit/util/convrot_quant.py training
+        # branch via sensenova.py _load_transformer)
+        "sn_rot_share": "sibling-rotation sharing",
+        "sn_fused_rq": "training act-quant via the fused rotate",
         # fused-kernel engagement banners (src/rope_fusion.py; the liger
         # swiglu has no banner -- its presence is graded by step time and
         # the nofuses control arm)

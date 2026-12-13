@@ -186,6 +186,40 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
                     f"{n} quantized linears (set model_kwargs "
                     f"int8_epi_dot=false for the elementwise kernel)"
                 )
+        if self.model_config.model_kwargs.get("rot_share", False):
+            n = 0
+            for m in transformer.modules():
+                if getattr(m, "cr8_qdata", None) is not None:
+                    m.cr8_rot_share = True
+                    n += 1
+            if n:
+                self.print_and_status_update(
+                    f"  - sibling-rotation sharing (_rotate_shared) enabled on "
+                    f"{n} quantized linears (one rotate + one act-quant per "
+                    f"activation group per pass)"
+                )
+        if self.model_config.model_kwargs.get("int8_fused_rotate", False):
+            from toolkit.util.convrot_quant import _get_fused_rq_ext
+
+            ext = _get_fused_rq_ext()
+            if ext is not None and ext is not False:
+                n = 0
+                for m in transformer.modules():
+                    if getattr(m, "cr8_qdata", None) is not None:
+                        m.cr8_fused_rq = True
+                        n += 1
+                if n:
+                    self.print_and_status_update(
+                        f"  - training act-quant via the fused rotate+quant "
+                        f"kernel on {n} quantized linears (rows wider than "
+                        f"the shared-memory budget run the gemm chain "
+                        f"instead)"
+                    )
+            else:
+                self.print_and_status_update(
+                    "  - int8_fused_rotate requested but the extension is "
+                    "unavailable; staying on the gemm rotate + act-quant chain"
+                )
         transformer.eval()
         transformer.requires_grad_(False)
         flush()
