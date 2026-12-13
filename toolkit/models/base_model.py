@@ -1190,9 +1190,10 @@ class BaseModel:
         # The default moves the batch's CPU tensors to the train device every
         # step; a model whose cached conditioning is large and immutable may
         # serve GPU-resident tensors instead and reuse them across steps.
-        # Returned tensors must be treated read-only by the step.
+        # Returned tensors must be treated read-only by the step. The device
+        # move allocates fresh storage, so no clone is needed first.
         device = device if device is not None else self.device_torch
-        return prompt_embeds.clone().detach().to(device, dtype=dtype)
+        return prompt_embeds.detach().to(device, dtype=dtype, non_blocking=True)
 
     def predict_noise(
             self,

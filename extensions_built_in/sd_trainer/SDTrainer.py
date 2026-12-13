@@ -2218,6 +2218,7 @@ class SDTrainer(BaseSDTrainProcess):
                 with self.timer('encode_prompt'):
                     unconditional_embeds = None
                     prompt_kwargs = {}
+                    embeds_prepared = False
                     if self.sd.encode_control_in_text_embeddings and batch.control_tensor is not None:
                         prompt_kwargs['control_images'] = batch.control_tensor.to(self.sd.device_torch, dtype=self.sd.torch_dtype)
                         prompt_kwargs['target_size'] = self.get_batch_target_size(batch)
@@ -2230,6 +2231,7 @@ class SDTrainer(BaseSDTrainProcess):
                                     batch.prompt_embeds, dtype, batch=batch,
                                     device=self.device_torch,
                                 )
+                                embeds_prepared = True
                             else:
                                 # dropout / caption-less step: ALWAYS the
                                 # blank embed. The trigger word identifies
@@ -2724,10 +2726,18 @@ class SDTrainer(BaseSDTrainProcess):
                     )
                 else:
                     with self.timer('predict_unet'):
+                        # prepare_step_embeds already placed the cached
+                        # container on the train device with the step dtype;
+                        # re-walking every tensor with .to() just rebuilds
+                        # the container (hundreds of no-op dispatches/step)
+                        if not embeds_prepared:
+                            conditional_embeds = conditional_embeds.to(
+                                self.device_torch, dtype=dtype
+                            )
                         noise_pred = self.predict_noise(
                             noisy_latents=noisy_latents.to(self.device_torch, dtype=dtype),
                             timesteps=timesteps,
-                            conditional_embeds=conditional_embeds.to(self.device_torch, dtype=dtype),
+                            conditional_embeds=conditional_embeds,
                             unconditional_embeds=unconditional_embeds,
                             batch=batch,
                             is_primary_pred=True,
