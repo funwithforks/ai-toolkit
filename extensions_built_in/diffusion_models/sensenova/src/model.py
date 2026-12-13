@@ -28,6 +28,10 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from toolkit.models.v2._mixin import OstrisModelMixin
+from toolkit.util.liger_fusions import LIGER_OK as _LIGER_OK
+from toolkit.util.liger_fusions import liger_swiglu as _liger_swiglu
+
+from .rope_fusion import fused_apply_rope
 
 PAD_ID = 151643
 
@@ -98,9 +102,17 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
+        self._w: torch.Tensor | None = None
+        self._wkey = None
 
     def forward(self, x):
-        return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps)
+        # the cast result is cached by weight identity and dtype (the
+        # weights are frozen in training, so this is one dispatch per change)
+        key = (self.weight.data_ptr(), x.dtype)
+        if self._wkey != key:
+            self._w = self.weight.to(x.dtype)
+            self._wkey = key
+        return F.rms_norm(x, (x.shape[-1],), self._w, self.eps)
 
 
 def _rope_cos_sin(positions: torch.Tensor, dim: int, theta: float):
@@ -184,7 +196,8 @@ class Attention(nn.Module):
             weight = torch.stack((norm_t.weight, norm_hw.weight)).to(y.dtype)
             self._qk_w[wkey] = weight
         y = (y * weight).view(b, n, heads, 2 * half).transpose(1, 2)
-        return _apply_rope(y, rope)
+        fused = fused_apply_rope(y, rope)
+        return fused if fused is not None else _apply_rope(y, rope)
 
     def project(self, x, rope):
         """-> q (B, H, L, D), k / v (B, KV, L, D)."""
@@ -208,7 +221,12 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(p.intermediate_size, p.hidden_size, bias=False)
 
     def forward(self, x):
-        h = F.silu(self.gate_proj(x)) * self.up_proj(x)
+        g = self.gate_proj(x)
+        u = self.up_proj(x)
+        if _LIGER_OK and _liger_swiglu is not None and g.is_cuda:
+            h = _liger_swiglu(g, u)
+        else:
+            h = F.silu(g) * u
         w = self.down_proj
         q = getattr(w, "ostris_quantizer", None)
         if q is not None and getattr(w, "aitk_fpm_matrix_mult", False):

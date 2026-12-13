@@ -99,6 +99,12 @@ _kit = TrainerKit(
                  "epilogue kernel; false keeps the elementwise kernel the "
                  "model class ships",
         ),
+        "fuses": Param(
+            "enum", default="on", choices=("on", "off"),
+            desc="fused step kernels: SENSENOVA_ROPE_FUSE (Triton rope) and "
+                 "LIGER_FUSIONS (swiglu); off runs the eager elementwise "
+                 "chains for A/B controls",
+        ),
     },
     switches={
         "shift": _MK + ".shift",
@@ -112,7 +118,12 @@ _kit = TrainerKit(
     extra_flags=lambda params: [
         *(["i8bwd"] if params.get("int8_bwd") else []),
         *(["epidot"] if params.get("int8_epi_dot") else []),
+        *(["nofuses"] if params.get("fuses") == "off" else []),
     ],
+    build_env=lambda params, paths: {
+        "SENSENOVA_ROPE_FUSE": "0" if params.get("fuses") == "off" else "1",
+        "LIGER_FUSIONS": "0" if params.get("fuses") == "off" else "1",
+    },
     parse=lambda paths, params: (
         # a steps:0 job runs no training steps and never opens a loss db
         {k: None for k in METRICS}
@@ -141,6 +152,10 @@ _kit = TrainerKit(
         # prepare_step_embeds): fires once per cached batch; its count is
         # the cache-miss tally
         "sn_embeds_cached": "SenseNova step embeds moved to GPU",
+        # fused-kernel engagement banners (src/rope_fusion.py; the liger
+        # swiglu has no banner -- its presence is graded by step time and
+        # the nofuses control arm)
+        "sn_rope_fused": "fused rope ACTIVE",
     },
 )
 
