@@ -100,10 +100,11 @@ _kit = TrainerKit(
                  "model class ships",
         ),
         "rot_share": Param(
-            "bool", default=False,
+            "bool", default=True,
             desc="model_kwargs rot_share: _rotate_shared collapses sibling "
                  "linears' rotate + act-quant to one launch per activation "
-                 "(bitwise-identical)",
+                 "(bitwise-identical); the shipped default, pass false to "
+                 "isolate the per-sibling chain",
         ),
         "int8_fused_rotate": Param(
             "bool", default=False,

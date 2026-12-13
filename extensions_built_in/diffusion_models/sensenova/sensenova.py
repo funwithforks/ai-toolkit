@@ -186,7 +186,7 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
                     f"{n} quantized linears (set model_kwargs "
                     f"int8_epi_dot=false for the elementwise kernel)"
                 )
-        if self.model_config.model_kwargs.get("rot_share", False):
+        if self.model_config.model_kwargs.get("rot_share", True):
             n = 0
             for m in transformer.modules():
                 if getattr(m, "cr8_qdata", None) is not None:
