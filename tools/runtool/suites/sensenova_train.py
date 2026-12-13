@@ -171,17 +171,12 @@ _kit = TrainerKit(
         "sn_noise_scale": "SenseNova add_noise:",
         "sn_scale_loss": "SenseNova scale_loss:",
         "sn_sampler": "SenseNova sampler:",
-        # step-embeds GPU cache build print (sensenova.py
-        # prepare_step_embeds): fires once per cached batch; its count is
-        # the cache-miss tally
-        "sn_embeds_cached": "SenseNova step embeds moved to GPU",
         # STE-path opt-in prints (toolkit/util/convrot_quant.py training
         # branch via sensenova.py _load_transformer)
         "sn_rot_share": "sibling-rotation sharing",
         "sn_fused_rq": "training act-quant via the fused rotate",
-        # fused-kernel engagement banners (src/rope_fusion.py; the liger
-        # swiglu has no banner -- its presence is graded by step time and
-        # the nofuses control arm)
+        # fused-kernel engagement banner (src/rope_fusion.py); the
+        # step-embeds cache and swiglu are silent mechanisms
         "sn_rope_fused": "fused rope ACTIVE",
     },
 )

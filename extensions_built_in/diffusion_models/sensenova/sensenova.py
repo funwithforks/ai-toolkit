@@ -54,10 +54,11 @@ DEFAULT_SHIFT = 3.0
 DEFAULT_LOSS_T_EPS = 0.05
 DEFAULT_SAMPLE_T_EPS = 0.02
 NUM_TRAIN_TIMESTEPS = 1000
-# VRAM budget for the step-embeds GPU cache (model_kwargs embeds_cache_mb
-# overrides). The whole point is to hold every distinct batch's conditioning
-# resident; smaller budgets evict and rebuild (one disk read + H2D per miss).
-DEFAULT_EMBEDS_CACHE_MB = 4096
+# VRAM budget (MB) for the step-embeds GPU cache; 0 = disabled. Neutral on
+# step time at bs1 (paired 300-step arms), so it stays off until a batch
+# size where the per-step conditioning move shows on the critical path;
+# model_kwargs embeds_cache_mb > 0 enables it
+DEFAULT_EMBEDS_CACHE_MB = 0
 
 
 class SenseNovaModel(PhasedLoadMixin, BaseModel):
@@ -431,6 +432,8 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
         # copies back on later steps (read-only). The built prefix rides the
         # entry, so a warm step does no H2D, no lengths sync and no rebuild.
         device = device if device is not None else self.device_torch
+        if self._embeds_cache_budget <= 0:
+            return prompt_embeds.clone().detach().to(device, dtype=dtype)
         key = self._embeds_entry_key(batch)
         if key is not None:
             entry = self._embeds_cache.get(key)
@@ -446,11 +449,6 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
             )
             self._embeds_cache[key] = {"embeds": moved, "bytes": nbytes}
             self._embeds_cache_bytes += nbytes
-            self.print_and_status_update(
-                f"SenseNova step embeds moved to GPU: {nbytes / 1e6:.0f} MB "
-                f"({len(self._embeds_cache)} entries, "
-                f"{self._embeds_cache_bytes / 1e6:.0f} MB cached)"
-            )
             while (
                 self._embeds_cache_bytes > self._embeds_cache_budget
                 and len(self._embeds_cache) > 1
@@ -547,8 +545,11 @@ class SenseNovaModel(PhasedLoadMixin, BaseModel):
                 "never loads during phase 3."
             )
         transformer = unwrap_model(self.model)
-        key = self._embeds_entry_key(batch)
-        entry = self._embeds_cache.get(key) if key is not None else None
+        if self._embeds_cache_budget > 0:
+            key = self._embeds_entry_key(batch)
+            entry = self._embeds_cache.get(key) if key is not None else None
+        else:
+            entry = None
         prefix = self._cached_prefix(text_embeddings, batch_size, entry=entry)
         t = 1.0 - timestep.to(self.device_torch, torch.float32).reshape(-1) / 1000.0
         if t.shape[0] != batch_size:
