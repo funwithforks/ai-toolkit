@@ -208,7 +208,11 @@ def _fused_rotate_quant(x2d: torch.Tensor, rot_size: int, qmax: int):
     gemm chain — measured at K=16384: 1.494 ms fused vs 1.422 chain)."""
     ext = _get_fused_rq_ext()
     M, K = x2d.shape
-    if K * 4 + 1024 > 49152:  # K·4 row + reduction scratch over 48KB
+    # K·4 row + reduction scratch; sm_120 allows 99 KB dynamic shared per
+    # block (the launcher opts in), so K up to 12288 fits. Beyond that, and
+    # at very wide rows, the CTA-per-row design loses the chain race
+    # (measured: K=16384 1.494 vs 1.422 ms; K=12288 M=4096 0.94x)
+    if K * 4 + 1024 > 56 * 1024 or (K >= 8192 and M > 3072):
         return None
     Mpad = (M + 31) // 32 * 32
     device = x2d.device
@@ -244,7 +248,7 @@ def _fused_rq_shared(x2d: torch.Tensor, rot: int, qmax: int):
     if ext is None or ext is False:
         return None
     M, K = x2d.shape
-    if K * 4 + 1024 > 49152:  # same shared-memory budget as the plain path
+    if K * 4 + 1024 > 56 * 1024 or (K >= 8192 and M > 3072):  # as the plain path
         return None
     Mpad = (M + 31) // 32 * 32
     q = torch.zeros(Mpad, K, device=x2d.device, dtype=torch.int8)
