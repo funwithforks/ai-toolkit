@@ -2124,6 +2124,54 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     gateUrl: "https://huggingface.co/ideogram-ai/ideogram-4-fp8",
   },
   {
+    name: "ideogram4.6",
+    label: "Ideogram 4.6",
+    group: "experimental",
+    defaults: {
+      "config.name": ["idgm46__lorav1", "my_first_lora_v1"],
+      "config.process[0].model.name_or_path": [
+        "ideogram-ai/Ideogram-4.6-dev-Comfy",
+        defaultNameOrPath,
+      ],
+      "config.process[0].model.quantize": [true, false],
+      "config.process[0].model.qtype": ["convrot8", "qfloat8"],
+      "config.process[0].model.quantize_te": [true, false],
+      "config.process[0].model.qtype_te": ["convrot8", "qfloat8"],
+      // training adapter: live on the DiT while training, off while sampling
+      "config.process[0].model.assistant_lora_path": [
+        "ostris/ideogram_4_training_adapter/ideogram46_training_adapter_v1.safetensors",
+        undefined,
+      ],
+      "config.process[0].train.timestep_type": ["linear", "sigmoid"],
+      "config.process[0].train.optimizer": ["automagic2", "adamw8bit"],
+      "config.process[0].train.lr": [0.0001, 0.0001],
+      "config.process[0].train.cache_text_embeddings": [true, false],
+      "config.process[0].network.conv": [undefined, 16],
+      "config.process[0].network.conv_alpha": [undefined, 16],
+      "config.process[0].model.low_vram": [false, false],
+      "config.process[0].sample": [
+        defaultIdeogramSamplesConfig,
+        defaultSampleConfig,
+      ],
+      // CFG-free 12-step distill
+      "config.process[0].sample.guidance_scale": [1.0, 4.0],
+      "config.process[0].sample.sample_steps": [12, 25],
+    },
+    disableSections: ["network.conv"],
+    // one model: it edits when the dataset has control paths, and is plain
+    // text to image when it does not
+    additionalSections: [
+      "datasets.multi_control_paths",
+      "sample.multi_ctrl_imgs",
+      "model.low_vram",
+      "model.layer_offloading",
+      "ideogram_4_prompt",
+      "model.assistant_lora_path",
+    ],
+    hasMultiLinePrompts: true,
+    gateUrl: "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy",
+  },
+  {
     name: "prx_pixel",
     label: "PRXPixel (pixel space)",
     group: "image",
