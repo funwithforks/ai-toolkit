@@ -65,6 +65,11 @@ _kit = TrainerKit(
                  "no-grad sampling forwards above the measured token gate; "
                  "training steps keep the varlen rail either way",
         ),
+        "sol3_fp8": Param(
+            "bool", default=False,
+            desc="model_kwargs.sol3_fp8: quantize the sol3 walk keys/values "
+                 "to fp8e4nv (per-channel); the dense prefix pass stays bf16",
+        ),
     },
     switches={
         "quantize": _M + ".quantize",
@@ -73,6 +78,7 @@ _kit = TrainerKit(
         "int8_epi_dot": _M + ".model_kwargs.int8_epi_dot",
         "varlen_attn": _M + ".model_kwargs.attention_backend",
         "sol3_attn": _M + ".model_kwargs.sol3_attn",
+        "sol3_fp8": _M + ".model_kwargs.sol3_fp8",
     },
     extra_flags=lambda params: [
         *([] if params.get("quantize", True) else ["nofp8"]),
@@ -83,6 +89,7 @@ _kit = TrainerKit(
         *(["varlen"] if params.get("varlen_attn", "native") == "varlen"
           else []),
         *(["sol3"] if params.get("sol3_attn", False) else []),
+        *(["sol3fp8"] if params.get("sol3_fp8", False) else []),
     ],
     extra_markers={
         # model-owned phase-2 projection: loaded with a reason, freed at

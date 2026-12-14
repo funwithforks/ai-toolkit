@@ -233,6 +233,7 @@ class Ideogram4Attention(nn.Module):
         flash_meta: tuple[torch.Tensor, int, torch.Tensor, torch.Tensor] | None = None,
         use_sol3: bool = False,
         sol3_prefix: int | None = None,
+        sol3_fp8: bool = False,
     ) -> torch.Tensor:
         batch_size, seq_len, _ = x.shape
 
@@ -283,6 +284,7 @@ class Ideogram4Attention(nn.Module):
                 prefix_tokens=sol3_prefix,
                 gamma=0.0,
                 launch=SOL3_LAUNCH,
+                fp8=sol3_fp8,
             )
             out = out.transpose(1, 2).reshape(batch_size, seq_len, self.hidden_size)
             return self.o(out)
@@ -359,6 +361,7 @@ class Ideogram4TransformerBlock(nn.Module):
         flash_meta: tuple[torch.Tensor, int, torch.Tensor, torch.Tensor] | None = None,
         use_sol3: bool = False,
         sol3_prefix: int | None = None,
+        sol3_fp8: bool = False,
     ) -> torch.Tensor:
         mod = self.adaln_modulation(adaln_input)
         scale_msa, gate_msa, scale_mlp, gate_mlp = mod.chunk(4, dim=-1)
@@ -375,6 +378,7 @@ class Ideogram4TransformerBlock(nn.Module):
             flash_meta=flash_meta,
             use_sol3=use_sol3,
             sol3_prefix=sol3_prefix,
+            sol3_fp8=sol3_fp8,
         )
         x = x + gate_msa * self.attention_norm2(attn_out)
         x = x + gate_mlp * self.ffn_norm2(
@@ -525,6 +529,9 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         self.attention_backend = "native"
         # sampling overlay, set by the holder from model_kwargs sol3_attn
         self.sol3_sampling = False
+        # walk keys/values in fp8e4nv under the overlay (holder sets from
+        # model_kwargs sol3_fp8); the dense prefix pass stays bf16
+        self.sol3_fp8 = False
 
         head_dim = config.emb_dim // config.num_heads
 
@@ -632,6 +639,7 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         ref_latents: torch.Tensor | None = None,
         flash_meta: tuple | None = None,
         sol3_prefix: int | None = None,
+        sol3_fp8: bool | None = None,
     ) -> torch.Tensor:
         """Velocity prediction.
 
@@ -744,6 +752,7 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         # silently -- a silent fallback would corrupt both the timing and
         # the output comparison.
         use_sol3 = False
+        fp8_eff = False
         if self.sol3_sampling and not torch.is_grad_enabled():
             if batch_size != 1:
                 raise RuntimeError(
@@ -764,13 +773,15 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
                 )
             if seq_len >= SOL3_MIN_TOKENS:
                 use_sol3 = True
-                key = (seq_len, sol3_prefix)
+                fp8_eff = self.sol3_fp8 if sol3_fp8 is None else bool(sol3_fp8)
+                key = (seq_len, sol3_prefix, fp8_eff)
                 if key not in _SOL3_PRINTED:
                     _SOL3_PRINTED.add(key)
                     print(
                         f"[ideogram-sol3] sparse sampling active "
                         f"(T={seq_len}, prefix={sol3_prefix}, "
-                        f"launch={SOL3_LAUNCH}, gate={SOL3_MIN_TOKENS}; "
+                        f"launch={SOL3_LAUNCH}, walk_kv={'fp8' if fp8_eff else 'bf16'}, "
+                        f"gate={SOL3_MIN_TOKENS}; "
                         f"model_kwargs sol3_attn=false restores dense)"
                     )
 
@@ -796,6 +807,7 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
                     flash_meta,
                     use_sol3=use_sol3,
                     sol3_prefix=sol3_prefix,
+                    sol3_fp8=fp8_eff,
                 )
 
         out = self.final_layer(h, c=adaln_input)

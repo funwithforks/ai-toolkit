@@ -74,6 +74,11 @@ def _forward(q, k, v, *, model=None, counters=None, **options):
                     "launch=(block_k, warps) is an SM120 joint-walk policy; "
                     "the SM80 backend selects its own"
                 )
+            if options.get("fp8"):
+                raise ValueError(
+                    "fp8 walk keys/values are an SM120 policy; the SM80 "
+                    "backend has no fp8 arm"
+                )
             from .backends.sm80.attention import forward
 
             return forward(q, k, v, model=model or "wan", counters=counters, public_qkv=model is None, **options)
@@ -82,7 +87,8 @@ def _forward(q, k, v, *, model=None, counters=None, **options):
         return forward(q, k, v, counters=counters, **options)
 
 
-def sol3_attn(q, k, v, *, prefix_tokens=0, dense=None, gamma=None, launch=None):
+def sol3_attn(q, k, v, *, prefix_tokens=0, dense=None, gamma=None, launch=None,
+              fp8=False):
     """Compute forward-only, bidirectional attention on SM80 or SM120.
 
     Inputs are contiguous CUDA BF16 tensors of shape [1, T, H, D], D in
@@ -94,11 +100,13 @@ def sol3_attn(q, k, v, *, prefix_tokens=0, dense=None, gamma=None, launch=None):
     coefficient (the backend's cov_gamma config); None keeps the backend
     default. launch=(block_k, warps) is an integrating model's own kernel
     policy for the SM120 joint walk (the profile tuple is a starting
-    point, never a verdict for a different head geometry).
+    point, never a verdict for a different head geometry). fp8 quantizes
+    the walk's keys/values (per-channel fp8e4nv, SM120 only); the dense
+    prefix pass keeps full precision.
     """
     config = None if gamma is None else {"cov_gamma": float(gamma)}
     output, _route = _forward(q, k, v, prefix_tokens=prefix_tokens, dense=dense,
-                              config=config, launch=launch)
+                              config=config, launch=launch, fp8=fp8)
     return output
 
 

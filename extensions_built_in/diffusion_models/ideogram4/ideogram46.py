@@ -278,11 +278,19 @@ class Ideogram46Model(Ideogram4Model):
         # (probe_i46_sol3/bench_fwd.py: 1.97x at 4k, 3.3x+ at 16k+).
         if self.model_config.model_kwargs.get("sol3_attn", False):
             transformer.sol3_sampling = True
+            transformer.sol3_fp8 = bool(
+                self.model_config.model_kwargs.get("sol3_fp8", False)
+            )
             self.print_and_status_update(
                 "  - sol3 sparse sampling overlay enabled (no-grad forwards "
                 f"with T >= {SOL3_MIN_TOKENS}; every other context raises; "
                 "set model_kwargs sol3_attn=false for the dense varlen rail)"
             )
+            if transformer.sol3_fp8:
+                self.print_and_status_update(
+                    "  - sol3 walk keys/values in fp8e4nv (per-channel; "
+                    "model_kwargs sol3_fp8=false keeps bf16)"
+                )
         return transformer
 
     def _load_text_encoder(self):
