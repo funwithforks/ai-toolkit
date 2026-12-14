@@ -221,12 +221,24 @@ class Ideogram4Attention(nn.Module):
         q = self.norm_q(q)
         k = self.norm_k(k)
 
-        # SDPA / rope expect (B, num_heads, L, head_dim).
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
+        # rope runs in the token-major (B, L, H, D) layout when the fused
+        # Triton kernel can serve both tensors (one kernel per tensor, fp32
+        # math, analytic adjoint); the eager path ropes the (B, H, L, D)
+        # views that SDPA wants.
+        from .rope_fusion import fused_rope
 
-        q, k = _apply_rotary_pos_emb(q, k, cos, sin)
+        q_r = fused_rope(q, cos, sin)
+        k_r = fused_rope(k, cos, sin) if q_r is not None else None
+        if q_r is not None and k_r is not None:
+            q = q_r.transpose(1, 2)
+            k = k_r.transpose(1, 2)
+            v = v.transpose(1, 2)
+        else:
+            # SDPA / rope expect (B, num_heads, L, head_dim).
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            q, k = _apply_rotary_pos_emb(q, k, cos, sin)
 
         if self.attention_backend in ("flash", "varlen"):
             from .flash_varlen import flash_varlen_sdpa

@@ -93,6 +93,8 @@ _kit = TrainerKit(
         "assistant_load": r"Assistant LoRA: .* \(rank \d+\)",
         # the packed flash varlen attention rail is actually in use
         "varlen_active": r"\[ideogram-varlen\] packed flash attention active",
+        # the fused Triton RoPE rail is actually in use
+        "rope_active": r"\[ideogram-rope\] fused Triton RoPE active",
     },
 )
 
