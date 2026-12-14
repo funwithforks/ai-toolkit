@@ -94,17 +94,110 @@ class Ideogram46Model(Ideogram4Model):
     def _rank_qtype(self, te: bool = False):
         # the shipped-variant preference the door ranks by: mirrors
         # component_load_kwargs' policy (qtype only when the matching
-        # quantize flag is set; otherwise the precision-agnostic ranking).
-        # With an accuracy recovery adapter configured the DiT ranks the
-        # full-precision file first: the adapter quantizes from full weights,
-        # so feeding it the already-int8 file is the wrong combination
-        # (upstream checkpoints46 policy, f6c2370).
+        # quantize flag is set; otherwise the precision-agnostic ranking)
         mc = self.model_config
         if te:
             return mc.qtype_te if mc.quantize_te else None
-        if mc.quantize and mc.accuracy_recovery_adapter:
-            return None
         return mc.qtype if mc.quantize else None
+
+    def load_training_adapter(self, transformer: Ideogram4Transformer2DModel):
+        """Attach the assistant LoRA (V4_6_TURBO_12 training adapter) as a
+        LIVE network: active during training, deactivated by the sampler,
+        never merged -- the shipped transformer weights are pre-quantized
+        int8 and a merge would resample every scale. H3's rail: resolved
+        local -> MODELS_PATH/loras recursive -> 3-part hub path; attached
+        with is_ara so the MemoryManager can move it under quantization."""
+        from safetensors.torch import load_file
+
+        from toolkit.config_modules import NetworkConfig
+        from toolkit.lora_special import LoRASpecialNetwork
+        from toolkit.models.v2.resolver import find_file_recursive
+        from toolkit.paths import MODELS_PATH
+
+        self.print_and_status_update("Loading assistant LoRA")
+        lora_path = self.model_config.assistant_lora_path
+        if not os.path.exists(lora_path):
+            filename = os.path.basename(lora_path)
+            found = find_file_recursive(os.path.join(MODELS_PATH, "loras"), filename)
+            if found is not None:
+                lora_path = found
+            else:
+                lora_splits = lora_path.split("/")
+                if len(lora_splits) != 3:
+                    raise ValueError(
+                        f"Assistant LoRA path {lora_path} is not a local path, a "
+                        f"file under {os.path.join(MODELS_PATH, 'loras')}, or a "
+                        "'user/repo/file.safetensors' hub path."
+                    )
+                import huggingface_hub
+
+                target_dir = os.path.join(MODELS_PATH, "loras", "training_adapters")
+                os.makedirs(target_dir, exist_ok=True)
+                try:
+                    lora_path = huggingface_hub.hf_hub_download(
+                        repo_id="/".join(lora_splits[:2]),
+                        filename=lora_splits[2],
+                        local_dir=target_dir,
+                    )
+                except Exception as e:
+                    raise ValueError(
+                        f"Failed to download assistant LoRA from {lora_path}: {e}"
+                    )
+            self.model_config.assistant_lora_path = lora_path
+
+        lora_state_dict = load_file(lora_path)
+        dim_key = next(
+            k
+            for k in lora_state_dict
+            if k.endswith("lora_A.weight") or k.endswith("lora_down.weight")
+        )
+        dim = int(lora_state_dict[dim_key].shape[0])
+        print(f"Assistant LoRA: {lora_path} (rank {dim})")
+        # comfy diffusion_model.* keys -> transformer.* (inherited converter)
+        lora_state_dict = self.convert_lora_weights_before_load(lora_state_dict)
+        # blocks only, unless the file also adapts layers outside them
+        transformer_only = all(
+            key.startswith("transformer.layers.") for key in lora_state_dict
+        )
+
+        network_config = NetworkConfig(
+            type="lora",
+            linear=dim,
+            linear_alpha=dim,
+            transformer_only=transformer_only,
+        )
+        network = LoRASpecialNetwork(
+            text_encoder=None,
+            unet=transformer,
+            lora_dim=network_config.linear,
+            multiplier=1.0,
+            alpha=network_config.linear_alpha,
+            train_unet=True,
+            train_text_encoder=False,
+            network_config=network_config,
+            network_type=network_config.type,
+            transformer_only=network_config.transformer_only,
+            is_transformer=True,
+            target_lin_modules=self.target_lora_modules,
+            is_assistant_adapter=True,
+            is_ara=True,
+        )
+        network.apply_to(None, transformer, apply_text_encoder=False, apply_unet=True)
+        network.force_to(self.device_torch, dtype=self.torch_dtype)
+        network._update_torch_multiplier()
+        network.load_weights(lora_state_dict)
+
+        # frozen: the adapter shapes the training distribution but is never
+        # itself trained, so its params must not collect gradients
+        network.is_merged_in = False
+        for param in network.parameters():
+            param.requires_grad_(False)
+        network.eval()
+
+        self.assistant_lora = network
+        self.assistant_lora.multiplier = 1.0
+        self.assistant_lora.is_active = True
+        self.invert_assistant_lora = False
 
     def _load_transformer(self) -> Ideogram4Transformer2DModel:
         self.print_and_status_update("Loading transformer")
@@ -132,6 +225,10 @@ class Ideogram46Model(Ideogram4Model):
             ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
         )
         transformer.rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
+        if self.model_config.assistant_lora_path is not None:
+            # live assistant on the loaded (pre-quantized) DiT, before the
+            # standard post-load policy touches it -- H3's call point
+            self.load_training_adapter(transformer)
         return transformer
 
     def _load_text_encoder(self):
