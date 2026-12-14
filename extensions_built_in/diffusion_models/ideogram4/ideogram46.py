@@ -236,11 +236,12 @@ class Ideogram46Model(Ideogram4Model):
         return AdvancedPromptEmbeds(text_embeds=projected)
 
     def embed_file_valid(self, path: str) -> bool:
-        # the 4.6 embed caches hold projected AdvancedPromptEmbeds (same
-        # container as the parent rail). Only damaged or unreadable files are
-        # invalid; anything else must propagate (a swallowed code bug would
-        # silently re-encode every cache forever). Format cross-generation
-        # collisions are impossible: the cache path keys the arch-derived
+        # the 4.6 embed caches hold projected AdvancedPromptEmbeds -- the
+        # container saves its per-key tensors under the store key names
+        # (text_embeds). Only damaged or unreadable files are invalid;
+        # anything else must propagate (a swallowed code bug would silently
+        # re-encode every cache forever). Format cross-generation collisions
+        # are impossible: the cache path keys the arch-derived
         # text_embedding_space_version.
         from safetensors import safe_open
 
@@ -249,7 +250,7 @@ class Ideogram46Model(Ideogram4Model):
                 meta = f.metadata() or {}
                 if meta.get("class_name") != "AdvancedPromptEmbeds":
                     return False
-                return "text_embeds_0" in list(f.keys())
+                return any(k.startswith("text_embeds") for k in f.keys())
         except Exception:
             return False
 
