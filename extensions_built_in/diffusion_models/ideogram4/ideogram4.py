@@ -538,11 +538,6 @@ class Ideogram4Model(PhasedLoadMixin, BaseModel):
     # ------------------------------------------------------------------
     # Saving / misc
     # ------------------------------------------------------------------
-    def get_loss_target(self, *args, **kwargs):
-        noise = kwargs.get("noise")
-        batch = kwargs.get("batch")
-        return (noise - batch.latents).detach()
-
     def save_model(self, output_path, meta, save_dtype):
         if not output_path.endswith(".safetensors"):
             output_path = output_path + ".safetensors"
