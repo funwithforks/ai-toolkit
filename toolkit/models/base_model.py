@@ -1099,6 +1099,12 @@ class BaseModel:
             self.inference_lora.detach()
             self.inference_lora = None
             print_acc("Inference LoRA detached")
+        # the round's denoise forwards filled the convrot rotate/act-quant
+        # memos with tensors that died at each step; drop the unreachable
+        # entries so nothing the round memoized outlives the round
+        from toolkit.util.convrot_quant import sweep_act_memo
+
+        sweep_act_memo()
         flush()
 
     def get_latent_noise(

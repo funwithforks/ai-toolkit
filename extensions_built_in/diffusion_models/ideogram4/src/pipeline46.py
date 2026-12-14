@@ -202,6 +202,21 @@ class Ideogram46Pipeline:
                 v = v_uncond + guidance_scale * (v - v_uncond)
             latents = latents + v.to(torch.float32) * (sigma_next - sigma)
 
+        # the pack buffers serve the denoise loop only; the decoder never
+        # reads them, so hand their memory back before the decode pass
+        del cond_ctx, cond_feats, cond_mask, v
+        if do_cfg:
+            del uncond_ctx, uncond_feats, uncond_mask
+
+        # the denoise forwards are done and their act-quant memo entries are
+        # unreachable payloads; drop them and return the loop's allocator
+        # pool so the decoder's largest block lands on a defragmented
+        # device in every round, not only the first
+        from toolkit.basic import flush
+        from toolkit.util.convrot_quant import sweep_act_memo
+
+        sweep_act_memo()
+        flush()
         images = model.decode_latents(latents, device=device, dtype=dtype)
         images = images.float().clamp(-1.0, 1.0)
         images = ((images + 1.0) * 127.5).round().to(torch.uint8)

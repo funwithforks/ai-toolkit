@@ -689,6 +689,11 @@ class MemoryManager:
         explicit flush. Call after free()ing a large module.
         """
         gc.collect()
+        # the convrot forward memos hold re-derivable activation payloads on
+        # device; drain them first so empty_cache below returns their blocks
+        from toolkit.util.convrot_quant import clear_act_memo
+
+        clear_act_memo()
         torch.cuda.empty_cache()
 
         # torch's pinned-host cache; private API, name varies by torch version

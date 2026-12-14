@@ -198,6 +198,26 @@ def _get_fused_rq_ext():
 
 _fused_rq_buffers: dict = {}
 
+# working set of (device, Mpad, K) scratch shapes: the per-model input widths
+# plus the bucket/sample row counts a job visits. Beyond this the oldest
+# shapes are evicted and re-created (zeros init) on the next use.
+_RQ_POOL_CAP = 8
+
+
+def _prune_dead(cache: dict, keep_key=None) -> None:
+    """Drop forward-memo entries that can never hit again.
+
+    A hit requires the same live tensor object at the same version (the
+    weakref + version guard in each lookup below), so an entry whose input
+    has died or been mutated in place is unreachable and only pins its
+    payload. ``keep_key`` spares the entry the caller is about to write."""
+    for key, ent in list(cache.items()):
+        if key == keep_key:
+            continue
+        x = ent[0]()
+        if x is None or x._version != ent[1]:
+            del cache[key]
+
 
 def _fused_rotate_quant(x2d: torch.Tensor, rot_size: int, qmax: int):
     """Fused rotate+quantize for a contiguous (M, K) bf16 row-major input.
@@ -223,6 +243,8 @@ def _fused_rotate_quant(x2d: torch.Tensor, rot_size: int, qmax: int):
         s = torch.ones(Mpad, device=device, dtype=torch.float32)
         buf = (q, s)
         _fused_rq_buffers[key] = buf
+        if len(_fused_rq_buffers) > _RQ_POOL_CAP:
+            _fused_rq_buffers.pop(next(iter(_fused_rq_buffers)))
     q, s = buf
     ext.rot_fht_quant(x2d, q, s, qmax)
     return q, s
@@ -254,6 +276,7 @@ def _fused_rq_shared(x2d: torch.Tensor, rot: int, qmax: int):
     q = torch.zeros(Mpad, K, device=x2d.device, dtype=torch.int8)
     s = torch.ones(Mpad, device=x2d.device, dtype=torch.float32)
     ext.rot_fht_quant(x2d, q, s, qmax)
+    _prune_dead(_fused_share, keep_key=key)
     if len(_fused_share) > 6:
         _fused_share.pop(next(iter(_fused_share)))
     _fused_share[key] = (weakref.ref(x2d), x2d._version, q, s)
@@ -1380,6 +1403,7 @@ def _rotate_shared(x: torch.Tensor, rot: int, in_f: int) -> torch.Tensor:
             return ent[2]
     r = rotate(x, rot).reshape(-1, in_f)
     if share:
+        _prune_dead(_rot_share, keep_key=key)
         if len(_rot_share) > 6:
             _rot_share.pop(next(iter(_rot_share)))
         _rot_share[key] = (weakref.ref(x), x._version, r)
@@ -1434,10 +1458,35 @@ def _int8_act_quant_padded(
             q = F.pad(q, (0, 0, 0, rows_pad - rows))
             scales = F.pad(scales, (0, rows_pad - rows), value=1.0)
     if share:
+        _prune_dead(_actq_share, keep_key=key)
         if len(_actq_share) > 6:
             _actq_share.pop(next(iter(_actq_share)))
         _actq_share[key] = (weakref.ref(x), x._version, q, scales)
     return q, scales
+
+
+def sweep_act_memo() -> None:
+    """Drop rotate/act-quant memo entries whose input tensor has died.
+
+    The share caches exist to collapse the sibling linears of one forward
+    (and its checkpoint recompute) onto one launch per unique activation;
+    they key on the input's identity, so once the activations a step
+    consumed are freed with the graph, every surviving entry is
+    unreachable payload pinning device memory. Steps and sample rounds
+    call this at their boundary; an entry with a live input is kept and
+    can still hit."""
+    for cache in (_rot_share, _actq_share, _fused_share):
+        _prune_dead(cache)
+
+
+def clear_act_memo() -> None:
+    """Full drain of the forward memos and the fused rotate+quant scratch
+    pool. For heavy-teardown boundaries (MemoryManager.release_cached_memory);
+    every drained tensor is re-derived bit-identically on the next forward,
+    so this costs reuse, never correctness."""
+    for cache in (_rot_share, _actq_share, _fused_share):
+        cache.clear()
+    _fused_rq_buffers.clear()
 
 
 # the training-path linear: forward VALUE is the real int8 tensor-core gemm (bit

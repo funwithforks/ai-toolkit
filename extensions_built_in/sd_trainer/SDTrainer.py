@@ -3006,6 +3006,13 @@ class SDTrainer(BaseSDTrainProcess):
                 # Let's make sure we don't update any embedding weights besides the newly added token
                 self.adapter.restore_embeddings()
 
+        # the step's activations die with its graph; the convrot rotate/act-quant
+        # memos key on those tensors' identity, so entries left past the step
+        # can never hit and only pin their payloads into the next action
+        from toolkit.util.convrot_quant import sweep_act_memo
+
+        sweep_act_memo()
+
         # forward-only steps carry no loss; the empty dict keeps every
         # downstream iteration site (tensorboard, additional logs) intact
         if total_loss is None:
