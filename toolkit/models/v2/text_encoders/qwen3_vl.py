@@ -143,13 +143,27 @@ class Qwen3VLModelEncoder(Qwen3VLModel, OstrisTransformersMixin):
 
     @classmethod
     def convert_state_dict_on_load(cls, state_dict):
-        # this class is the inner Qwen3VLModel -- it has no lm_head (the
-        # consumers read language_model hidden states only). Comfy repacks
-        # built from *ForConditionalGeneration carry lm_head weights and
-        # comfy_quant markers (e.g. the Ideogram 4.6 text encoder file),
-        # and the quantized importer has no module to attach them to.
-        return {k: v for k, v in state_dict.items()
-                if not k.startswith("lm_head.")}
+        # this class is the inner Qwen3VLModel: submodules are visual +
+        # language_model{embed_tokens, layers, norm}; consumers read
+        # language_model hidden states and there is no lm_head. Comfy
+        # repacks built from the conditional wrapper ship the language
+        # stack under model.{embed_tokens,layers,norm}, the vision tower
+        # under model.visual, and an lm_head this class cannot attach
+        # (verified on the shipped Ideogram 4.6 text encoder header).
+        # Re-key that wrapper layout; inner-layout files pass untouched.
+        if not any(k.startswith("model.layers.") for k in state_dict):
+            return state_dict
+        out = {}
+        for k, v in state_dict.items():
+            if k.startswith("lm_head.") or k == "lm_head":
+                continue
+            if k.startswith("model.visual."):
+                out[k[len("model."):]] = v
+            elif k.startswith("model."):
+                out["language_model." + k[len("model."):]] = v
+            else:
+                out[k] = v
+        return out
 
     def drop_vision_tower(self):
         if getattr(self, "visual", None) is not None:
