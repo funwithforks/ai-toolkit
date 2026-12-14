@@ -314,8 +314,9 @@ class Ideogram46Model(Ideogram4Model):
             from toolkit.basic import flush
 
             flush()
-        # (N, 512) -> (1, 512, 1, gh, gw): the (C, T, h, w) sidecar slot
-        return z.view(gh, gw, -1).permute(2, 0, 1).unsqueeze(0).unsqueeze(2)
+        # (N, 512) -> (1, 512, 1, gh, gw): the (C, T, h, w) sidecar slot.
+        # contiguous: the permute leaves strides safetensors save rejects
+        return z.view(gh, gw, -1).permute(2, 0, 1).unsqueeze(0).unsqueeze(2).contiguous()
 
     def encode_control_reference(self, pixel_frames: torch.Tensor) -> torch.Tensor:
         # dataloader already lanczos-sized the frames via
