@@ -96,6 +96,12 @@ class FileItemDTO(
         self.dopsd_self_ref = kwargs.get("dopsd_self_ref", False)
         self.te_padding_side = kwargs.get("te_padding_side", "right")
         self.vae_id: str = kwargs.get("vae_id", "sd1")
+        # model-owned identity for reference caches that go past the vae
+        # (control_reference_cache_id, toolkit/models/base_model.py). None =
+        # the sidecar rides vae_id, every existing model unchanged.
+        self.control_cache_id = getattr(
+            kwargs.get("sd", None), "control_reference_cache_id", None
+        )
         # second vae identity for models with a separate audio encoder
         # (phase-1 audio sidecar caching); None = no audio leg
         self.audio_vae_id = kwargs.get("audio_vae_id", None)

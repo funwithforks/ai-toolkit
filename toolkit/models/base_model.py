@@ -1571,6 +1571,18 @@ class BaseModel:
 
     supports_control_latent_cache = False
 
+    # sidecar identity for caches that go PAST the vae (the reference encoder
+    # output is not a plain vae latent): models whose reference latents are
+    # produced by a model-owned post-vae transform declare their own id here
+    # so the sidecar never claims the shared vae's identity (second-identity
+    # pattern of audio_vae_id). None = ride vae_id, existing behavior.
+    control_reference_cache_id = None
+
+    # whether this arch's sampler consumes negative prompt embeds; an arch
+    # with an image-only-uncond CFG pass declares False so phase 2 stops
+    # caching (and reading) embeds the sampler discards
+    uses_negative_prompt_embeds = True
+
     def get_control_reference_size(
             self, ref_width: int, ref_height: int, target_height: int, target_width: int
     ):

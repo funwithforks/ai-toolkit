@@ -52,9 +52,17 @@ from toolkit.train_tools import get_torch_dtype
 # validity is keyed on the control files' content signatures + bucket dims,
 # so edited controls or a changed bucket regenerate on the next run.
 
-def control_latent_sidecar_path(img_path: str) -> str:
+def control_latent_sidecar_path(img_path: str, cache_id: str = None) -> str:
+    # the sidecar slot for one training item's reference latents. A model
+    # whose reference encode runs PAST the vae declares its own identity
+    # (control_reference_cache_id, toolkit/models/base_model.py) and the id
+    # rides in the filename -- the same shape as the audio sidecar naming
+    # below -- so a post-vae cache never shares files with the plain-vae
+    # caches of the shared vae_id.
     img_dir = os.path.dirname(img_path)
     stem = os.path.splitext(os.path.basename(img_path))[0]
+    if cache_id:
+        return os.path.join(img_dir, '_latent_cache', f'{stem}.ctrl_{cache_id}.safetensors')
     return os.path.join(img_dir, '_latent_cache', f'{stem}.ctrl.safetensors')
 
 
@@ -1342,7 +1350,8 @@ class ControlFileItemDTOMixin:
         self.control_cache_keys = None
 
     def _control_latent_sidecar_path(self: 'FileItemDTO') -> str:
-        return control_latent_sidecar_path(self.path)
+        return control_latent_sidecar_path(
+            self.path, getattr(self, 'control_cache_id', None))
 
     def control_latents_pending(self: 'FileItemDTO') -> bool:
         """True when this item's controls are cacheable (raw disk controls,
@@ -1377,8 +1386,11 @@ class ControlFileItemDTOMixin:
         # a sidecar is only valid for the latent space that encoded it: a
         # second model on the same dataset must not reuse another vae's
         # reference latents. Same identity the target latent cache keys on;
-        # carried by the item (sd is not available at fetch time).
-        if meta.get('vae_id') != self.vae_id:
+        # carried by the item (sd is not available at fetch time). A model
+        # that caches PAST the vae carries its own id (control_cache_id).
+        if meta.get('vae_id') != (
+            getattr(self, 'control_cache_id', None) or self.vae_id
+        ):
             return False
         # with cache_key_on_content off, judge by path/count/bucket only: the
         # dataset's media may be stub-swapped after caching
@@ -2392,6 +2404,13 @@ class LatentCachingMixin:
                 continue
             target_h, target_w = file_item.crop_height, file_item.crop_width
             state_dict = {}
+            # identity of the latent space that encodes these: the shared vae
+            # id for a plain vae latent, or the model's own id when the
+            # reference encode runs PAST the vae (control_reference_cache_id).
+            control_id = (
+                getattr(self.sd, 'control_reference_cache_id', None)
+                or getattr(self.sd, 'vae_id', None)
+            )
             meta = {
                 'count': len(paths),
                 'sigs': sigs,
@@ -2400,7 +2419,7 @@ class LatentCachingMixin:
                 # which latent space encoded these: a second model on the same
                 # dataset must not reuse another vae's reference latents.
                 # Same identity the target latent cache keys on (vae_id).
-                'vae_id': getattr(self.sd, 'vae_id', None),
+                'vae_id': control_id,
             }
             import json as _json
 
@@ -2435,7 +2454,10 @@ class LatentCachingMixin:
                 # residency held "just in case"
                 failed_items.append(file_item)
                 continue
-            sidecar = control_latent_sidecar_path(file_item.path)
+            sidecar = control_latent_sidecar_path(
+                file_item.path,
+                getattr(self.sd, 'control_reference_cache_id', None)
+                or getattr(self.sd, 'vae_id', None))
             os.makedirs(os.path.dirname(sidecar), exist_ok=True)
             from safetensors.torch import save_file
 

@@ -238,13 +238,29 @@ class SDTrainer(BaseSDTrainProcess):
         flags['target_size'] = f"{gen_img_config.width}x{gen_img_config.height}"
         return flags
 
+    def _negative_embed_targets_enabled(self, sample_item=None):
+        # per-arch negative rule: a model whose sampler discards negative
+        # embeds (uses_negative_prompt_embeds False, e.g. ideogram4's
+        # image-only uncond CFG) must not have them cached at all; with the
+        # flag on, a sample's negative is cached only if that sample can run
+        # CFG (guidance_scale > 1). The fixed 'unconditional' embed additionally
+        # stays for the do_guidance_loss training pass, which consumes it
+        # regardless of sampling.
+        if not getattr(self.sd, 'uses_negative_prompt_embeds', True):
+            if sample_item is not None:
+                return False
+            return bool(getattr(self.train_config, 'do_guidance_loss', False))
+        if sample_item is not None:
+            return float(getattr(sample_item, 'guidance_scale', 1.0)) > 1.0
+        return True
+
     def _fixed_embed_targets(self):
         # (kind, text, flags) for every fixed-prompt embed this run needs,
         # matching exactly what cache_pre_train_text_embeddings encodes.
         # Returns None when something is not cacheable (sample prompts whose
         # embeds are encoded with control images through the text encoder).
         targets = []
-        if not getattr(self.sd, 'is_llm', False):
+        if not getattr(self.sd, 'is_llm', False) and self._negative_embed_targets_enabled():
             targets.append((
                 'unconditional',
                 self.train_config.unconditional_prompt,
@@ -291,7 +307,8 @@ class SDTrainer(BaseSDTrainProcess):
                     )
                     ctrl_flags = self._sample_ctrl_flags(gen_img_config)
                     targets.append((f'sample_pos_{i}', gen_img_config.prompt, ctrl_flags))
-                    targets.append((f'sample_neg_{i}', gen_img_config.negative_prompt, ctrl_flags))
+                    if self._negative_embed_targets_enabled(item):
+                        targets.append((f'sample_neg_{i}', gen_img_config.negative_prompt, ctrl_flags))
         return targets
 
     def _fixed_embed_cache_path(self, kind, text, flags, for_write=False):
@@ -438,6 +455,7 @@ class SDTrainer(BaseSDTrainProcess):
             for i in range(len(self.sample_config.prompts)):
                 sample_item = self.sample_config.samples[i]
                 prompt = self.sample_config.prompts[i]
+                want_neg = self._negative_embed_targets_enabled(sample_item)
                 
                 if self.trigger_word is not None:
                     prompt = self.sd.inject_trigger_into_prompt(
@@ -463,16 +481,23 @@ class SDTrainer(BaseSDTrainProcess):
                     ctrl_flags = self._sample_ctrl_flags(gen_img_config)
                     pos_cached = embeds_cacheable and self._fixed_embed_valid(
                         f'sample_pos_{i}', gen_img_config.prompt, ctrl_flags)
-                    neg_cached = embeds_cacheable and self._fixed_embed_valid(
-                        f'sample_neg_{i}', gen_img_config.negative_prompt, ctrl_flags)
+                    neg_cached = (
+                        want_neg and embeds_cacheable
+                        and self._fixed_embed_valid(
+                            f'sample_neg_{i}', gen_img_config.negative_prompt,
+                            ctrl_flags)
+                    )
 
-                    if pos_cached and neg_cached:
-                        # both embeds are cached under the control-keyed
-                        # flags: no ctrl decode, no encoder pass
+                    if pos_cached and (neg_cached or not want_neg):
+                        # the embeds this run needs are cached under the
+                        # control-keyed flags: no ctrl decode, no encoder pass
+                        # (the negative is skipped entirely when the arch's
+                        # sampler discards it)
                         positive = PromptEmbeds.load(self._fixed_embed_cache_path(
                             f'sample_pos_{i}', gen_img_config.prompt, ctrl_flags))
                         negative = PromptEmbeds.load(self._fixed_embed_cache_path(
-                            f'sample_neg_{i}', gen_img_config.negative_prompt, ctrl_flags))
+                            f'sample_neg_{i}', gen_img_config.negative_prompt,
+                            ctrl_flags)) if want_neg else None
                     else:
                         self.sd.prepare_sample_prompt_context(gen_img_config)
 
@@ -549,25 +574,37 @@ class SDTrainer(BaseSDTrainProcess):
                             control_images=ctrl_img,
                             target_size=target_size,
                         ).to('cpu')
-                        negative = self.sd.encode_prompt(
-                            gen_img_config.negative_prompt,
-                            control_images=ctrl_img,
-                            target_size=target_size,
-                        ).to('cpu')
+                        negative = (
+                            self.sd.encode_prompt(
+                                gen_img_config.negative_prompt,
+                                control_images=ctrl_img,
+                                target_size=target_size,
+                            ).to('cpu')
+                            if want_neg
+                            else None
+                        )
                         if embeds_cacheable:
                             self._save_fixed_embed(
                                 f'sample_pos_{i}', gen_img_config.prompt, ctrl_flags, positive)
-                            self._save_fixed_embed(
-                                f'sample_neg_{i}', gen_img_config.negative_prompt, ctrl_flags, negative)
+                            if want_neg:
+                                self._save_fixed_embed(
+                                    f'sample_neg_{i}', gen_img_config.negative_prompt,
+                                    ctrl_flags, negative)
                 else:
                     positive = self.sd.encode_prompt(gen_img_config.prompt).to('cpu')
-                    negative = self.sd.encode_prompt(gen_img_config.negative_prompt).to('cpu')
+                    negative = (
+                        self.sd.encode_prompt(gen_img_config.negative_prompt).to('cpu')
+                        if want_neg
+                        else None
+                    )
                     # plain-text sample embeds are cacheable for later runs
                     if embeds_cacheable:
                         self._save_fixed_embed(
                             f'sample_pos_{i}', gen_img_config.prompt, {}, positive)
-                        self._save_fixed_embed(
-                            f'sample_neg_{i}', gen_img_config.negative_prompt, {}, negative)
+                        if want_neg:
+                            self._save_fixed_embed(
+                                f'sample_neg_{i}', gen_img_config.negative_prompt, {},
+                                negative)
                 
                 self.sd.sample_prompts_cache.append({
                     'conditional': positive,
@@ -641,10 +678,11 @@ class SDTrainer(BaseSDTrainProcess):
                     self.device_torch,
                     dtype=self.sd.torch_dtype
                 ).detach()
-                self._save_fixed_embed(
-                    'unconditional', self.train_config.unconditional_prompt,
-                    {'long_prompts': self.do_long_prompts}, self.unconditional_embeds,
-                )
+                if self._negative_embed_targets_enabled():
+                    self._save_fixed_embed(
+                        'unconditional', self.train_config.unconditional_prompt,
+                        {'long_prompts': self.do_long_prompts}, self.unconditional_embeds,
+                    )
 
         # handle unload text encoder
         if self.train_config.unload_text_encoder or self.is_caching_text_embeddings:

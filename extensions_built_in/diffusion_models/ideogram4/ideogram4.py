@@ -199,6 +199,9 @@ class Ideogram4Model(PhasedLoadMixin, BaseModel):
         # CFG pass. Loaded from model_config.unconditional_lora_path if set; stays
         # inactive everywhere else (training, conditional pass).
         self.unconditional_lora: Optional[LoRASpecialNetwork] = None
+        # the sampler is asymmetric CFG (image-only uncond): negative prompt
+        # embeds are ignored at generation, so phase 2 must not cache them
+        self.uses_negative_prompt_embeds = False
 
     @property
     def text_embedding_space_version(self):
@@ -548,7 +551,7 @@ class Ideogram4Model(PhasedLoadMixin, BaseModel):
             if isinstance(v, QTensor):
                 v = v.dequantize()
             save_dict[k] = v.clone().to("cpu", dtype=save_dtype)
-        meta = get_meta_for_safetensors(meta, name="ideogram4")
+        meta = get_meta_for_safetensors(meta, name=self.get_base_model_version())
         save_file(save_dict, output_path, metadata=meta)
 
     def get_base_model_version(self):
