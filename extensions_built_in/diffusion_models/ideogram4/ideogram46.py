@@ -94,10 +94,16 @@ class Ideogram46Model(Ideogram4Model):
     def _rank_qtype(self, te: bool = False):
         # the shipped-variant preference the door ranks by: mirrors
         # component_load_kwargs' policy (qtype only when the matching
-        # quantize flag is set; otherwise the precision-agnostic ranking)
+        # quantize flag is set; otherwise the precision-agnostic ranking).
+        # With an accuracy recovery adapter configured the DiT ranks the
+        # full-precision file first: the adapter quantizes from full weights,
+        # so feeding it the already-int8 file is the wrong combination
+        # (upstream checkpoints46 policy, f6c2370).
         mc = self.model_config
         if te:
             return mc.qtype_te if mc.quantize_te else None
+        if mc.quantize and mc.accuracy_recovery_adapter:
+            return None
         return mc.qtype if mc.quantize else None
 
     def _load_transformer(self) -> Ideogram4Transformer2DModel:
