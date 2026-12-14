@@ -141,6 +141,16 @@ class Qwen3VLModelEncoder(Qwen3VLModel, OstrisTransformersMixin):
     def get_transformer_block_names(cls):
         return ["language_model.layers"]
 
+    @classmethod
+    def convert_state_dict_on_load(cls, state_dict):
+        # this class is the inner Qwen3VLModel -- it has no lm_head (the
+        # consumers read language_model hidden states only). Comfy repacks
+        # built from *ForConditionalGeneration carry lm_head weights and
+        # comfy_quant markers (e.g. the Ideogram 4.6 text encoder file),
+        # and the quantized importer has no module to attach them to.
+        return {k: v for k, v in state_dict.items()
+                if not k.startswith("lm_head.")}
+
     def drop_vision_tower(self):
         if getattr(self, "visual", None) is not None:
             self.visual = None
