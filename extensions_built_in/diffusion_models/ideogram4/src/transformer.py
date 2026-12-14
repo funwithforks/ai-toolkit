@@ -13,7 +13,6 @@ Ideogram 4.6 is the same backbone plus a reference-image input path
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 
 import torch
@@ -26,15 +25,6 @@ from torch.utils.checkpoint import checkpoint
 # Supported attention backends. "native" -> SDPA with the dense block mask,
 # "varlen" (alias "flash") -> the packed flash varlen kernels over cu_seqlens.
 ATTENTION_BACKENDS = ("native", "varlen", "flash")
-
-# sol3 sampling rail (no_grad forwards only): the joint-walk launch policy
-# that fits the SM120 99 KB shared-memory budget at head_dim 256 (128 is
-# over: 114,688 B), and the token gate from the measured forward bench at
-# this model's geometry (1.20x at 2k, 1.97x at 4k, 3.3x+ at 16k+).
-SOL3_LAUNCH = (64, 4)
-SOL3_MIN_TOKENS = int(os.environ.get("IDEO_SOL3_MIN_TOKENS", "2048"))
-# shapes whose activation has already been announced
-_SOL3_PRINTED: set = set()
 
 # Per-token role indicators used inside the packed sequence.
 SEQUENCE_PADDING_INDICATOR = -1
@@ -231,9 +221,6 @@ class Ideogram4Attention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         flash_meta: tuple[torch.Tensor, int, torch.Tensor, torch.Tensor] | None = None,
-        use_sol3: bool = False,
-        sol3_prefix: int | None = None,
-        sol3_fp8: bool = False,
     ) -> torch.Tensor:
         batch_size, seq_len, _ = x.shape
 
@@ -253,7 +240,6 @@ class Ideogram4Attention(nn.Module):
         q_r = fused_rope(q, cos, sin)
         k_r = fused_rope(k, cos, sin) if q_r is not None else None
         if q_r is not None and k_r is not None:
-            q_bthd, k_bthd, v_bthd = q_r, k_r, v
             q = q_r.transpose(1, 2)
             k = k_r.transpose(1, 2)
             v = v.transpose(1, 2)
@@ -263,31 +249,6 @@ class Ideogram4Attention(nn.Module):
             k = k.transpose(1, 2)
             v = v.transpose(1, 2)
             q, k = _apply_rotary_pos_emb(q, k, cos, sin)
-            q_bthd, k_bthd, v_bthd = (
-                q.transpose(1, 2),
-                k.transpose(1, 2),
-                v.transpose(1, 2),
-            )
-
-        if use_sol3:
-            # sampling rail: the sol3 sm120 joint walk over the full live
-            # sequence, conditioning rows protected as a leading exact
-            # prefix (bs1 only, enforced by the model forward). The fused
-            # rope path hands us the token-major layout the kernel wants
-            # directly; the eager fallback transposes.
-            from toolkit.attention.sol3_vendored.sol3_attn import sol3_attn
-
-            out = sol3_attn(
-                q_bthd.contiguous(),
-                k_bthd.contiguous(),
-                v_bthd.contiguous(),
-                prefix_tokens=sol3_prefix,
-                gamma=0.0,
-                launch=SOL3_LAUNCH,
-                fp8=sol3_fp8,
-            )
-            out = out.transpose(1, 2).reshape(batch_size, seq_len, self.hidden_size)
-            return self.o(out)
 
         if self.attention_backend in ("flash", "varlen"):
             from .flash_varlen import flash_varlen_sdpa
@@ -359,9 +320,6 @@ class Ideogram4TransformerBlock(nn.Module):
         sin: torch.Tensor,
         adaln_input: torch.Tensor,
         flash_meta: tuple[torch.Tensor, int, torch.Tensor, torch.Tensor] | None = None,
-        use_sol3: bool = False,
-        sol3_prefix: int | None = None,
-        sol3_fp8: bool = False,
     ) -> torch.Tensor:
         mod = self.adaln_modulation(adaln_input)
         scale_msa, gate_msa, scale_mlp, gate_mlp = mod.chunk(4, dim=-1)
@@ -376,9 +334,6 @@ class Ideogram4TransformerBlock(nn.Module):
             cos=cos,
             sin=sin,
             flash_meta=flash_meta,
-            use_sol3=use_sol3,
-            sol3_prefix=sol3_prefix,
-            sol3_fp8=sol3_fp8,
         )
         x = x + gate_msa * self.attention_norm2(attn_out)
         x = x + gate_mlp * self.ffn_norm2(
@@ -527,11 +482,6 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         self.config = config
         self.gradient_checkpointing = False
         self.attention_backend = "native"
-        # sampling overlay, set by the holder from model_kwargs sol3_attn
-        self.sol3_sampling = False
-        # walk keys/values in fp8e4nv under the overlay (holder sets from
-        # model_kwargs sol3_fp8); the dense prefix pass stays bf16
-        self.sol3_fp8 = False
 
         head_dim = config.emb_dim // config.num_heads
 
@@ -638,8 +588,6 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         indicator: torch.Tensor,
         ref_latents: torch.Tensor | None = None,
         flash_meta: tuple | None = None,
-        sol3_prefix: int | None = None,
-        sol3_fp8: bool | None = None,
     ) -> torch.Tensor:
         """Velocity prediction.
 
@@ -659,9 +607,6 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
           flash_meta: prebuilt (cu_seqlens, max_seqlen, order, inv_order) from a
             caller-held pack (build_velocity_ctx); built from segment_ids when
             omitted.
-          sol3_prefix: index of the first target-image row, the conditioning
-            boundary protected as an exact leading prefix when the sol3
-            sampling overlay is active; required then, ignored otherwise.
 
         Returns:
           (B, L, in_channels) velocity prediction in float32. Only the positions
@@ -746,45 +691,6 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
             ).unsqueeze(1)
             flash_meta = None
 
-        # sol3 is a sampling overlay: it routes no-grad forwards of an
-        # unpadded single-sample sequence; training keeps the varlen rail.
-        # Every rejected context raises instead of falling back to dense
-        # silently -- a silent fallback would corrupt both the timing and
-        # the output comparison.
-        use_sol3 = False
-        fp8_eff = False
-        if self.sol3_sampling and not torch.is_grad_enabled():
-            if batch_size != 1:
-                raise RuntimeError(
-                    f"sol3_attn requires batch size 1, got {batch_size}; "
-                    "multi-sample needs the sparse varlen backward (pending)"
-                )
-            if flash_meta is None or flash_meta[0].numel() != 2:
-                raise RuntimeError(
-                    "sol3_attn requires the varlen backend on an unpadded "
-                    "single-group sequence (padding present or native "
-                    "backend)"
-                )
-            if sol3_prefix is None or not 0 <= sol3_prefix < seq_len:
-                raise RuntimeError(
-                    f"sol3_attn requires the conditioning boundary "
-                    f"(sol3_prefix within [0, {seq_len})); the caller "
-                    f"supplied {sol3_prefix}"
-                )
-            if seq_len >= SOL3_MIN_TOKENS:
-                use_sol3 = True
-                fp8_eff = self.sol3_fp8 if sol3_fp8 is None else bool(sol3_fp8)
-                key = (seq_len, sol3_prefix, fp8_eff)
-                if key not in _SOL3_PRINTED:
-                    _SOL3_PRINTED.add(key)
-                    print(
-                        f"[ideogram-sol3] sparse sampling active "
-                        f"(T={seq_len}, prefix={sol3_prefix}, "
-                        f"launch={SOL3_LAUNCH}, walk_kv={'fp8' if fp8_eff else 'bf16'}, "
-                        f"gate={SOL3_MIN_TOKENS}; "
-                        f"model_kwargs sol3_attn=false restores dense)"
-                    )
-
         for layer in self.layers:
             if self.gradient_checkpointing and torch.is_grad_enabled():
                 h = checkpoint(
@@ -798,17 +704,7 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
                     use_reentrant=False,
                 )
             else:
-                h = layer(
-                    h,
-                    attn_mask,
-                    cos,
-                    sin,
-                    adaln_input,
-                    flash_meta,
-                    use_sol3=use_sol3,
-                    sol3_prefix=sol3_prefix,
-                    sol3_fp8=fp8_eff,
-                )
+                h = layer(h, attn_mask, cos, sin, adaln_input, flash_meta)
 
         out = self.final_layer(h, c=adaln_input)
         return out.to(torch.float32)
