@@ -62,6 +62,10 @@ _kit = TrainerKit(
         "ctrl_ref_borrow": r"Control reference latent not cached - borrowing",
         # 4.6 transformer rail: derived config + projection dropped on load
         "dit_46_rail": r"ideogram4\.6",
+        # assistant/ARA training adapter attached while quantizing from the
+        # full-precision weights (model_config.accuracy_recovery_adapter ->
+        # qtype|ara policy; print from OstrisModelMixin.aitk_post_load)
+        "ara_quantize": r"Quantizing with accuracy recovery adapter",
     },
 )
 
