@@ -827,7 +827,15 @@ class BaseModel:
                         unconditional_embeds = None
                     elif self.sample_prompts_cache is not None:
                         conditional_embeds = self.sample_prompts_cache[i]['conditional'].to(self.device_torch, dtype=self.torch_dtype)
-                        unconditional_embeds = self.sample_prompts_cache[i]['unconditional'].to(self.device_torch, dtype=self.torch_dtype)
+                        # per-arch negative rule (uses_negative_prompt_embeds,
+                        # the same declaration that keeps phase 2 from caching
+                        # them): an arch whose sampler discards negatives
+                        # never fetches one -- the argument is only consumed
+                        # by CFG, which these samplers skip
+                        if getattr(self, 'uses_negative_prompt_embeds', True):
+                            unconditional_embeds = self.sample_prompts_cache[i]['unconditional'].to(self.device_torch, dtype=self.torch_dtype)
+                        else:
+                            unconditional_embeds = None
                     else:
                         ctrl_img = None
                         has_control_images = False

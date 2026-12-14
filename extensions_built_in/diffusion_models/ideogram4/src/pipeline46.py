@@ -164,6 +164,13 @@ class Ideogram46Pipeline:
         # caption dropout can use it: the extra pass swaps in the negative
         # prompt and keeps the references.
         do_cfg = guidance_scale > 1.0
+        if do_cfg and unconditional_embeds is None:
+            raise ValueError(
+                "guidance_scale > 1 needs the negative prompt embeds, but "
+                "this sample has none cached (the sample's guidance at "
+                "cache time was <= 1). Lower guidance_scale or set the "
+                "sample's guidance above 1 so phase 2 caches the negative."
+            )
         if do_cfg:
             uncond_feats, uncond_mask = pad_text_features(
                 model.text_features_for_references(unconditional_embeds, ref_tokens),

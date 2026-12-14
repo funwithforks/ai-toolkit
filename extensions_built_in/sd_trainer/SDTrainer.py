@@ -238,21 +238,15 @@ class SDTrainer(BaseSDTrainProcess):
         flags['target_size'] = f"{gen_img_config.width}x{gen_img_config.height}"
         return flags
 
-    def _negative_embed_targets_enabled(self, sample_item=None):
-        # per-arch negative rule: a model whose sampler discards negative
-        # embeds (uses_negative_prompt_embeds False, e.g. ideogram4's
-        # image-only uncond CFG) must not have them cached at all; with the
-        # flag on, a sample's negative is cached only if that sample can run
-        # CFG (guidance_scale > 1). The fixed 'unconditional' embed additionally
-        # stays for the do_guidance_loss training pass, which consumes it
-        # regardless of sampling.
-        if not getattr(self.sd, 'uses_negative_prompt_embeds', True):
-            if sample_item is not None:
-                return False
-            return bool(getattr(self.train_config, 'do_guidance_loss', False))
-        if sample_item is not None:
-            return float(getattr(sample_item, 'guidance_scale', 1.0)) > 1.0
-        return True
+    def _uses_negative_embeds(self):
+        # per-arch negative rule: an arch whose sampler discards negative
+        # embeds (uses_negative_prompt_embeds False, ideogram4's
+        # image-only-uncond CFG) caches and fetches none. The fixed
+        # 'unconditional' embed additionally stays for the do_guidance_loss
+        # training pass, which consumes it regardless of sampling.
+        if getattr(self.sd, 'uses_negative_prompt_embeds', True):
+            return True
+        return bool(getattr(self.train_config, 'do_guidance_loss', False))
 
     def _fixed_embed_targets(self):
         # (kind, text, flags) for every fixed-prompt embed this run needs,
@@ -260,7 +254,7 @@ class SDTrainer(BaseSDTrainProcess):
         # Returns None when something is not cacheable (sample prompts whose
         # embeds are encoded with control images through the text encoder).
         targets = []
-        if not getattr(self.sd, 'is_llm', False) and self._negative_embed_targets_enabled():
+        if not getattr(self.sd, 'is_llm', False) and self._uses_negative_embeds():
             targets.append((
                 'unconditional',
                 self.train_config.unconditional_prompt,
@@ -307,7 +301,7 @@ class SDTrainer(BaseSDTrainProcess):
                     )
                     ctrl_flags = self._sample_ctrl_flags(gen_img_config)
                     targets.append((f'sample_pos_{i}', gen_img_config.prompt, ctrl_flags))
-                    if self._negative_embed_targets_enabled(item):
+                    if getattr(self.sd, 'uses_negative_prompt_embeds', True):
                         targets.append((f'sample_neg_{i}', gen_img_config.negative_prompt, ctrl_flags))
         return targets
 
@@ -455,7 +449,7 @@ class SDTrainer(BaseSDTrainProcess):
             for i in range(len(self.sample_config.prompts)):
                 sample_item = self.sample_config.samples[i]
                 prompt = self.sample_config.prompts[i]
-                want_neg = self._negative_embed_targets_enabled(sample_item)
+                want_neg = getattr(self.sd, 'uses_negative_prompt_embeds', True)
                 
                 if self.trigger_word is not None:
                     prompt = self.sd.inject_trigger_into_prompt(
@@ -678,7 +672,7 @@ class SDTrainer(BaseSDTrainProcess):
                     self.device_torch,
                     dtype=self.sd.torch_dtype
                 ).detach()
-                if self._negative_embed_targets_enabled():
+                if self._uses_negative_embeds():
                     self._save_fixed_embed(
                         'unconditional', self.train_config.unconditional_prompt,
                         {'long_prompts': self.do_long_prompts}, self.unconditional_embeds,
