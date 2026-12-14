@@ -128,6 +128,15 @@ class Qwen3VLModelEncoder(Qwen3VLModel, OstrisTransformersMixin):
     aitk_subfolder = "text_encoder"
     aitk_tokenizer_subfolder = "tokenizer"
 
+    # comfy repacks keyed by source repo: the Ideogram 4.6 package ships the
+    # stock 8B instruction encoder it conditions on, bf16 and int8 convrot
+    aitk_comfy_weight_names = {
+        "ideogram-ai/Ideogram-4.6-dev-Comfy": [
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            "text_encoders/qwen3vl_8b_bf16.safetensors",
+        ],
+    }
+
     @classmethod
     def get_transformer_block_names(cls):
         return ["language_model.layers"]

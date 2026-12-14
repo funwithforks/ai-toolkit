@@ -396,6 +396,8 @@ class AutoEncoder(nn.Module, OstrisModelMixin):
             "repo": "Comfy-Org/MOSS-Image",
             "files": ["vae/flux2-vae.safetensors"],
         },
+        # Ideogram 4.6's comfy package hosts its own copy at the same path
+        "ideogram-ai/Ideogram-4.6-dev-Comfy": ["vae/flux2-vae.safetensors"],
         "OpenMOSS-Team/MOSS-Image-Base": {
             "repo": "Comfy-Org/MOSS-Image",
             "files": ["vae/flux2-vae.safetensors"],

@@ -375,6 +375,16 @@ class Ideogram4FinalLayer(nn.Module):
 class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
     """Ideogram 4 flow-matching transformer."""
 
+    # comfy repacks, keyed by source repo (the door prefers the file matching
+    # the requested qtype). The 4.6 package hosts its own files (no pin); the
+    # int8 convrot file is the trained identity for that rail.
+    aitk_comfy_weight_names = {
+        "ideogram-ai/Ideogram-4.6-dev-Comfy": [
+            "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+            "diffusion_models/ideogram_4.6_bf16.safetensors",
+        ],
+    }
+
     @classmethod
     def get_transformer_block_names(cls):
         return ["layers"]
@@ -427,7 +437,10 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
     @classmethod
     def aitk_config_from_state_dict(cls, state_dict):
         """Size the model from the checkpoint: depth, widths and whether the
-        Ideogram 4.6 reference path is present."""
+        Ideogram 4.6 reference path is present. A checkpoint with the
+        reference path is the projected-embed rail: its embed caches carry
+        the text projection output, so the projection is neither built nor
+        loaded here (see convert_state_dict_on_load)."""
         layers = {
             int(k.split(".")[1]) for k in state_dict if k.startswith("layers.")
         }
@@ -443,39 +456,10 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
             adanln_dim=state_dict["adaln_proj.weight"].shape[0],
             in_channels=in_channels,
             ref_in_channels=0 if ref_proj is None else ref_proj.shape[1],
+            preprojected_llm=ref_proj is not None,
             llm_features_dim=4096 * len(QWEN3_VL_ACTIVATION_LAYERS)
             if llm_proj is None
             else llm_proj.shape[1],
-        )
-
-    @classmethod
-    def aitk_config_from_weight_source(cls, src):
-        """Header-only sizing: same facts as ``aitk_config_from_state_dict``
-        answered from ``tensor_meta`` with no tensor data read, so a holder
-        can size the model before streaming it."""
-        layer_ids = set()
-        for k in src.keys():
-            if k.startswith("layers."):
-                layer_ids.add(int(k.split(".")[1]))
-        emb_dim, in_channels = src.tensor_meta("input_proj.weight").shape
-        head_dim = src.tensor_meta("layers.0.attention.norm_q.weight").shape[0]
-        keys = set(src.keys())
-        ref_proj = "ref_latent_proj.weight" in keys
-        if "llm_cond_proj.weight" in keys:
-            llm_features_dim = src.tensor_meta("llm_cond_proj.weight").shape[1]
-        else:
-            llm_features_dim = 4096 * len(QWEN3_VL_ACTIVATION_LAYERS)
-        return Ideogram4Config(
-            emb_dim=emb_dim,
-            num_layers=len(layer_ids),
-            num_heads=emb_dim // head_dim,
-            intermediate_size=src.tensor_meta(
-                "layers.0.feed_forward.w1.weight"
-            ).shape[0],
-            adanln_dim=src.tensor_meta("adaln_proj.weight").shape[0],
-            in_channels=in_channels,
-            ref_in_channels=512 if ref_proj else 0,
-            llm_features_dim=llm_features_dim,
         )
 
     def __init__(self, config: Ideogram4Config) -> None:
