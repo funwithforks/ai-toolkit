@@ -581,9 +581,11 @@ class Ideogram46Model(Ideogram4Model):
         ref_tokens, ref_grids = self._reference_inputs(batch)
 
         # Pad the per-sample caption features (projected width emb_dim) to the
-        # batch max here.
+        # batch max here. Natural lengths ride host-side: the reference
+        # positions derive from them, no device->host sync.
+        features = self.text_features_for_references(text_embeddings, ref_tokens)
         llm_features, text_mask = pad_text_features(
-            self.text_features_for_references(text_embeddings, ref_tokens),
+            features,
             self.device_torch,
             self.torch_dtype,
         )
@@ -596,6 +598,7 @@ class Ideogram46Model(Ideogram4Model):
             text_mask,
             ref_tokens=ref_tokens,
             ref_grids=ref_grids,
+            text_lengths=[f.shape[0] for f in features],
         )
 
     # ------------------------------------------------------------------

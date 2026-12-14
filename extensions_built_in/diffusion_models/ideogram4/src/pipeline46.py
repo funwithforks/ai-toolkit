@@ -20,6 +20,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from toolkit.video_ingest.image_pixel_loader import _resize_lanczos
 
 from .pipeline import (
+    build_velocity_ctx,
     get_ideogram4_sigmas,
     pad_text_features,
     predict_velocity,
@@ -155,11 +156,10 @@ class Ideogram46Pipeline:
         has_refs = ref_tokens is not None and any(
             r is not None and r.shape[0] > 0 for r in ref_tokens
         )
-        cond_feats, cond_mask = pad_text_features(
-            model.text_features_for_references(conditional_embeds, ref_tokens),
-            device,
-            dtype,
+        cond_features = model.text_features_for_references(
+            conditional_embeds, ref_tokens
         )
+        cond_feats, cond_mask = pad_text_features(cond_features, device, dtype)
         # The released model samples without guidance. A LoRA trained with
         # caption dropout can use it: the extra pass swaps in the negative
         # prompt and keeps the references.
@@ -171,22 +171,33 @@ class Ideogram46Pipeline:
                 "cache time was <= 1). Lower guidance_scale or set the "
                 "sample's guidance above 1 so phase 2 caches the negative."
             )
-        if do_cfg:
-            uncond_feats, uncond_mask = pad_text_features(
-                model.text_features_for_references(unconditional_embeds, ref_tokens),
-                device,
-                dtype,
-            )
         refs = dict(ref_tokens=ref_tokens, ref_grids=ref_grids) if has_refs else {}
+        # [text | refs] region is step-invariant: build the pack once per
+        # branch and let predict_velocity refresh only the image rows
+        cond_ctx = build_velocity_ctx(
+            transformer, latents.to(dtype), cond_feats, cond_mask,
+            text_lengths=[f.shape[0] for f in cond_features], **refs,
+        )
+        if do_cfg:
+            uncond_features = model.text_features_for_references(
+                unconditional_embeds, ref_tokens
+            )
+            uncond_feats, uncond_mask = pad_text_features(uncond_features, device, dtype)
+            uncond_ctx = build_velocity_ctx(
+                transformer, latents.to(dtype), uncond_feats, uncond_mask,
+                text_lengths=[f.shape[0] for f in uncond_features], **refs,
+            )
 
         for sigma, sigma_next in zip(sigmas[:-1], sigmas[1:]):
             t01 = sigma.expand(latents.shape[0])
             v = predict_velocity(
-                transformer, latents.to(dtype), t01, cond_feats, cond_mask, **refs
+                transformer, latents.to(dtype), t01, cond_feats, cond_mask,
+                ctx=cond_ctx, **refs
             )
             if do_cfg:
                 v_uncond = predict_velocity(
-                    transformer, latents.to(dtype), t01, uncond_feats, uncond_mask, **refs
+                    transformer, latents.to(dtype), t01, uncond_feats, uncond_mask,
+                    ctx=uncond_ctx, **refs
                 )
                 v = v_uncond + guidance_scale * (v - v_uncond)
             latents = latents + v.to(torch.float32) * (sigma_next - sigma)

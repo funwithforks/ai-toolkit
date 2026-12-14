@@ -150,8 +150,9 @@ class Ideogram4RMSNorm(nn.Module):
 
 def _build_flash_meta(
     segment_ids: torch.Tensor,
+    seg_range: Optional[tuple[int, int]] = None,
 ) -> tuple[torch.Tensor, int, torch.Tensor, torch.Tensor]:
-    """Derive Flash Attention 2 packing metadata from segment ids.
+    """Derive Flash Attention packing metadata from segment ids.
 
     Tokens attend to each other iff they share a ``(batch_row, segment_id)``
     group, exactly matching the SDPA block-diagonal mask. The groups are NOT
@@ -163,16 +164,25 @@ def _build_flash_meta(
     its inverse so the attention output can be scattered back to the original
     token order.
 
+    ``seg_range`` (min, max) lets a caller that constructed the ids hand the
+    value range over host-side; without it the range costs two device->host
+    syncs per model forward.
+
     Returns ``(cu_seqlens, max_seqlen, order, inv_order)`` where ``order`` and
     ``inv_order`` index the flattened ``(B * L,)`` token axis.
     """
     batch_size, _ = segment_ids.shape
     device = segment_ids.device
 
-    # Unique group id per (row, segment). Shift so the -1 pad segment is >= 0.
+    # Unique group id per (row, segment). Shift so the pad segment is >= 0.
     seg = segment_ids.to(torch.long)
-    seg_shifted = seg - int(seg.min())
-    num_seg = int(seg_shifted.max()) + 1
+    if seg_range is None:
+        lo = int(seg.min())
+        hi = int(seg.max())
+    else:
+        lo, hi = seg_range
+    seg_shifted = seg - lo
+    num_seg = hi - lo + 1
     row = torch.arange(batch_size, device=device).unsqueeze(1)
     group = (row * num_seg + seg_shifted).reshape(-1)
 
@@ -577,6 +587,7 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         segment_ids: torch.Tensor,
         indicator: torch.Tensor,
         ref_latents: torch.Tensor | None = None,
+        flash_meta: tuple | None = None,
     ) -> torch.Tensor:
         """Velocity prediction.
 
@@ -593,6 +604,9 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
             or (Ideogram 4.6) INPUT_IMAGE_LATENT_INDICATOR.
           ref_latents: (B, L, ref_in_channels) clean reference image latents, Ideogram
             4.6 only. None runs without references.
+          flash_meta: prebuilt (cu_seqlens, max_seqlen, order, inv_order) from a
+            caller-held pack (build_velocity_ctx); built from segment_ids when
+            omitted.
 
         Returns:
           (B, L, in_channels) velocity prediction in float32. Only the positions
@@ -663,7 +677,14 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         # block structure through cu_seqlens instead.
         if self.attention_backend in ("flash", "varlen"):
             attn_mask = None
-            flash_meta = _build_flash_meta(segment_ids)
+            if flash_meta is None:
+                # the packers only ever write {1, SEQUENCE_PADDING_INDICATOR}
+                # segment ids; hand the range over so the meta build costs no
+                # device->host syncs
+                flash_meta = _build_flash_meta(
+                    segment_ids,
+                    seg_range=(SEQUENCE_PADDING_INDICATOR, 1),
+                )
         else:
             attn_mask = (
                 segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)
