@@ -229,6 +229,39 @@ class Ideogram46Model(Ideogram4Model):
             # live assistant on the loaded (pre-quantized) DiT, before the
             # standard post-load policy touches it -- H3's call point
             self.load_training_adapter(transformer)
+        # Blackwell training policy on the shipped convrot linears, the
+        # krea2/H3 per-model block: dequant-free int8 STE input-gradient
+        # backward (the dx GEMM rides the int8 tensor cores instead of
+        # materializing a bf16 dequantized weight). Default ON: paired
+        # 60-step runs at the production bucket measured 2045.6 vs 1833.3
+        # ms/step (+11.6%) with matching loss. The tl.dot lora-fold epilogue
+        # stays default OFF here: with it enabled the run died at step 18
+        # with SIGBUS inside the kernel and it showed no speed gain, so the
+        # H3 verdict does not transfer to this model's shapes.
+        if self.model_config.model_kwargs.get("int8_bwd", True):
+            n = 0
+            for m in transformer.modules():
+                if getattr(m, "cr8_qdata", None) is not None:
+                    m.cr8_bwd_mode = "int8"
+                    n += 1
+            if n:
+                self.print_and_status_update(
+                    f"  - int8 STE input-gradient backward enabled on {n} "
+                    f"quantized linears (upstream grads quantized to int8; "
+                    f"set model_kwargs int8_bwd=false for the eager backward)"
+                )
+        if self.model_config.model_kwargs.get("int8_epi_dot", False):
+            n = 0
+            for m in transformer.modules():
+                if getattr(m, "cr8_qdata", None) is not None:
+                    m.cr8_epi_dot = True
+                    n += 1
+            if n:
+                self.print_and_status_update(
+                    f"  - int8 lora-fold epilogue using the tl.dot kernel on "
+                    f"{n} quantized linears (set model_kwargs "
+                    f"int8_epi_dot=false for the elementwise kernel)"
+                )
         return transformer
 
     def _load_text_encoder(self):

@@ -41,15 +41,40 @@ _kit = TrainerKit(
             desc="model.qtype: convrot8 ranks *convrot* files first; auto "
                  "keeps the precision-agnostic ranking (bf16 first)",
         ),
+        "int8_bwd": Param(
+            "bool", default=True,
+            desc="model_kwargs.int8_bwd: dequant-free int8 STE input-gradient "
+                 "backward on the convrot linears (the krea2/H3 rail); false "
+                 "runs the eager backward (bf16 dequantized weight GEMMs)",
+        ),
+        "int8_epi_dot": Param(
+            "bool", default=False,
+            desc="model_kwargs.int8_epi_dot: tensor-core (tl.dot) lora-fold "
+                 "epilogue on the convrot linears; default off -- this model "
+                 "SIGBUS-faulted inside that kernel in testing",
+        ),
+        "varlen_attn": Param(
+            "enum", default="native", choices=("native", "varlen"),
+            desc="model_kwargs.attention_backend: varlen runs the packed "
+                 "flash kernels over the segment groups; native keeps the "
+                 "masked SDPA path (wired with the ideogram varlen rail)",
+        ),
     },
     switches={
         "quantize": _M + ".quantize",
         "qtype": _M + ".qtype",
+        "int8_bwd": _M + ".model_kwargs.int8_bwd",
+        "int8_epi_dot": _M + ".model_kwargs.int8_epi_dot",
+        "varlen_attn": _M + ".model_kwargs.attention_backend",
     },
     extra_flags=lambda params: [
         *([] if params.get("quantize", True) else ["nofp8"]),
         *([] if params.get("qtype", "convrot8") == "convrot8"
           else ["qtype_" + params["qtype"]]),
+        *(["i8bwd"] if params.get("int8_bwd", True) else ["eagerbwd"]),
+        *([] if params.get("int8_epi_dot", True) else ["epiold"]),
+        *(["varlen"] if params.get("varlen_attn", "native") == "varlen"
+          else []),
     ],
     extra_markers={
         # model-owned phase-2 projection: loaded with a reason, freed at
