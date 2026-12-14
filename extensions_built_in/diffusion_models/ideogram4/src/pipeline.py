@@ -429,6 +429,7 @@ def predict_velocity(
         position_ids=ctx["position_ids"],
         segment_ids=ctx["segment_ids"],
         indicator=ctx["indicator"],
+        sol3_prefix=cond_len,
         **({} if ctx["ref_latents"] is None else {"ref_latents": ctx["ref_latents"]}),
         **({} if ctx["flash_meta"] is None else {"flash_meta": ctx["flash_meta"]}),
     )

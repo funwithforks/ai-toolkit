@@ -54,7 +54,8 @@ def _report_footprint(q, route, covariance, gamma):
           f"(shape {tuple(q.shape)}, cov_gamma={gamma})")
 
 
-def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None, lse=None):
+def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None,
+            lse=None, launch=None):
     q, k, v = (x.contiguous() for x in (q, k, v))
     if not 0 <= prefix_tokens < q.shape[1] or (prefix_tokens and dense is None):
         raise ValueError("A protected prefix requires the native dense-query callback")
@@ -67,7 +68,13 @@ def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None,
         route = make_route(q, k, v, cfg, prefix_tokens)
         covariance = sol3_kv_covariance.global_covariance(k, v, prefix_tokens) if gamma else None
         _report_footprint(q, route, covariance, gamma)
-        bk, warps = _PROFILE.joint_launch if state.optimized else (128, 8)
+        if launch is not None:
+            # an integrating model's own (block_k, warps) policy; the profile
+            # tuple is the inherited starting point, never a verdict for a
+            # different head geometry
+            bk, warps = launch
+        else:
+            bk, warps = _PROFILE.joint_launch if state.optimized else (128, 8)
         out = compact.attention(
             q, k, v, route, prefix_tokens=prefix_tokens, dense=dense,
             bk=bk, warps=warps, covariance=covariance, cov_gamma=gamma,

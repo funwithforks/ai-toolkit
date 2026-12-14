@@ -14,13 +14,18 @@ def _validate(q, k, v, *, contiguous):
     if (
         q.ndim != 4
         or q.shape[0] != 1
-        or q.shape[-1] != 128
+        or q.shape[-1] not in (128, 256)
         or not q.shape[1]
         or not q.shape[2]
         or q.shape != k.shape
         or q.shape != v.shape
     ):
-        raise ValueError("q, k and v must have the same [1, T, H, 128] shape with positive T and H")
+        raise ValueError(
+            "q, k and v must have the same [1, T, H, D] shape with positive "
+            "T and H and D in (128, 256); the 256 head width requires an "
+            "integrating model's launch policy (block_k <= 64) to stay "
+            "within the SM120 shared-memory budget"
+        )
     if not q.is_cuda or any(x.device != q.device or x.dtype != torch.bfloat16 for x in (q, k, v)):
         raise ValueError("q, k and v must be BF16 tensors on the same CUDA device")
     if contiguous and any(not x.is_contiguous() for x in (q, k, v)):
@@ -64,6 +69,11 @@ def _forward(q, k, v, *, model=None, counters=None, **options):
                 else:
                     options["prefix_tokens"] = prefix_tokens
         if capability == (8, 0):
+            if options.get("launch") is not None:
+                raise ValueError(
+                    "launch=(block_k, warps) is an SM120 joint-walk policy; "
+                    "the SM80 backend selects its own"
+                )
             from .backends.sm80.attention import forward
 
             return forward(q, k, v, model=model or "wan", counters=counters, public_qkv=model is None, **options)
@@ -72,20 +82,23 @@ def _forward(q, k, v, *, model=None, counters=None, **options):
         return forward(q, k, v, counters=counters, **options)
 
 
-def sol3_attn(q, k, v, *, prefix_tokens=0, dense=None, gamma=None):
+def sol3_attn(q, k, v, *, prefix_tokens=0, dense=None, gamma=None, launch=None):
     """Compute forward-only, bidirectional attention on SM80 or SM120.
 
-    Inputs are contiguous CUDA BF16 tensors of shape [1, T, H, 128].
-    Blocks overlapping the leading prefix are exact keys and values for video
-    queries. Prefix queries use dense attention over the full sequence via
-    PyTorch SDPA or dense(q_prefix, k, v). The callback may receive a slice of
-    the heads. Return a tensor with the query's shape, dtype and device.
-    gamma selects the covariance correction coefficient (the backend's
-    cov_gamma config); None keeps the backend default.
+    Inputs are contiguous CUDA BF16 tensors of shape [1, T, H, D], D in
+    (128, 256). Blocks overlapping the leading prefix are exact keys and
+    values for video queries. Prefix queries use dense attention over the
+    full sequence via PyTorch SDPA or dense(q_prefix, k, v). The callback
+    may receive a slice of the heads. Return a tensor with the query's
+    shape, dtype and device. gamma selects the covariance correction
+    coefficient (the backend's cov_gamma config); None keeps the backend
+    default. launch=(block_k, warps) is an integrating model's own kernel
+    policy for the SM120 joint walk (the profile tuple is a starting
+    point, never a verdict for a different head geometry).
     """
     config = None if gamma is None else {"cov_gamma": float(gamma)}
     output, _route = _forward(q, k, v, prefix_tokens=prefix_tokens, dense=dense,
-                              config=config)
+                              config=config, launch=launch)
     return output
 
 

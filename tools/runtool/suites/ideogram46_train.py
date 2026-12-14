@@ -59,6 +59,12 @@ _kit = TrainerKit(
                  "flash kernels over the segment groups; native keeps the "
                  "masked SDPA path (wired with the ideogram varlen rail)",
         ),
+        "sol3_attn": Param(
+            "bool", default=False,
+            desc="model_kwargs.sol3_attn: sparse sol3 joint-walk overlay for "
+                 "no-grad sampling forwards above the measured token gate; "
+                 "training steps keep the varlen rail either way",
+        ),
     },
     switches={
         "quantize": _M + ".quantize",
@@ -66,6 +72,7 @@ _kit = TrainerKit(
         "int8_bwd": _M + ".model_kwargs.int8_bwd",
         "int8_epi_dot": _M + ".model_kwargs.int8_epi_dot",
         "varlen_attn": _M + ".model_kwargs.attention_backend",
+        "sol3_attn": _M + ".model_kwargs.sol3_attn",
     },
     extra_flags=lambda params: [
         *([] if params.get("quantize", True) else ["nofp8"]),
@@ -75,6 +82,7 @@ _kit = TrainerKit(
         *([] if params.get("int8_epi_dot", True) else ["epiold"]),
         *(["varlen"] if params.get("varlen_attn", "native") == "varlen"
           else []),
+        *(["sol3"] if params.get("sol3_attn", False) else []),
     ],
     extra_markers={
         # model-owned phase-2 projection: loaded with a reason, freed at
@@ -95,6 +103,8 @@ _kit = TrainerKit(
         "varlen_active": r"\[ideogram-varlen\] packed flash attention active",
         # the fused Triton RoPE rail is actually in use
         "rope_active": r"\[ideogram-rope\] fused Triton RoPE active",
+        # the sol3 sparse sampling overlay routed a no-grad forward
+        "sol3_active": r"\[ideogram-sol3\] sparse sampling active",
     },
 )
 
