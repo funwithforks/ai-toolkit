@@ -91,6 +91,8 @@ _kit = TrainerKit(
         # DiT (model_config.assistant_lora_path; H3 rail print from
         # Ideogram46Model.load_training_adapter)
         "assistant_load": r"Assistant LoRA: .* \(rank \d+\)",
+        # the packed flash varlen attention rail is actually in use
+        "varlen_active": r"\[ideogram-varlen\] packed flash attention active",
     },
 )
 

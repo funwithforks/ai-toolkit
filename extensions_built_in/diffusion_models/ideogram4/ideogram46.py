@@ -262,6 +262,15 @@ class Ideogram46Model(Ideogram4Model):
                     f"{n} quantized linears (set model_kwargs "
                     f"int8_epi_dot=false for the elementwise kernel)"
                 )
+        # attention rail: the packed flash varlen kernels carry the
+        # block-diagonal segment structure through cu_seqlens; the masked
+        # SDPA path lands on sm80 mem-efficient kernels at this model's
+        # head shape. model_kwargs attention_backend selects; "native"
+        # restores the masked path.
+        backend = str(
+            self.model_config.model_kwargs.get("attention_backend", "varlen")
+        ).lower()
+        transformer.set_attention_backend(backend)
         return transformer
 
     def _load_text_encoder(self):

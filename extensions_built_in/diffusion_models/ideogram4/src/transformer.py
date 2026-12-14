@@ -22,16 +22,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-try:
-    from flash_attn import flash_attn_varlen_func
-
-    _FLASH_ATTN_AVAILABLE = True
-except ImportError:
-    flash_attn_varlen_func = None
-    _FLASH_ATTN_AVAILABLE = False
-
-# Supported attention backends. "native" -> SDPA, "flash" -> Flash Attention 2.
-ATTENTION_BACKENDS = ("native", "flash")
+# Supported attention backends. "native" -> SDPA with the dense block mask,
+# "varlen" (alias "flash") -> the packed flash varlen kernels over cu_seqlens.
+ATTENTION_BACKENDS = ("native", "varlen", "flash")
 
 # Per-token role indicators used inside the packed sequence.
 SEQUENCE_PADDING_INDICATOR = -1
@@ -235,8 +228,10 @@ class Ideogram4Attention(nn.Module):
 
         q, k = _apply_rotary_pos_emb(q, k, cos, sin)
 
-        if self.attention_backend == "flash":
-            # Flash Attention 2 takes packed (total_tokens, num_heads, head_dim)
+        if self.attention_backend in ("flash", "varlen"):
+            from .flash_varlen import flash_varlen_sdpa
+
+            # Flash Attention takes packed (total_tokens, num_heads, head_dim)
             # tensors and expresses the block-diagonal structure via cu_seqlens
             # over contiguous ranges. The attention groups aren't contiguous in
             # the packed layout, so we reorder tokens into their groups, run
@@ -248,15 +243,13 @@ class Ideogram4Attention(nn.Module):
             qf = qf.index_select(0, order)
             kf = kf.index_select(0, order)
             vf = vf.index_select(0, order)
-            out = flash_attn_varlen_func(
+            out = flash_varlen_sdpa(
                 qf,
                 kf,
                 vf,
-                cu_seqlens_q=cu_seqlens,
-                cu_seqlens_k=cu_seqlens,
-                max_seqlen_q=max_seqlen,
-                max_seqlen_k=max_seqlen,
-                causal=False,
+                cu_seqlens,
+                max_seqlen,
+                self.head_dim**-0.5,
             )
             out = out.index_select(0, inv_order)
             out = out.reshape(batch_size, seq_len, self.hidden_size)
@@ -539,9 +532,9 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         """Select the attention implementation.
 
         Args:
-          backend: "native" for ``F.scaled_dot_product_attention`` or "flash"
-            for Flash Attention 2 (``flash_attn_varlen_func``). Selecting "flash"
-            requires the ``flash_attn`` package to be installed.
+          backend: "native" for ``F.scaled_dot_product_attention``, or
+            "varlen" (alias "flash") for the packed flash varlen kernels
+            (aten pytorch_flash, through ``.flash_varlen``).
         """
         backend = backend.lower()
         if backend not in ATTENTION_BACKENDS:
@@ -549,12 +542,15 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
                 f"Unknown attention backend {backend!r}. "
                 f"Expected one of {ATTENTION_BACKENDS}."
             )
-        if backend == "flash" and not _FLASH_ATTN_AVAILABLE:
-            raise RuntimeError(
-                "Flash attention 2 backend requested but the `flash_attn` package "
-                "is not installed. Install it with `pip install flash-attn` or use "
-                "the 'native' backend."
-            )
+        if backend in ("flash", "varlen"):
+            from .flash_varlen import varlen_ok
+
+            if not varlen_ok():
+                raise RuntimeError(
+                    "Varlen attention backend requested but disabled "
+                    "(IDEO_VARLEN_ATTN=0); use the 'native' backend."
+                )
+            backend = "varlen"
         self.attention_backend = backend
         for layer in self.layers:
             layer.attention.attention_backend = backend
@@ -653,7 +649,7 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         # Block-diagonal mask from segment ids: (B, 1, L, L), True = attend.
         # Only built for the native (SDPA) backend; flash expresses the same
         # block structure through cu_seqlens instead.
-        if self.attention_backend == "flash":
+        if self.attention_backend in ("flash", "varlen"):
             attn_mask = None
             flash_meta = _build_flash_meta(segment_ids)
         else:
