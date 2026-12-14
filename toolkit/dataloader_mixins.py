@@ -2414,14 +2414,11 @@ class LatentCachingMixin:
                     ref_w, ref_h = img.size
                     ph, pw = self.sd.get_control_reference_size(
                         ref_w, ref_h, target_h, target_w)
+                    # universal resize filter: lanczos (no-op at identical
+                    # size); PIL stays in [0, 1], so no overshoot clamp is
+                    # needed once the torch interpolate path is gone
+                    img = _resize_lanczos(img, pw, ph)
                     pixels = to_tensor(img).to(device, torch.float32)
-                    # bicubic to the sized target, [0, 1] -> [-1, 1], single frame
-                    pixels = torch.nn.functional.interpolate(
-                        pixels[None],
-                        size=(ph, pw),
-                        mode="bicubic",
-                        antialias=True,
-                    )[0].clamp(0.0, 1.0)
                     frames = (pixels * 2.0 - 1.0).unsqueeze(1).unsqueeze(0)
                     with torch.no_grad():
                         latent = self.sd.encode_control_reference(frames)
