@@ -91,9 +91,20 @@ class Ideogram46Model(Ideogram4Model):
     # Loading -- all three legs run through PhasedLoadMixin; the door
     # resolves files, the component loaders stream weights.
     # ------------------------------------------------------------------
+    def _rank_qtype(self, te: bool = False):
+        # the shipped-variant preference the door ranks by: mirrors
+        # component_load_kwargs' policy (qtype only when the matching
+        # quantize flag is set; otherwise the precision-agnostic ranking)
+        mc = self.model_config
+        if te:
+            return mc.qtype_te if mc.quantize_te else None
+        return mc.qtype if mc.quantize else None
+
     def _load_transformer(self) -> Ideogram4Transformer2DModel:
         self.print_and_status_update("Loading transformer")
-        dit_path = self._resolve_comfy_file("transformer", Ideogram4Transformer2DModel)
+        dit_path = self._resolve_comfy_file(
+            "transformer", Ideogram4Transformer2DModel, qtype=self._rank_qtype()
+        )
         # the mixin loader derives depth/widths/ref path from the checkpoint
         # (aitk_config_from_state_dict), folds the diffusers qkv layout, and
         # drops llm_cond_norm/llm_cond_proj for a reference-path checkpoint:
@@ -121,7 +132,9 @@ class Ideogram46Model(Ideogram4Model):
         # door-resolved comfy repack; the tokenizer/processor side comes from
         # the hub repo (the single file carries weights only) -- the krea2 rail
         te_path = self.model_config.model_kwargs.get("text_encoder_path") or (
-            self._resolve_comfy_file("text_encoder", Qwen3VLModelEncoder)
+            self._resolve_comfy_file(
+                "text_encoder", Qwen3VLModelEncoder, qtype=self._rank_qtype(te=True)
+            )
         )
         self.print_and_status_update(f"Loading Qwen3-VL text encoder from {te_path}")
         tokenizer_src = te_path if os.path.isdir(te_path) else QWEN3_VL_PATH
@@ -172,7 +185,7 @@ class Ideogram46Model(Ideogram4Model):
 
         self.print_and_status_update(f"Loading text projection - {reason}")
         dit_path = self._resolve_comfy_file(
-            "transformer", Ideogram4Transformer2DModel
+            "transformer", Ideogram4Transformer2DModel, qtype=self._rank_qtype()
         )
         src = WeightSource.open(dit_path)
         out_dim, in_dim = src.tensor_meta("llm_cond_proj.weight").shape
