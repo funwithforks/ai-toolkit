@@ -4,6 +4,10 @@ Ported from the reference ``modeling_ideogram4.py`` for ai-toolkit. The
 transformer consumes Qwen3-VL hidden states and flow-matching noise tokens
 (packed into a single sequence) and produces velocity predictions on the image
 latent tokens.
+
+Ideogram 4.6 is the same backbone plus a reference-image input path
+(``ref_latent_proj`` + ``reference_latent_indicator``); it is built when
+``config.ref_in_channels`` is non-zero.
 """
 
 from __future__ import annotations
@@ -33,6 +37,8 @@ ATTENTION_BACKENDS = ("native", "flash")
 SEQUENCE_PADDING_INDICATOR = -1
 OUTPUT_IMAGE_INDICATOR = 2
 LLM_TOKEN_INDICATOR = 3
+# Ideogram 4.6: clean reference image latent tokens.
+INPUT_IMAGE_LATENT_INDICATOR = 5
 
 # Image grid coordinates start at this offset so they never collide with text
 # token indices (text positions start at 0 and never exceed max_text_tokens).
@@ -53,9 +59,18 @@ class Ideogram4Config:
     # Latent dimension after patchification: ae_channels (32) * patch_size**2 (4) = 128.
     in_channels: int = 128
 
+    # Ideogram 4.6 reference tokens: ae_channels (32) * reference patch**2 (16) = 512.
+    # 0 = no reference path (Ideogram 4).
+    ref_in_channels: int = 0
+
     # Hidden size of Qwen3-VL-8B-Instruct multiplied by the number of extracted layers.
     # Qwen3-VL hidden size = 4096
     llm_features_dim: int = 4096 * len(QWEN3_VL_ACTIVATION_LAYERS)
+
+    # True = the text branch receives already-projected (emb_dim) tokens: the
+    # llm_cond_norm/llm_cond_proj tensors are not built or loaded, and the
+    # embed caches carry their outputs. Default False keeps the raw-tap path.
+    preprojected_llm: bool = False
 
     rope_theta: int = 5_000_000
     mrope_section: tuple[int, ...] = (24, 20, 20)
@@ -365,11 +380,103 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         return ["layers"]
 
     def get_offload_ignore_modules(self):
-        return [
-            self.rotary_emb.inv_freq,
-            self.input_proj,
-            self.llm_cond_proj,
-        ]
+        modules = [self.rotary_emb.inv_freq, self.input_proj]
+        if self.llm_cond_proj is not None:
+            modules.append(self.llm_cond_proj)
+        if self.ref_latent_proj is not None:
+            modules.append(self.ref_latent_proj)
+        return modules
+
+    @classmethod
+    def convert_state_dict_on_load(cls, state_dict):
+        """Diffusers-layout checkpoints (Ideogram 4.6 ships one) split the
+        attention projections into ``to_q``/``to_k``/``to_v`` and name the
+        output ``to_out.0``; this module fuses them as ``qkv`` (row order q,
+        k, v) and ``o``.
+
+        A checkpoint carrying the 4.6 reference path also has its text
+        projection folded into the embed caches (the holder reads those two
+        tensors separately at cache-build time), so the projection tensors
+        are dropped here and the model is built without them."""
+        is_46 = "ref_latent_proj.weight" in state_dict
+        out = {}
+        for key, value in state_dict.items():
+            if key.endswith(".attention.to_q.weight"):
+                base = key[: -len("to_q.weight")]
+                out[base + "qkv.weight"] = torch.cat(
+                    [
+                        value,
+                        state_dict[base + "to_k.weight"],
+                        state_dict[base + "to_v.weight"],
+                    ],
+                    dim=0,
+                )
+            elif key.endswith((".attention.to_k.weight", ".attention.to_v.weight")):
+                continue
+            elif key.endswith(".attention.to_out.0.weight"):
+                out[key[: -len("to_out.0.weight")] + "o.weight"] = value
+            elif (
+                is_46
+                and key.startswith(("llm_cond_norm.", "llm_cond_proj."))
+            ):
+                continue
+            else:
+                out[key] = value
+        return out
+
+    @classmethod
+    def aitk_config_from_state_dict(cls, state_dict):
+        """Size the model from the checkpoint: depth, widths and whether the
+        Ideogram 4.6 reference path is present."""
+        layers = {
+            int(k.split(".")[1]) for k in state_dict if k.startswith("layers.")
+        }
+        emb_dim, in_channels = state_dict["input_proj.weight"].shape
+        head_dim = state_dict["layers.0.attention.norm_q.weight"].shape[0]
+        ref_proj = state_dict.get("ref_latent_proj.weight")
+        llm_proj = state_dict.get("llm_cond_proj.weight")
+        return Ideogram4Config(
+            emb_dim=emb_dim,
+            num_layers=len(layers),
+            num_heads=emb_dim // head_dim,
+            intermediate_size=state_dict["layers.0.feed_forward.w1.weight"].shape[0],
+            adanln_dim=state_dict["adaln_proj.weight"].shape[0],
+            in_channels=in_channels,
+            ref_in_channels=0 if ref_proj is None else ref_proj.shape[1],
+            llm_features_dim=4096 * len(QWEN3_VL_ACTIVATION_LAYERS)
+            if llm_proj is None
+            else llm_proj.shape[1],
+        )
+
+    @classmethod
+    def aitk_config_from_weight_source(cls, src):
+        """Header-only sizing: same facts as ``aitk_config_from_state_dict``
+        answered from ``tensor_meta`` with no tensor data read, so a holder
+        can size the model before streaming it."""
+        layer_ids = set()
+        for k in src.keys():
+            if k.startswith("layers."):
+                layer_ids.add(int(k.split(".")[1]))
+        emb_dim, in_channels = src.tensor_meta("input_proj.weight").shape
+        head_dim = src.tensor_meta("layers.0.attention.norm_q.weight").shape[0]
+        keys = set(src.keys())
+        ref_proj = "ref_latent_proj.weight" in keys
+        if "llm_cond_proj.weight" in keys:
+            llm_features_dim = src.tensor_meta("llm_cond_proj.weight").shape[1]
+        else:
+            llm_features_dim = 4096 * len(QWEN3_VL_ACTIVATION_LAYERS)
+        return Ideogram4Config(
+            emb_dim=emb_dim,
+            num_layers=len(layer_ids),
+            num_heads=emb_dim // head_dim,
+            intermediate_size=src.tensor_meta(
+                "layers.0.feed_forward.w1.weight"
+            ).shape[0],
+            adanln_dim=src.tensor_meta("adaln_proj.weight").shape[0],
+            in_channels=in_channels,
+            ref_in_channels=512 if ref_proj else 0,
+            llm_features_dim=llm_features_dim,
+        )
 
     def __init__(self, config: Ideogram4Config) -> None:
         super().__init__()
@@ -380,14 +487,30 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         head_dim = config.emb_dim // config.num_heads
 
         self.input_proj = nn.Linear(config.in_channels, config.emb_dim, bias=True)
-        self.llm_cond_norm = Ideogram4RMSNorm(config.llm_features_dim, eps=1e-6)
-        self.llm_cond_proj = nn.Linear(
-            config.llm_features_dim, config.emb_dim, bias=True
-        )
+        if config.preprojected_llm:
+            # the embed caches carry the norm+proj output; the tensors are
+            # neither built nor loaded (see convert_state_dict_on_load)
+            self.llm_cond_norm = None
+            self.llm_cond_proj = None
+        else:
+            self.llm_cond_norm = Ideogram4RMSNorm(
+                config.llm_features_dim, eps=1e-6
+            )
+            self.llm_cond_proj = nn.Linear(
+                config.llm_features_dim, config.emb_dim, bias=True
+            )
         self.t_embedding = Ideogram4EmbedScalar(config.emb_dim, input_range=(0.0, 1.0))
         self.adaln_proj = nn.Linear(config.emb_dim, config.adanln_dim, bias=True)
 
         self.embed_image_indicator = nn.Embedding(2, config.emb_dim)
+
+        self.ref_latent_proj = None
+        self.reference_latent_indicator = None
+        if config.ref_in_channels > 0:
+            self.ref_latent_proj = nn.Linear(
+                config.ref_in_channels, config.emb_dim, bias=True
+            )
+            self.reference_latent_indicator = nn.Embedding(2, config.emb_dim)
 
         self.rotary_emb = Ideogram4MRoPE(
             head_dim=head_dim,
@@ -461,16 +584,23 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
         position_ids: torch.Tensor,
         segment_ids: torch.Tensor,
         indicator: torch.Tensor,
+        ref_latents: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Velocity prediction.
 
         Args:
-          llm_features: (B, L, llm_features_dim) Qwen3-VL conditioning features.
+          llm_features: (B, L, llm_features_dim) Qwen3-VL conditioning features
+            — or (B, L, emb_dim) already-projected conditioning when the model
+            is configured ``preprojected_llm`` (the embed caches carry the
+            norm+proj output).
           x: (B, L, in_channels) noise tokens.
           t: (B,) or (B, L) flow-matching time in [0, 1].
           position_ids: (B, L, 3) (t, h, w) positions for MRoPE.
           segment_ids: (B, L) sample id within a packed batch.
-          indicator: (B, L) per-token role: LLM_TOKEN_INDICATOR or OUTPUT_IMAGE_INDICATOR.
+          indicator: (B, L) per-token role: LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR
+            or (Ideogram 4.6) INPUT_IMAGE_LATENT_INDICATOR.
+          ref_latents: (B, L, ref_in_channels) clean reference image latents, Ideogram
+            4.6 only. None runs without references.
 
         Returns:
           (B, L, in_channels) velocity prediction in float32. Only the positions
@@ -502,8 +632,19 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
             t_cond = t_cond.unsqueeze(1)
         adaln_input = F.silu(self.adaln_proj(t_cond))
 
-        llm_features = self.llm_cond_norm(llm_features)
-        llm_features = self.llm_cond_proj(llm_features) * llm_token_mask
+        if self.llm_cond_proj is None:
+            if llm_features.shape[-1] != self.config.emb_dim:
+                raise ValueError(
+                    f"llm_features width {llm_features.shape[-1]} != emb_dim "
+                    f"{self.config.emb_dim}: raw tap features were handed to a "
+                    "preprojected transformer (expected the projected width "
+                    "carried by the embed caches)"
+                )
+            # preprojected rail: the norm+proj result arrives from the cache;
+            # the mask was already applied above
+        else:
+            llm_features = self.llm_cond_norm(llm_features)
+            llm_features = self.llm_cond_proj(llm_features) * llm_token_mask
 
         h = x + llm_features
 
@@ -511,6 +652,15 @@ class Ideogram4Transformer2DModel(nn.Module, OstrisModelMixin):
             (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long)
         )
         h = h + image_indicator_embedding
+
+        if self.ref_latent_proj is not None:
+            is_ref = indicator == INPUT_IMAGE_LATENT_INDICATOR
+            if ref_latents is not None:
+                ref_mask = is_ref.to(h.dtype).unsqueeze(-1)
+                ref_latents = ref_latents.to(param_dtype) * ref_mask
+                h = h + self.ref_latent_proj(ref_latents) * ref_mask
+            # added at every position (index 0 off the reference tokens)
+            h = h + self.reference_latent_indicator(is_ref.to(torch.long))
 
         cos, sin = self.rotary_emb(position_ids)
         cos = cos.to(h.dtype)
