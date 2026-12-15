@@ -2117,7 +2117,6 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
     additionalSections: [
       "model.low_vram",
       "model.layer_offloading",
-      "ideogram_4_prompt",
       "model.unconditional_lora_path",
     ],
     hasMultiLinePrompts: true,
@@ -2165,7 +2164,6 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "sample.multi_ctrl_imgs",
       "model.low_vram",
       "model.layer_offloading",
-      "ideogram_4_prompt",
       "model.assistant_lora_path",
     ],
     hasMultiLinePrompts: true,

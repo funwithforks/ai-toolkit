@@ -93,11 +93,6 @@ Transcribe only what is actually sung. Be decisive. No preamble, no explanations
 const mossMusicCaptionPrompt = "Write a prompt that a text-to-music generator could use to recreate this track. One paragraph, under 80 words: genre, mood, instrumentation, tempo feel, production style, vocal style. No timestamps, section timings, chord names, or lyric quotes.";
 const mossMusicTagsPrompt = "Describe this music as a single line of comma-separated style tags: genre, mood, vocal type and delivery, lead instruments, production style, tempo feel, era. Lowercase tags only, no sentences.";
 
-// Editable ADDITIONAL INSTRUCTIONS block injected into the Ideogram system prompt.
-// Users can tweak this for dataset-specific guidance without altering the fixed
-// output contract, element/background rules, or bbox format.
-const defaultIdeogramCaptionPrompt = "Describe only what is actually visible in the image — never invent, add, or infer content that is not present. Identify the medium (photograph, illustration, 3D render, or graphic design) and name any recognizable people, brands, characters, or landmarks. Be decisive and specific: commit to one concrete value per attribute (one color, one material, one pose) and avoid hedging. Transcribe every piece of legible text verbatim.";
-
 export const captionerTypes: CaptionOption[] = [
     {
         name: 'AceStepCaptioner',
@@ -292,32 +287,6 @@ export const captionerTypes: CaptionOption[] = [
             'caption.mtp',
             'caption.cuda_graph',
             'caption.vision_bf16',
-        ],
-    },
-    {
-        name: 'Ideogram4Captioner',
-        label: 'Ideogram 4 Captioner',
-        group: 'image',
-        hasMultiLinePrompts: true,
-        // The deconstruction JSON is long; the Python captioner also enforces this floor.
-        minNewTokens: 3072,
-        defaults: {
-            'config.process[0].caption.model_name_or_path': ['Qwen/Qwen3-VL-8B-Instruct', defaultNameOrPath],
-            'config.process[0].caption.extensions': [extensionsImage, defaultExtensions],
-            'config.process[0].caption.caption_prompt': [defaultIdeogramCaptionPrompt, undefined],
-            'config.process[0].caption.max_res': [512, undefined],
-            'config.process[0].caption.max_new_tokens': [4096, undefined],
-        },
-        name_or_path_options: [
-            { value: 'Qwen/Qwen3-VL-2B-Instruct', label: 'Qwen/Qwen3-VL-2B-Instruct' },
-            { value: 'Qwen/Qwen3-VL-4B-Instruct', label: 'Qwen/Qwen3-VL-4B-Instruct' },
-            { value: 'Qwen/Qwen3-VL-8B-Instruct', label: 'Qwen/Qwen3-VL-8B-Instruct' },
-            { value: 'Qwen/Qwen3-VL-30B-A3B-Instruct', label: 'Qwen/Qwen3-VL-30B-A3B-Instruct' },
-        ],
-        additionalSections: [
-            'caption.caption_prompt',
-            'caption.max_res',
-            'caption.max_new_tokens',
         ],
     },
 

@@ -40,8 +40,7 @@ type AdditionalSections =
   | 'model.assistant_lora_path'
   | 'model.unconditional_lora_path'
   | 'model.model_kwargs.kv_cache'
-  | 'model.model_kwargs.instruction'
-  | 'ideogram_4_prompt';
+  | 'model.model_kwargs.instruction';
 
 type ModelGroup = 'image' | 'instruction' | 'video' | 'experimental' | 'audio' | 'llm';
 

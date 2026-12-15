@@ -2,7 +2,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Dialog, DialogBackdrop, DialogPanel } from '@headlessui/react';
-import { Cog, SquareDashed } from 'lucide-react';
+import { Cog } from 'lucide-react';
 import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
 import classNames from 'classnames';
 import { openConfirm } from './ConfirmModal';
@@ -10,17 +10,6 @@ import { apiClient } from '@/utils/api';
 import { isVideo, isAudio, encodeFilePathForUrl } from '@/utils/basic';
 import AudioPlayer from './AudioPlayer';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
-import { BoundingBoxEditor, parseBoundingBoxes, extractBoxes } from './BoundingBoxOverlay';
-import IdeogramCaptionSidebar, { isIdeogramCaption } from './IdeogramCaptionSidebar';
-import datasetTemplates from '@/helpers/datasetTemplates';
-
-function safeParse(text: string): any {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
 
 interface Props {
   imgPath: string | null; // current image path
@@ -44,28 +33,12 @@ export default function DatasetImageViewer({
   const [caption, setCaption] = useState<string>('');
   const [savedCaption, setSavedCaption] = useState<string>('');
   const [isCaptionLoaded, setIsCaptionLoaded] = useState<boolean>(false);
-  const [showBoxes, setShowBoxes] = useState<boolean>(false);
-  const [selectedBoxIndex, setSelectedBoxIndex] = useState<number | null>(null);
-  const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const captionRef = useRef<string>('');
   const savedCaptionRef = useRef<string>('');
   const currentImgPathRef = useRef<string | null>(null);
   const captionAbortRef = useRef<AbortController | null>(null);
 
-  const isIdeogram = useMemo(() => isIdeogramCaption(caption), [caption]);
-
   useEffect(() => setMounted(true), []);
-
-  // Clear box selection / draw mode whenever the image changes.
-  useEffect(() => {
-    setSelectedBoxIndex(null);
-    setIsDrawing(false);
-  }, [imgPath]);
-
-  // Default to showing the editable boxes when an Ideogram caption is present.
-  useEffect(() => {
-    setShowBoxes(isIdeogram);
-  }, [isIdeogram, imgPath]);
 
   // open/close based on external value
   useEffect(() => {
@@ -239,57 +212,6 @@ export default function DatasetImageViewer({
     });
   }, [imgPath, onChange, refreshImages]);
 
-  // Mutate the caption JSON's element array, updating the textarea ONLY (no
-  // network). Persisting happens via the Save button / nav auto-save. Returns
-  // whatever the mutator returns.
-  const editCaption = useCallback(
-    (fn: (elements: any[], data: any) => any): any => {
-      let data: any;
-      try {
-        data = JSON.parse(caption);
-      } catch {
-        return undefined;
-      }
-      const elements = data?.compositional_deconstruction?.elements;
-      if (!Array.isArray(elements)) return undefined;
-      const result = fn(elements, data);
-      setCaption(JSON.stringify(data, null, 2));
-      return result;
-    },
-    [caption],
-  );
-
-  const handleBoxChange = useCallback(
-    (elementIndex: number, box: { y1: number; x1: number; y2: number; x2: number }) => {
-      editCaption(els => {
-        if (els[elementIndex]) els[elementIndex].bbox = [box.y1, box.x1, box.y2, box.x2];
-      });
-    },
-    [editCaption],
-  );
-
-  const handleDeleteBox = useCallback(
-    (elementIndex: number) => {
-      editCaption(els => {
-        els.splice(elementIndex, 1);
-      });
-      setSelectedBoxIndex(null);
-    },
-    [editCaption],
-  );
-
-  const handleCreateBox = useCallback(
-    (box: { y1: number; x1: number; y2: number; x2: number }) => {
-      const newIndex = editCaption(els => {
-        els.push({ type: 'obj', bbox: [box.y1, box.x1, box.y2, box.x2], desc: '' });
-        return els.length - 1;
-      });
-      setSelectedBoxIndex(typeof newIndex === 'number' ? newIndex : null);
-      setIsDrawing(false);
-    },
-    [editCaption],
-  );
-
   // keyboard events while open — skip nav while caption textarea is focused
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -315,12 +237,7 @@ export default function DatasetImageViewer({
           break;
         case 'Delete':
         case 'Backspace':
-          // With boxes shown, Delete removes the selected box (never the image).
-          if (showBoxes) {
-            if (selectedBoxIndex != null) handleDeleteBox(selectedBoxIndex);
-          } else {
-            handleDelete();
-          }
+          handleDelete();
           break;
         default:
           break;
@@ -328,7 +245,7 @@ export default function DatasetImageViewer({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onCancel, handlePrev, handleNext, handleDelete, showBoxes, selectedBoxIndex, handleDeleteBox]);
+  }, [isOpen, onCancel, handlePrev, handleNext, handleDelete]);
 
   // Touch swipe navigation
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -383,11 +300,6 @@ export default function DatasetImageViewer({
   };
 
   const isCaptionCurrent = caption.trim() === savedCaption.trim();
-  const boundingBoxes = useMemo(() => parseBoundingBoxes(caption), [caption]);
-  const canShowBoxes = Boolean(boundingBoxes && imgPath && !isAudio(imgPath) && !isVideo(imgPath));
-
-  // Boxes are derived from the (locally edited) caption for the image overlay.
-  const editBoxes = useMemo(() => extractBoxes(safeParse(caption)), [caption]);
 
   if (!mounted) return null;
 
@@ -428,9 +340,9 @@ export default function DatasetImageViewer({
                     initialScale={1}
                     minScale={1}
                     maxScale={6}
-                    doubleClick={{ mode: 'toggle', step: 2, disabled: showBoxes }}
+                    doubleClick={{ mode: 'toggle', step: 2 }}
                     wheel={{ step: 0.2 }}
-                    panning={{ disabled: showBoxes, allowRightClickPan: false }}
+                    panning={{ allowRightClickPan: false }}
                     onTransform={(_ref, state) => {
                       zoomedRef.current = state.scale > 1.01;
                     }}
@@ -443,16 +355,6 @@ export default function DatasetImageViewer({
                           draggable={false}
                           className="w-auto h-auto max-w-full max-h-[50vh] sm:max-h-[90vh] object-contain select-none !pointer-events-auto"
                         />
-                        {showBoxes && (
-                          <BoundingBoxEditor
-                            boxes={editBoxes}
-                            selectedIndex={selectedBoxIndex}
-                            drawing={isDrawing}
-                            onSelect={setSelectedBoxIndex}
-                            onChangeBox={handleBoxChange}
-                            onCreateBox={handleCreateBox}
-                          />
-                        )}
                       </div>
                     </TransformComponent>
                   </TransformWrapper>
@@ -460,26 +362,6 @@ export default function DatasetImageViewer({
 
               {/* Controls over the image */}
               <div className="absolute top-2 right-2 flex items-center gap-2 z-20">
-                {canShowBoxes && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !showBoxes;
-                      setShowBoxes(next);
-                      if (!next) {
-                        setSelectedBoxIndex(null);
-                        setIsDrawing(false);
-                      }
-                    }}
-                    title={showBoxes ? 'Hide bounding boxes' : 'Show & edit bounding boxes'}
-                    className={classNames('bg-gray-900 rounded-full p-1 leading-[0px] hover:opacity-100', {
-                      'opacity-100 text-blue-400': showBoxes,
-                      'opacity-50': !showBoxes,
-                    })}
-                  >
-                    <SquareDashed />
-                  </button>
-                )}
                 <div className="bg-gray-900 rounded-full p-1 leading-[0px] opacity-50 hover:opacity-100">
                   <Menu>
                     <MenuButton>
@@ -522,55 +404,22 @@ export default function DatasetImageViewer({
                   {currentIndex >= 0 ? `${currentIndex + 1} / ${imageList.length}` : ''}
                 </div>
               </div>
-              {isCaptionLoaded && caption.trim() === '' && (
-                <select
-                  className="w-full bg-gray-900 border border-gray-700 text-gray-100 text-sm rounded p-2 outline-none focus:ring-0 focus:outline-none"
-                  value=""
-                  onChange={e => {
-                    const template = datasetTemplates[e.target.value];
-                    if (template) setCaption(template.trim());
-                  }}
-                >
-                  <option value="">Templates...</option>
-                  {Object.keys(datasetTemplates).map(key => (
-                    <option key={key} value={key}>
-                      {key}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {isIdeogram ? (
-                <IdeogramCaptionSidebar
-                  caption={caption}
-                  onChange={setCaption}
-                  selectedIndex={selectedBoxIndex}
-                  onSelectIndex={i => {
-                    setSelectedBoxIndex(i);
-                    if (i != null) setShowBoxes(true);
-                  }}
-                  isDrawing={isDrawing}
-                  onToggleDrawing={() => setIsDrawing(d => !d)}
-                  onSave={saveCaption}
-                  isDirty={!isCaptionCurrent}
+              <div
+                className={classNames('flex-1 min-h-[8rem] rounded border-2 bg-gray-900 transition-colors', {
+                  'border-blue-500': !isCaptionCurrent,
+                  'border-gray-700': isCaptionCurrent,
+                })}
+              >
+                <textarea
+                  className="w-full h-full bg-transparent text-gray-100 text-sm p-2 resize-none outline-none focus:ring-0 focus:outline-none"
+                  placeholder={isCaptionLoaded ? 'Add a caption...' : 'Loading caption...'}
+                  value={caption}
+                  onChange={e => setCaption(e.target.value)}
+                  onKeyDown={handleCaptionKeyDown}
+                  onBlur={saveCaption}
+                  disabled={!isCaptionLoaded}
                 />
-              ) : (
-                <div
-                  className={classNames('flex-1 min-h-[8rem] rounded border-2 bg-gray-900 transition-colors', {
-                    'border-blue-500': !isCaptionCurrent,
-                    'border-gray-700': isCaptionCurrent,
-                  })}
-                >
-                  <textarea
-                    className="w-full h-full bg-transparent text-gray-100 text-sm p-2 resize-none outline-none focus:ring-0 focus:outline-none"
-                    placeholder={isCaptionLoaded ? 'Add a caption...' : 'Loading caption...'}
-                    value={caption}
-                    onChange={e => setCaption(e.target.value)}
-                    onKeyDown={handleCaptionKeyDown}
-                    onBlur={saveCaption}
-                    disabled={!isCaptionLoaded}
-                  />
-                </div>
-              )}
+              </div>
             </div>
           </DialogPanel>
         </div>
