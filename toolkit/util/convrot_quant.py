@@ -216,7 +216,37 @@ def _prune_dead(cache: dict, keep_key=None) -> None:
             continue
         x = ent[0]()
         if x is None or x._version != ent[1]:
-            del cache[key]
+            _drop(cache, key)
+
+
+def _drop(cache: dict, key) -> None:
+    """Remove a memo entry and release its payload: the entry carries a
+    weakref.finalize handle (see _pin_to_input) that holds the tensors as
+    callback args, so the dict pop alone would keep them pinned until the
+    input tensor dies."""
+    ent = cache.pop(key, None)
+    if ent is not None:
+        fin = ent[-1]
+        if isinstance(fin, weakref.finalize):
+            fin.detach()
+
+
+def _drop_if_current(cache: dict, key, ent) -> None:
+    ent[-1].detach()
+    if cache.get(key) is ent:
+        del cache[key]
+
+
+def _pin_to_input(x: torch.Tensor, cache: dict, key, ent) -> None:
+    """Free a memo payload the moment its input tensor dies.
+
+    A hit requires the input alive at the same version, so the entry's true
+    lifetime is the input's: the finalizer releases q/scales/rotated rows at
+    x's deallocation, mid-step, instead of waiting for a boundary sweep. The
+    identity check keeps a recycled data_ptr's fresh entry under the same key
+    safe, and _drop covers early removal (mutated input, FIFO eviction) so
+    no payload outlives its dict entry."""
+    ent[-1] = weakref.finalize(x, _drop_if_current, cache, key, ent)
 
 
 def _fused_rotate_quant(x2d: torch.Tensor, rot_size: int, qmax: int):
@@ -278,8 +308,10 @@ def _fused_rq_shared(x2d: torch.Tensor, rot: int, qmax: int):
     ext.rot_fht_quant(x2d, q, s, qmax)
     _prune_dead(_fused_share, keep_key=key)
     if len(_fused_share) > 6:
-        _fused_share.pop(next(iter(_fused_share)))
-    _fused_share[key] = (weakref.ref(x2d), x2d._version, q, s)
+        _drop(_fused_share, next(iter(_fused_share)))
+    ent = [weakref.ref(x2d), x2d._version, q, s, None]
+    _fused_share[key] = ent
+    _pin_to_input(x2d, _fused_share, key, ent)
     return q, s
 
 
@@ -1405,8 +1437,10 @@ def _rotate_shared(x: torch.Tensor, rot: int, in_f: int) -> torch.Tensor:
     if share:
         _prune_dead(_rot_share, keep_key=key)
         if len(_rot_share) > 6:
-            _rot_share.pop(next(iter(_rot_share)))
-        _rot_share[key] = (weakref.ref(x), x._version, r)
+            _drop(_rot_share, next(iter(_rot_share)))
+        ent = [weakref.ref(x), x._version, r, None]
+        _rot_share[key] = ent
+        _pin_to_input(x, _rot_share, key, ent)
     return r
 
 
@@ -1460,8 +1494,10 @@ def _int8_act_quant_padded(
     if share:
         _prune_dead(_actq_share, keep_key=key)
         if len(_actq_share) > 6:
-            _actq_share.pop(next(iter(_actq_share)))
-        _actq_share[key] = (weakref.ref(x), x._version, q, scales)
+            _drop(_actq_share, next(iter(_actq_share)))
+        ent = [weakref.ref(x), x._version, q, scales, None]
+        _actq_share[key] = ent
+        _pin_to_input(x, _actq_share, key, ent)
     return q, scales
 
 
@@ -1480,13 +1516,17 @@ def sweep_act_memo() -> None:
 
 
 def clear_act_memo() -> None:
-    """Full drain of the forward memos and the fused rotate+quant scratch
-    pool. For heavy-teardown boundaries (MemoryManager.release_cached_memory);
+    """Full drain of the forward memos, the fused rotate+quant scratch pool,
+    and the CUTLASS dX transpose buffers. For heavy-teardown boundaries
+    (MemoryManager.release_cached_memory) and around local sampling rounds;
     every drained tensor is re-derived bit-identically on the next forward,
-    so this costs reuse, never correctness."""
+    so this costs reuse, never correctness. The dX buffers are backward-only
+    and never read by a sampling round."""
     for cache in (_rot_share, _actq_share, _fused_share):
-        cache.clear()
+        for key in list(cache):
+            _drop(cache, key)
     _fused_rq_buffers.clear()
+    _dx_scratch.clear()
 
 
 # the training-path linear: forward VALUE is the real int8 tensor-core gemm (bit
@@ -1567,8 +1607,9 @@ def _cutlass_notify(why):
     if why not in _cutlass_notified:
         _cutlass_notified.add(why)
         print_acc(
-            f"ConvRot: cr8_cutlass_gemm requested but {why}; using the "
-            "_int_mm + triton epilogue path for these layers."
+            f"ConvRot: sampling forward declined the CUTLASS fused arm "
+            f"({why}); using the _int_mm + triton epilogue path for these "
+            "layers."
         )
 
 
@@ -2583,7 +2624,11 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
             if getattr(module, "cr8_fused_rq", False):
                 # opt-in fused rotate+quantize (one CTA per row, shared-memory
                 # butterfly, amax folded in): ~1.6x over the gemm+act-quant
-                # chain. Falls back to the chain if the extension is missing.
+                # chain. Its quantization grid is computed from fp32 butterflies
+                # while the chain rounds rotated rows through bf16 first, so
+                # scale and code vectors legitimately diverge row-wide — it is
+                # per-model opt-in under measurement, never a sampling default.
+                # Falls back to the chain if the extension is missing.
                 ext = _get_fused_rq_ext()
             else:
                 ext = None
@@ -2600,25 +2645,54 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
                 aq, a_s = _int8_act_quant_padded(
                     _rotate_shared(x, rot, in_f), self.act_qmax
                 )
-            if getattr(module, "cr8_cutlass_gemm", False):
-                # opt-in fused GEMM+dequant+bias (one kernel instead of
-                # _int_mm + triton epilogue). Returns None on any unsupported
-                # shape/library and the _int_mm path runs unchanged.
-                out = _cutlass_gemm_forward(
-                    aq,
-                    a_s,
-                    self._qdata(module),
-                    self._scales(module),
-                    module.bias,
-                    x.dtype,
-                    m,
-                    None,
-                )
-                if out is not None:
-                    return out.reshape(*x.shape[:-1], out_f)
-            i32 = torch._int_mm(aq, self._qdata(module).t())
+            # sampling/inference forwards take the fused CUTLASS arm by
+            # default: one kernel writes the bf16 result directly, with no
+            # int32 accumulator transient (torch._int_mm materializes m*n
+            # int32 — one 3.5 GiB block at fl2va 1024x1024x107f rows). The
+            # arm self-qualifies (shape, dtype, library) and returns None
+            # when it declines; _int_mm + triton epilogue then runs exactly
+            # as before. Training's STE branch is untouched by this.
+            out = _cutlass_gemm_forward(
+                aq,
+                a_s,
+                self._qdata(module),
+                self._scales(module),
+                module.bias,
+                x.dtype,
+                m,
+                None,
+            )
+            if out is not None:
+                return out.reshape(*x.shape[:-1], out_f)
+            qdata_t = self._qdata(module).t()
+            w_s = self._scales(module)
+            # fallback chain (_int_mm + triton epilogue): row-chunk the
+            # int32 accumulator when the single statement is large. The
+            # accumulator is 4 bytes per output element, and one contiguous
+            # multi-GB request is what dies on a fragmented pool at sample
+            # row counts; disjoint row slices of a row-major act are
+            # bit-identical to the one launch, each consumed by its own
+            # epilogue slice before the next is allocated.
+            if m > 2048 and m * out_f * 4 > (1 << 30):
+                rows_c = max(1024, (1 << 30) // (out_f * 4))
+                out = torch.empty(m, out_f, device=aq.device, dtype=x.dtype)
+                c0 = 0
+                while c0 < m:
+                    c1 = min(m, c0 + rows_c)
+                    if m - c1 < 16:  # _int_mm needs >=16 rows per slice
+                        c1 = m
+                    out[c0:c1] = _int8_epilogue(
+                        torch._int_mm(aq[c0:c1], qdata_t),
+                        a_s[c0:c1],
+                        w_s,
+                        module.bias,
+                        x.dtype,
+                    )
+                    c0 = c1
+                return out.reshape(*x.shape[:-1], out_f)
+            i32 = torch._int_mm(aq, qdata_t)
             out = _int8_epilogue(
-                i32[:m], a_s[:m], self._scales(module), module.bias, x.dtype
+                i32[:m], a_s[:m], w_s, module.bias, x.dtype
             )
             return out.reshape(*x.shape[:-1], out_f)
 

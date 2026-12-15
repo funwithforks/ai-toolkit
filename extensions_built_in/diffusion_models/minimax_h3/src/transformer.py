@@ -894,10 +894,12 @@ class MiniMaxH3Transformer(nn.Module, OstrisModelMixin):
         text_embeds = self.token_refiner(text_embeds, text_attn_mask)
 
         x = text_embeds.new_zeros((batch_size, seq_len, text_embeds.shape[-1]))
-        x = x.index_copy(1, text_indices, text_embeds)
-        x = x.index_copy(1, video_indices, video_embeds.to(x.dtype))
+        # the destination is this function's own zero buffer: the copies are
+        # in place (same writes, no per-call full-size intermediate)
+        x.index_copy_(1, text_indices, text_embeds)
+        x.index_copy_(1, video_indices, video_embeds.to(x.dtype))
         if audio_embeds is not None:
-            x = x.index_copy(1, audio_indices, audio_embeds.to(x.dtype))
+            x.index_copy_(1, audio_indices, audio_embeds.to(x.dtype))
 
         # one timestep embedding per distinct noise level across the batch
         if self.params.hyperflow_gate is not None:

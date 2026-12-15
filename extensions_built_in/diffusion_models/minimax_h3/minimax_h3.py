@@ -1413,7 +1413,8 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
             decode=not self.staged_sampling,
         )
         if self.staged_sampling:
-            # latents payload (still a few MB on gpu, not worth moving):
+            # latents payload (on the host: the pipeline parks it at return,
+            # the decode passes pull it back for each vae's turn):
             # BaseModel.generate_images decodes it after the whole round
             return result
         if is_video:

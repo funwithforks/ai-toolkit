@@ -561,7 +561,17 @@ class ToolkitModuleMixin:
             scaled_lora_output = scaled_lora_output + self.apply_dora(lx, scaled_lora_weight).to(org_forwarded.dtype)
 
         try:
-            x = org_forwarded + scaled_lora_output
+            if not org_forwarded.requires_grad:
+                # sampling path: the linear's fresh output is this add's only
+                # live reference to it, so accumulate in place. Otherwise the
+                # m×n result needs a third full-size block coexisting with
+                # the org and lora_up outputs (GB-scale at fl2va video row
+                # counts). A graph-tracked tensor (training) keeps the out-
+                # of-place add; autograd owns that memory's contract.
+                org_forwarded.add_(scaled_lora_output.to(org_forwarded.dtype))
+                x = org_forwarded
+            else:
+                x = org_forwarded + scaled_lora_output
         except RuntimeError as e:
             print(e)
             print(org_forwarded.size())

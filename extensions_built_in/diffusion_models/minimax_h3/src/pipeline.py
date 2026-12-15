@@ -309,10 +309,16 @@ class MiniMaxH3Pipeline:
             audio_latents = unpack_audio_tokens(audio_rows, a_lat)[0]  # (2, 32, A)
         if not decode:
             # staged sampling: the caller decodes after the whole denoise
-            # round, when the vae is loaded for every sample at once
+            # round, when the vae is loaded for every sample at once. The
+            # latents park on the host until then: the denoise loop is
+            # over, and the decode brings each one back for its pass
+            # (video-sized fp32 latents are not worth a round of GBs of
+            # GPU residency between the phases).
             return {
-                "video_latents": video_latents,
-                "audio_latents": audio_latents,
+                "video_latents": video_latents.to("cpu"),
+                "audio_latents": (
+                    audio_latents.to("cpu") if audio_latents is not None
+                    else None),
                 "is_video": is_video,
                 "with_audio": bool(with_audio),
             }

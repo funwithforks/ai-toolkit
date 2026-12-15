@@ -66,11 +66,14 @@ if _HAS_TRITON:
         y = tl.where(in_rot, x * cj + sgn * xp * sj, x)
         tl.store(y_ptr + row * D + j, y.to(y_ptr.dtype.element_ty))
 
-    def _launch(x4, cos, sin, sign):
+    def _launch(x4, cos, sin, sign, out=None):
         b, s, h, d = x4.shape
         rot = cos.shape[-1]
-        y = torch.empty_like(x4)
+        y = x4 if out is x4 else torch.empty_like(x4)
         n_rows = b * s * h
+        # one CTA per row, all partner loads issued before the row's store:
+        # out is x4 is safe (rows partition the write space) and skips a
+        # full-size q/k copy next to its source
         _rope_kernel[(n_rows,)](
             x4,
             y,
@@ -112,6 +115,14 @@ def fused_rope(x, cos, sin):
     rot = cos.shape[-1]
     if rot % 2 or rot > x.shape[-1] or cos.shape[:2] != x.shape[:2]:
         return None
+    if not torch.is_grad_enabled():
+        # sampling/inference: rotate q/k in place. The caller passes a fresh
+        # tensor it no longer needs (the norm output, rebound by the caller),
+        # and the kernel is one-CTA-per-row with all row loads issued
+        # before the store, so aliasing out is x cannot race.
+        x4 = x.contiguous()
+        _launch(x4, cos.contiguous(), sin.contiguous(), 1, out=x4)
+        return x4
     try:
         out = _RopeApply.apply(x, cos, sin)
     except Exception as e:

@@ -633,6 +633,14 @@ class BaseModel:
         network = self.network
         merge_multiplier = 1.0
         staged_samples: list = []
+        # the training phase's convrot scratch (rotate/act-quant memos, the
+        # fused rq pool, the CUTLASS transpose buffers) is dead weight to a
+        # sampling round: drain it and hand the blocks back before the round
+        # allocates. Everything drained is re-derived bit-identically by the
+        # next forward that asks for it.
+        from toolkit.util.convrot_quant import clear_act_memo
+
+        clear_act_memo()
         flush()
         # if using assistant, unfuse it
         if self.model_config.assistant_lora_path is not None:
@@ -644,6 +652,10 @@ class BaseModel:
                     self.device_torch, self.torch_dtype)
             else:
                 self.assistant_lora.is_active = False
+                # an inactive adapter's weights are unread by the round:
+                # park them on the host until it ends (mirror of the
+                # invert branch's round-start force_to)
+                self.assistant_lora.force_to('cpu', self.torch_dtype)
 
         if self.model_config.inference_lora:
             from toolkit.inference_lora import InferenceLoRA
@@ -1036,6 +1048,14 @@ class BaseModel:
             # staged_sampling (see decode_sample_payload): the vae sat out
             # the entire denoise loop so the transformer had the memory to
             # itself, and now the whole round decodes through it at once.
+            # the round's forwards are done, so their convrot memos and
+            # pool entries are unreachable payloads: drain them and the
+            # decode passes get the defragmented device they need (same
+            # boundary the ideogram 4.6 pipeline sweeps inside its decode)
+            from toolkit.util.convrot_quant import clear_act_memo
+
+            clear_act_memo()
+            flush()
             if getattr(self, 'drop_transformer_for_decode', False) and self.unet is not None:
                 # one-shot vae decode testing (drop_transformer_for_decode):
                 # the latents exist and the job's work ends at its samples --
@@ -1093,18 +1113,21 @@ class BaseModel:
                 self.assistant_lora.force_to('cpu', self.torch_dtype)
             else:
                 self.assistant_lora.is_active = True
+                # back from the round-start host park
+                self.assistant_lora.force_to(
+                    self.device_torch, self.torch_dtype)
 
         if self.inference_lora is not None:
             # hooks off and refs dropped so no LoRA memory outlives the round
             self.inference_lora.detach()
             self.inference_lora = None
             print_acc("Inference LoRA detached")
-        # the round's denoise forwards filled the convrot rotate/act-quant
-        # memos with tensors that died at each step; drop the unreachable
-        # entries so nothing the round memoized outlives the round
-        from toolkit.util.convrot_quant import sweep_act_memo
+        # the round is done: nothing it memoized or pooled is reusable by
+        # the next action; the steps after it re-derive what they need, and
+        # no sample-size buffer rides the card into training
+        from toolkit.util.convrot_quant import clear_act_memo
 
-        sweep_act_memo()
+        clear_act_memo()
         flush()
 
     def get_latent_noise(
