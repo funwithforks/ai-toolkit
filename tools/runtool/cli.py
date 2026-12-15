@@ -25,6 +25,15 @@ Machines live in <runs_root>/machines.json (hand-edited, gitignored).
   submit --suite S --variant V [--params JSON] [--expect JSON] [--note ...]
                               --expect declares the run's intent; the
                               verdict grades it at wait (markers/metrics)
+                              --mem-audit attaches the GPU residency audit:
+                              per-holder census (weights, LoRA, optimizer,
+                              EMA, convrot memos/pools, UNACCOUNTED) and
+                              live-by-site attribution at the sampling
+                              boundaries, written to
+                              <record>/artifacts/mem/{census.txt,snap*.pkl}
+                              and folded into metrics as vram_live_gib_*
+                              so --expect can gate on residency. Off unless
+                              set; adds no measurable cost to the run.
   wait   RUN_ID [--timeout-s N]
                               returns status + metrics + markers + phases
                               + expect verdict (when one was declared)
@@ -224,6 +233,11 @@ def main(argv=None):
         "queue behind this run_id (serial comparison chains, max 3 live); "
         "plain submits are refused while any jobs-subtree run is live"
     ))
+    p.add_argument("--mem-audit", action="store_true", help=(
+        "attach the GPU residency audit to the job child: per-holder census "
+        "and live-by-site attribution at sampling boundaries, written into "
+        "<record>/artifacts/mem/ and folded into metrics as vram_live_gib_*"
+    ))
 
     for name in ("wait", "status", "cancel", "recompute"):
         p = sub.add_parser(name, parents=[common])
@@ -357,7 +371,7 @@ def main(argv=None):
                     raise ParamError("--config-patch must be a JSON object")
             res = runner.submit(a.suite, a.variant, params, note=a.note,
                                 expect=expect, config_patch=patch,
-                                after=a.after)
+                                after=a.after, mem_audit=a.mem_audit)
         elif a.op == "wait":
             res = runner.wait(a.run_id, timeout_s=a.timeout_s)
         elif a.op == "status":

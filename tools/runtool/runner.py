@@ -242,7 +242,7 @@ def _spawn_supervisor(run_id, paths):
 
 
 def submit(suite_id, variant, overrides, note="", expect=None,
-           config_patch=None, after=None):
+           config_patch=None, after=None, mem_audit=False):
     suite = get_suite(suite_id)
     params = suite.validate(variant, overrides or {})
     # F2: the loud-merge layers need to know which params the submitter
@@ -256,7 +256,9 @@ def submit(suite_id, variant, overrides, note="", expect=None,
         suite.precheck(params, ctx)  # reject here, not in a doomed launch
     if expect is not None:
         try:
-            marker_mod.validate_expect(suite, expect)
+            prefixes = ("vram_live_gib_",) if mem_audit else ()
+            marker_mod.validate_expect(suite, expect,
+                                       allow_metric_prefixes=prefixes)
         except ValueError as e:
             raise ParamError(str(e)) from None
     # F6: exclusivity + queue. A jobs-subtree run reserves a dir and
@@ -315,6 +317,13 @@ def submit(suite_id, variant, overrides, note="", expect=None,
         os.makedirs(paths.artifacts, exist_ok=True)
 
         argv, env_over = suite.build(params, paths)
+        audit_dir = None
+        if mem_audit:
+            # the audit package puts its sitecustomize on the child's
+            # PYTHONPATH; the child activates the probe from its own env
+            from .mem_audit import audit_env
+            audit_env_vars, audit_dir = audit_env(paths)
+            env_over = {**env_over, **audit_env_vars}
         env = dict(os.environ)
         env.update({k: str(v) for k, v in env_over.items()})
 
@@ -331,6 +340,7 @@ def submit(suite_id, variant, overrides, note="", expect=None,
             "note": note,
             "argv": argv,
             "env": {k: v for k, v in env_over.items()},
+            "mem_audit": bool(mem_audit),
             "cwd": REPO_ROOT,
             "record": paths.root,
             "git": {
@@ -637,6 +647,10 @@ def classify(run_id):
     }
     if result is not None:
         out["metrics"] = result.get("metrics", {})
+        if manifest.get("mem_audit"):
+            from .mem_audit import read_metrics
+            out["metrics"].update(
+                read_metrics(os.path.join(paths.artifacts, "mem")))
         if not result.get("ok") and result.get("error"):
             out["error"] = result["error"]
     j = _last_judgment(paths)

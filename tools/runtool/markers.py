@@ -101,10 +101,12 @@ def count(paths, suite, name, full):
 
 # ---------------------------------------------------------------- verdicts
 
-def validate_expect(suite, expect):
+def validate_expect(suite, expect, allow_metric_prefixes=()):
     """Submit-process rejection of malformed expectations: every named
     marker/metric must exist, every shape must be one we can evaluate.
-    A typo'd expectation must never silently degrade into no check."""
+    A typo'd expectation must never silently degrade into no check.
+    allow_metric_prefixes lets run-scoped producers (the memory audit's
+    vram_live_gib_*) gate without per-suite declarations."""
     if not isinstance(expect, dict):
         raise ValueError(f"expect must be an object, got {type(expect).__name__}")
     unknown = [k for k in expect if k not in _EXPECT_TOP]
@@ -137,7 +139,9 @@ def validate_expect(suite, expect):
                     f"the marker's regex; capturable: {caps}"
                 )
     for name, want in (expect.get("metrics") or {}).items():
-        if name not in suite.metrics:
+        allowed = name in suite.metrics or any(
+            name.startswith(p) for p in allow_metric_prefixes)
+        if not allowed:
             raise ValueError(
                 f"expect.metrics: {name!r} is not a declared metric; "
                 f"declared: {sorted(suite.metrics)}"

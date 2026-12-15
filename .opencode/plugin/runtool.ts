@@ -169,6 +169,18 @@ export default Plugin.define({
                 "plain submit is refused with the holder named; queue " +
                 "with after instead (max 3 live).",
             },
+            mem_audit: {
+              type: "boolean",
+              description:
+                "Attach the GPU residency audit to the job child: per-holder " +
+                "census (weights, LoRA adapters, optimizer, EMA, convrot " +
+                "memos/pools, UNACCOUNTED) and live-by-site attribution at " +
+                "sampling boundaries. Output in <record>/artifacts/mem/ " +
+                "(census.txt, snapshots, metrics.json); metrics fold into " +
+                "the run as vram_live_gib_* so expect can gate on them. " +
+                "Off unless set; no effect on the run's numbers.",
+              default: false,
+            },
             ...MACHINE_PROP,
           },
           required: ["suite", "variant"],
@@ -191,6 +203,7 @@ export default Plugin.define({
           ...(typeof a.after === "string" && a.after.trim()
             ? ["--after", a.after]
             : []),
+          ...(a.mem_audit === true ? ["--mem-audit"] : []),
           "--note",
           typeof a.note === "string" ? a.note : "",
           ...machineArgs(a),
