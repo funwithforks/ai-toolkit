@@ -43,15 +43,10 @@ def _dense_rows(callback, q, k, v):
 
 
 def _forward(q, k, v, *, model=None, counters=None, **options):
-    torch = _validate(q, k, v, contiguous=False)
+    torch = _validate(q, k, v, contiguous=model is None)
     capability = torch.cuda.get_device_capability(q.device)
     if capability not in ((8, 0), (12, 0)) or (model is not None and PROFILES[model].capability != capability):
         raise ValueError(f"{model or 'Sol3'} does not support CUDA SM{capability[0]}{capability[1]}")
-    if capability == (8, 0):
-        if model is None and any(not x.is_contiguous() for x in (q, k, v)):
-            raise ValueError("q, k and v must be contiguous in BTHD layout")
-    elif any(x.stride(-1) != 1 or x.stride(2) != q.shape[-1] for x in (q, k, v)):
-        raise ValueError("Sol3 SM120 expects BTHD q, k and v with a dense last dim and head_dim stride")
     with torch.cuda.device(q.device), torch.no_grad():
         if model is None:
             prefix_tokens = options.pop("prefix_tokens", 0)

@@ -303,6 +303,9 @@ class MiniMaxH3Attention(nn.Module):
             if torch.is_grad_enabled():
                 qs, ks, vs = (t.contiguous() for t in (q, k, v))
             else:
+                q = q.contiguous()
+                k = k.contiguous()
+                v = v.contiguous()
                 qs, ks, vs = q, k, v
             try:
                 if torch.is_grad_enabled():
