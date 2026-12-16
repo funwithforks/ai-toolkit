@@ -314,7 +314,7 @@ class MiniMaxH3Pipeline:
             # over, and the decode brings each one back for its pass
             # (video-sized fp32 latents are not worth a round of GBs of
             # GPU residency between the phases).
-            return {
+            payload = {
                 "video_latents": video_latents.to("cpu"),
                 "audio_latents": (
                     audio_latents.to("cpu") if audio_latents is not None
@@ -322,6 +322,31 @@ class MiniMaxH3Pipeline:
                 "is_video": is_video,
                 "with_audio": bool(with_audio),
             }
+            # DWD (turbo adapter) rounds: the last denoise step left its
+            # final-layer activations captured; hand the generated video
+            # rows to the decode phase and the head replaces the video vae
+            cap = getattr(model, "_dwd_capture", None)
+            if cap is not None and cap.get("final") is not None:
+                if cap.get("video_indices") is None:
+                    raise ValueError("DWD capture incomplete: no video_indices")
+                norm_out = getattr(transformer, "dwd_norm_out", None)
+                if norm_out is None:
+                    raise ValueError(
+                        "DWD capture present but the transformer has no dwd_norm_out"
+                    )
+                model.print_and_status_update(
+                    f"DWD round: {num_steps}-step denoise complete"
+                )
+                x, temb, timestep_indices = cap["final"]
+                dev = model.device_torch
+                feats = norm_out(
+                    x.to(dev), temb.to(dev), timestep_indices.to(dev)
+                )
+                feats = feats.index_select(1, cap["video_indices"])[0, num_cond:]
+                payload["dwd_features"] = feats.to(torch.bfloat16).cpu()
+                payload["dwd_grid"] = (t_lat, h_lat // 2, w_lat // 2)
+                model._dwd_capture = None
+            return payload
         return decode_h3_payload(model, video_latents, audio_latents, is_video, with_audio)
 
 

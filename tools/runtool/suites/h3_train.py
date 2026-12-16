@@ -92,6 +92,9 @@ _kit = TrainerKit(
     },
     extra_markers={
         "sol3_load": r"Sol3 sparse attention enabled via model_kwargs",
+        "inference_lora": r"Inference LoRA .+: \d+/\d+ modules attached",
+        "dwd_overlay": r"DWD overlay: \d+ parameter swaps",
+        "dwd_released": r"DWD overlay released",
         "fwd_only_mode": r"forward-only training mode \(train\.forward_only\)",
         "mask_pass": r"Mask pass: loading '(?P<model>\S+)' for (?P<ndatasets>\d+) dataset",
         "mask_gen": r"Generating (?P<types>\S+) masks for",

@@ -281,7 +281,9 @@ def resolve_lora_file(
     MODELS_PATH/loras and MODELS_PATH, then a recursive search for the filename
     under loras/ and finally under all of MODELS_PATH (a LoRA picked from a
     training job's output folder lives outside loras/). Only a file found
-    nowhere is downloaded, into MODELS_PATH/loras at its repo-relative path.
+    nowhere is downloaded, through the standard huggingface_hub cache like the
+    component door (``OstrisModelMixin._resolve_single_file``), so HF_HOME /
+    HF_ENDPOINT mirror settings are respected.
     """
     if os.path.isfile(path):
         return path
@@ -313,9 +315,9 @@ def resolve_lora_file(
 
     repo_id = "/".join(splits[:2])
     if status_fn is not None:
-        status_fn(f"Downloading LoRA {rel_path} from {repo_id} into {loras_root}")
+        status_fn(f"Downloading LoRA {rel_path} from {repo_id}")
     return huggingface_hub.hf_hub_download(
-        repo_id=repo_id, filename=rel_path, token=hf_token, local_dir=loras_root
+        repo_id=repo_id, filename=rel_path, token=hf_token
     )
 
 

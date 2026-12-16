@@ -1045,7 +1045,9 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "config.process[0].sample.width": [768, 1024],
       "config.process[0].sample.height": [768, 1024],
       "config.process[0].sample.guidance_scale": [1, 4],
-      "config.process[0].sample.sample_steps": [28, 25],
+      // turbo recipe: pi-H3 DWD adapter live in sample rounds, 4 steps
+      "config.process[0].model.inference_lora": [true, false],
+      "config.process[0].sample.sample_steps": [4, 25],
       "config.process[0].train.audio_loss_multiplier": [1.0, undefined],
       "config.process[0].train.timestep_type": ["shift", "sigmoid"],
       "config.process[0].datasets[x].do_i2v": [false, undefined],
@@ -1056,6 +1058,12 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "config.process[0].datasets[x].auto_frame_count": [true, undefined],
     },
     disableSections: ["network.conv"],
+    // the engine does not attach the training-side DWD adapter, so the
+    // Generate page keeps the vendor recipe (28 steps)
+    generate: {
+      model: { inference_lora: false },
+      sample: { num_inference_steps: 28, guidance_scale: 1 },
+    },
     additionalSections: [
       "sample.ctrl_img",
       "datasets.num_frames",
@@ -1068,6 +1076,7 @@ export const AI_TOOLKIT_UI_MODELS: ModelArch[] = [
       "train.audio_loss_multiplier",
       "datasets.auto_frame_count",
       "model.assistant_lora_path",
+      "sample.inference_lora",
     ],
     customModelSelectOptions: [
       {

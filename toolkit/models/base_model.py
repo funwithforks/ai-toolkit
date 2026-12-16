@@ -605,6 +605,48 @@ class BaseModel:
     # leave it False print once per job that the settings are ignored.
     consumes_sample_settings = False
 
+    def setup_inference_lora(self):
+        """Load and attach the model's declared inference (turbo/few-step
+        distill) LoRA for one sampling round. Called by generate_images when
+        model.inference_lora is set; models that ship a richer adapter file
+        override this (and teardown_inference_lora) and call super() to keep
+        the hook-mode LoRA pass. Failure is loud: no spec, or no module
+        matched, raises before the round samples."""
+        from toolkit.inference_lora import InferenceLoRA
+        # a previous round that raised before teardown would stack a second
+        # set of hooks on the transformer; free it first
+        if self.inference_lora is not None:
+            self.inference_lora.detach()
+            self.inference_lora = None
+        spec = getattr(self, "inference_lora_spec", None)
+        if spec is None:
+            raise ValueError(
+                f"model.inference_lora is enabled but {type(self).__name__} "
+                "declares no inference_lora_spec"
+            )
+        self.inference_lora = InferenceLoRA(spec).load(self)
+        if not self.inference_lora.entries:
+            raise ValueError(
+                f"Inference LoRA {spec} matched no modules of this model "
+                f"({self.inference_lora.num_keys} keys, "
+                f"{len(self.inference_lora.unmatched)} unmatched)"
+            )
+        self.inference_lora.attach()
+        print_acc(
+            f"Inference LoRA {self.inference_lora.name}: "
+            f"{len(self.inference_lora.entries)}/"
+            f"{len(self.inference_lora.entries) + len(self.inference_lora.unmatched)} "
+            "modules attached"
+        )
+
+    def teardown_inference_lora(self):
+        """Detach and free everything setup_inference_lora installed. The
+        round owns it all: no LoRA or overlay memory outlives the round."""
+        if self.inference_lora is not None:
+            self.inference_lora.detach()
+            self.inference_lora = None
+            print_acc("Inference LoRA detached")
+
     def generate_images(
             self,
             image_configs: List[GenerateImageConfig],
@@ -658,32 +700,7 @@ class BaseModel:
                 self.assistant_lora.force_to('cpu', self.torch_dtype)
 
         if self.model_config.inference_lora:
-            from toolkit.inference_lora import InferenceLoRA
-            # a previous round that raised before teardown would stack a second
-            # set of hooks on the transformer; free it first
-            if self.inference_lora is not None:
-                self.inference_lora.detach()
-                self.inference_lora = None
-            spec = getattr(self, "inference_lora_spec", None)
-            if spec is None:
-                raise ValueError(
-                    f"model.inference_lora is enabled but {type(self).__name__} "
-                    "declares no inference_lora_spec"
-                )
-            self.inference_lora = InferenceLoRA(spec).load(self)
-            if not self.inference_lora.entries:
-                raise ValueError(
-                    f"Inference LoRA {spec} matched no modules of this model "
-                    f"({self.inference_lora.num_keys} keys, "
-                    f"{len(self.inference_lora.unmatched)} unmatched)"
-                )
-            self.inference_lora.attach()
-            print_acc(
-                f"Inference LoRA {self.inference_lora.name}: "
-                f"{len(self.inference_lora.entries)}/"
-                f"{len(self.inference_lora.entries) + len(self.inference_lora.unmatched)} "
-                "modules attached"
-            )
+            self.setup_inference_lora()
 
         if network is not None:
             network = unwrap_model(self.network)
@@ -1117,11 +1134,8 @@ class BaseModel:
                 self.assistant_lora.force_to(
                     self.device_torch, self.torch_dtype)
 
-        if self.inference_lora is not None:
-            # hooks off and refs dropped so no LoRA memory outlives the round
-            self.inference_lora.detach()
-            self.inference_lora = None
-            print_acc("Inference LoRA detached")
+        if self.model_config.inference_lora:
+            self.teardown_inference_lora()
         # the round is done: nothing it memoized or pooled is reusable by
         # the next action; the steps after it re-derive what they need, and
         # no sample-size buffer rides the card into training

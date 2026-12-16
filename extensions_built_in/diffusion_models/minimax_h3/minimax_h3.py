@@ -276,6 +276,15 @@ class MiniMaxH3VaeBundle(torch.nn.Module):
         return self.audio_vae.encode(waveform.unsqueeze(1))
 
 
+def _strip_family(base: str, family: str):
+    """base relative to a new-module family prefix, or None if unrelated."""
+    if base == family:
+        return ""
+    if base.startswith(family + "."):
+        return base[len(family) + 1:]
+    return None
+
+
 class MinimaxH3Model(PhasedLoadMixin, BaseModel):
     arch = "minimax_h3"
     # video flow shift; audio stays on AUDIO_SIGMA_SHIFT, remapped from this
@@ -505,6 +514,382 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
         self.assistant_lora.multiplier = 1.0
         self.assistant_lora.is_active = True
         self.invert_assistant_lora = False
+
+    # ------------------------------------------------------------------
+    # pi-H3 turbo adapter: sample-round inference lora + DWD overlay
+    # ------------------------------------------------------------------
+    # comfy-format few-step distill adapter (Lakonik/pi-H3). The lora
+    # deltas ride the generic hook mode; the file additionally carries a
+    # DWD pixel head (new modules) and full-weight replacements for a
+    # subset of the transformer's linears. Everything is installed at
+    # sample-round start and fully released at its end; the trained
+    # model's own weights are never modified.
+    inference_lora_spec = (
+        "Lakonik/pi-H3/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors"
+    )
+    # from the adapter's shipped config (SolH3DWDHead geometry)
+    DWD_GEOMETRY = {
+        "num_layers": 8,
+        "pixel_patch_size": (4, 32, 32),
+        "first_frame_pixel_patch_size": (1, 32, 32),
+        "first_frame_period": 5,
+    }
+    _dwd_overlay = None
+    _dwd_capture = None
+    _dwd_affine = None
+
+    def setup_inference_lora(self):
+        partition = str(
+            self.model_config.model_kwargs.get("partition", self._default_partition())
+        ).lower()
+        if partition != "fl2va_pruned":
+            raise ValueError(
+                "the pi-H3 turbo adapter targets the pruned fl2va checkpoint; "
+                f"model_kwargs.partition is {partition!r}"
+            )
+        if not self.staged_sampling:
+            raise ValueError(
+                "the pi-H3 turbo adapter decodes at the staged decode phase; "
+                "staged_sampling must stay enabled for this job"
+            )
+        super().setup_inference_lora()
+        self._load_dwd_overlay(self.inference_lora.local_path)
+
+    def teardown_inference_lora(self):
+        try:
+            self._unload_dwd_overlay()
+        finally:
+            super().teardown_inference_lora()
+
+    def _load_dwd_overlay(self, lora_path: str):
+        """Install the DWD head and the adapter's full weights onto the
+        resident transformer for one sampling round.
+
+        Quantized (convrot int8) targets swap their backend buffer storage
+        with the adapter's own int8 triplets: same module objects, same
+        sampling GEMM path the fork already runs, nothing fp-staged. Plain
+        targets take a parameter swap: the old nn.Parameter objects are held
+        aside and reinstated at teardown, so the trained model's own storage
+        is never modified (a sampling merge_in that lands on the swapped-in
+        parameters is discarded with them)."""
+        import time
+
+        from safetensors import safe_open
+
+        from .src.dwd import DWDHead, DWDNormOut, PixelAffine
+
+        t_install = time.perf_counter()
+        transformer = unwrap_model(self.model)
+        if getattr(transformer, "dwd_pixel_refiner", None) is not None:
+            raise ValueError("DWD overlay already installed")
+        dtype = self.torch_dtype
+        device = self.device_torch
+
+        lora_suffixes = (".lora_A.weight", ".lora_B.weight", ".lora_down.weight",
+                         ".lora_up.weight", ".alpha")
+        groups: dict = {}
+        with safe_open(lora_path, framework="pt") as f:
+            for key in f.keys():
+                if key.endswith(lora_suffixes):
+                    continue  # hook mode already owns these
+                base, _, part = key.rpartition(".")
+                groups.setdefault(base, {})[part] = f.get_tensor(key)
+
+        def full_weight(base: str, parts: dict) -> torch.Tensor:
+            """An adapter full weight for a non-quantized target. Quantized
+            targets never come through here: they swap int8 buffer storage."""
+            if "comfy_quant" in parts:
+                raise ValueError(
+                    f"DWD overlay: {base!r} ships an int8 triplet but the "
+                    "model's module is not quantized"
+                )
+            return parts["weight"].to(torch.float32)
+
+        hooks: list = []
+        param_swaps: list = []
+        buf_swaps: list = []
+        head_state: dict = {}
+        norm_state: dict = {}
+
+        def _park(tensor):
+            # a displaced trained weight: keep the host copy and let the
+            # device storage go, so the round does not double-hold every
+            # swap target; teardown reinstates the original device/dtype
+            return (
+                tensor.detach().to("cpu", copy=True),
+                tensor.device,
+                tensor.dtype,
+                tensor.requires_grad,
+            )
+
+        for base, parts in sorted(groups.items()):
+            rel = _strip_family(base, "dwd_pixel_refiner")
+            if rel is not None:
+                for part, tensor in parts.items():
+                    head_state[f"{rel}.{part}" if rel else part] = tensor
+                continue
+            rel = _strip_family(base, "dwd_norm_out")
+            if rel is not None:
+                for part, tensor in parts.items():
+                    norm_state[f"{rel}.{part}" if rel else part] = tensor
+                continue
+            parent_path, _, attr = base.rpartition(".")
+            parent = transformer.get_submodule(parent_path)
+            target = getattr(parent, attr)
+            if target is None:
+                raise ValueError(
+                    f"DWD overlay: model has no {base!r} to replace "
+                    "(this checkpoint variant lacks that module)"
+                )
+            if getattr(target, "is_ostris_quantized", False):
+                # the adapter ships these modules as the same convrot int8
+                # storage the base checkpoint uses: swap the backend buffers
+                # so the module keeps its identity (the trained network's
+                # binding and the CUTLASS/chunked sampling GEMM arm are
+                # untouched) and no fp weight staging rides the card
+                import json
+
+                if not {"weight", "weight_scale", "comfy_quant"} <= set(parts):
+                    raise ValueError(
+                        f"DWD overlay: quantized target {base!r} has no int8 "
+                        "triplet in the adapter"
+                    )
+                conf = json.loads(bytes(parts["comfy_quant"].flatten().tolist()))
+                if conf.get("format") != "int8_tensorwise" or not conf.get("convrot"):
+                    raise ValueError(
+                        f"DWD overlay: unsupported quantized weight {base!r}: {conf}"
+                    )
+                if int(conf.get("convrot_groupsize", 256)) != getattr(
+                    target, "cr8_rot_size", None
+                ):
+                    raise ValueError(
+                        f"DWD overlay: {base!r} convrot groupsize "
+                        f"{conf.get('convrot_groupsize')} != the model's "
+                        f"{getattr(target, 'cr8_rot_size', None)}"
+                    )
+                qbuf = target._buffers.get("cr8_qdata")
+                sbuf = target._buffers.get("cr8_scales")
+                w = parts["weight"]
+                sc = parts["weight_scale"].detach().float().reshape(-1)
+                if (
+                    qbuf is None or sbuf is None
+                    or tuple(qbuf.shape) != tuple(w.shape) or w.dtype != torch.int8
+                    or sbuf.numel() != sc.numel() * 4  # stored as a uint8 view of fp32
+                ):
+                    raise ValueError(
+                        f"DWD overlay: {base!r} adapter int8 storage does not "
+                        f"match the model's convrot buffers "
+                        f"(model qdata {tuple(qbuf.shape) if qbuf is not None else None}"
+                        f"/scales {sbuf.numel() if sbuf is not None else None} "
+                        f"vs adapter {tuple(w.shape)}/{sc.numel() * 4})"
+                    )
+                buf_swaps.append((target, "cr8_qdata", _park(qbuf)))
+                buf_swaps.append((target, "cr8_scales", _park(sbuf)))
+                target._buffers["cr8_qdata"] = w.contiguous().to(device)
+                target._buffers["cr8_scales"] = (
+                    sc.contiguous().view(torch.uint8).to(device)
+                )
+                if "bias" in parts and getattr(target, "bias", None) is not None:
+                    old = target.bias
+                    param_swaps.append((target, "bias", _park(old)))
+                    target._parameters["bias"] = torch.nn.Parameter(
+                        parts["bias"].to(device=device, dtype=old.dtype),
+                        requires_grad=False,
+                    )
+            else:
+                new_w = full_weight(base, parts)
+                if new_w.shape != tuple(target.weight.shape):
+                    raise ValueError(
+                        f"DWD overlay: replacement weight {base} shape "
+                        f"{tuple(new_w.shape)} does not match the model's "
+                        f"{tuple(target.weight.shape)}"
+                    )
+                swaps = [("weight", new_w.to(dtype))]
+                if "bias" in parts and getattr(target, "bias", None) is not None:
+                    swaps.append(("bias", parts["bias"]))
+                for pname, tensor in swaps:
+                    old = getattr(target, pname)
+                    param_swaps.append((target, pname, _park(old)))
+                    setattr(
+                        target, pname,
+                        torch.nn.Parameter(
+                            tensor.to(device=old.device, dtype=old.dtype),
+                            requires_grad=False,
+                        ),
+                    )
+
+        if not hasattr(transformer, "params"):
+            raise ValueError("DWD overlay: transformer exposes no params")
+        p = transformer.params
+        norm_out = DWDNormOut(p.hidden_size, norm_state["linear.weight"].shape[1],
+                              p.final_norm_eps)
+        norm_out.linear.weight = torch.nn.Parameter(
+            norm_state["linear.weight"].to(dtype=dtype, device=device), requires_grad=False
+        )
+        norm_out.linear.bias = torch.nn.Parameter(
+            norm_state["linear.bias"].to(dtype=dtype, device=device), requires_grad=False
+        )
+        norm_out = norm_out.to(device=device)
+        norm_out.eval()
+
+        def cap_final(module, args):
+            # park straight to host: the packed activations are ~1 GB and
+            # idle on the card between the loop and the decode phase
+            cap = self._dwd_capture or {}
+            cap["final"] = tuple(
+                a.detach().to("cpu", copy=True) if torch.is_tensor(a) else a
+                for a in args[:3]
+            )
+            self._dwd_capture = cap
+
+        def cap_layout(module, args, kwargs):
+            cap = self._dwd_capture or {}
+            vi = kwargs.get("video_indices")
+            if vi is not None:
+                cap["video_indices"] = vi
+            self._dwd_capture = cap
+
+        self._dwd_capture = {}
+        hooks.append(transformer.final_layer.register_forward_pre_hook(cap_final))
+        hooks.append(
+            transformer.register_forward_pre_hook(cap_layout, with_kwargs=True)
+        )
+        setattr(transformer, "dwd_norm_out", norm_out)
+
+        mk = self.model_config.model_kwargs
+        self._dwd_affine = PixelAffine(
+            mean=tuple(mk.get("dwd_pixel_mean", PixelAffine.DEFAULT_MEAN)),
+            std=tuple(mk.get("dwd_pixel_std", PixelAffine.DEFAULT_STD)),
+        )
+        self._dwd_overlay = {
+            "transformer": transformer,
+            "hooks": hooks,
+            "param_swaps": param_swaps,
+            "buf_swaps": buf_swaps,
+            "head_state": head_state,
+            "head": None,
+        }
+        # the swaps and dequantizations above left reserved-but-unallocated
+        # blocks; reclaim the pool before the denoise loop asks for it
+        flush()
+        print_acc(
+            f"DWD overlay: {len(param_swaps)} parameter swaps, "
+            f"{len(buf_swaps)} int8 buffer swaps, "
+            f"{self.DWD_GEOMETRY['num_layers']}-layer pixel head staged "
+            f"(loads at the decode phase); "
+            f"{torch.cuda.memory_allocated() / 2**30:.2f} GiB allocated, "
+            f"install {time.perf_counter() - t_install:.1f}s"
+        )
+
+    def _dwd_head_load(self):
+        """Instantiate the pixel head onto the gpu for one decode phase.
+        The denoise loop never touches it: parking ~1.6 GB of idle weights
+        through the loop is what pushed the round out of memory."""
+        overlay = self._dwd_overlay
+        if overlay is None or overlay["head"] is not None:
+            raise ValueError("DWD head load outside an overlay round")
+        import time
+
+        from toolkit.models.v2._mixin import OstrisModelMixin
+        from toolkit.util.comfy_quant_import import import_comfy_quantized_layers
+
+        from .src.dwd import DWDHead
+
+        t_head = time.perf_counter()
+        transformer = overlay["transformer"]
+        # the denoise loop is over: the hook-mode lora is dead until the
+        # round ends (the transformer will not run again this round), and
+        # detach drops the hooks together with the device copies their
+        # closures staged -- the weights live on the entries, not there
+        if self.inference_lora is not None:
+            self.inference_lora.detach()
+        head = DWDHead(in_channels=transformer.params.hidden_size,
+                       **self.DWD_GEOMETRY)
+        remaining, _num = import_comfy_quantized_layers(
+            head, overlay["head_state"], orig_dtype=self.torch_dtype
+        )
+        # the importer attaches quantized weights/biases directly; this is the
+        # sanctioned leftover load that knows those keys are done, not missing
+        OstrisModelMixin._load_state_dict_with_quantized(head, remaining)
+        head = head.to(device=self.device_torch, dtype=self.torch_dtype)
+        head.requires_grad_(False)
+        head.eval()
+        overlay["head"] = head
+        print_acc(
+            f"DWD pixel head loaded: "
+            f"{torch.cuda.memory_allocated() / 2**30:.2f} GiB allocated, "
+            f"load {time.perf_counter() - t_head:.1f}s"
+        )
+        return head
+
+    def _dwd_head_free(self):
+        overlay = getattr(self, "_dwd_overlay", None)
+        if overlay is None or overlay["head"] is None:
+            return
+        del overlay["head"]
+        overlay["head"] = None
+        flush()
+
+    def _unload_dwd_overlay(self):
+        overlay = getattr(self, "_dwd_overlay", None)
+        if overlay is None:
+            return
+        transformer = overlay["transformer"]
+        for handle in overlay["hooks"]:
+            handle.remove()
+        for module, pname, parked in overlay["param_swaps"]:
+            tensor, device, dtype, requires_grad = parked
+            setattr(
+                module,
+                pname,
+                torch.nn.Parameter(
+                    tensor.to(device=device, dtype=dtype),
+                    requires_grad=requires_grad,
+                ),
+            )
+        for module, bname, parked in overlay["buf_swaps"]:
+            tensor, device, dtype, _ = parked
+            module._buffers[bname] = tensor.to(device=device, dtype=dtype)
+        self._dwd_head_free()
+        for attr in ("dwd_pixel_refiner", "dwd_norm_out"):
+            if hasattr(transformer, attr):
+                delattr(transformer, attr)
+        self._dwd_overlay = None
+        self._dwd_capture = None
+        self._dwd_affine = None
+        flush()
+        print_acc("DWD overlay released")
+
+    @torch.no_grad()
+    def _dwd_decode_payload(self, payload):
+        """Pixel frames from the DWD head, in the same host-parked form the
+        video VAE stage returns (uint8 (T, H, W, C), or PIL for images)."""
+        from PIL import Image
+
+        head = (self._dwd_overlay or {}).get("head")
+        if head is None or self._dwd_affine is None:
+            raise ValueError("DWD features in payload but no DWD head loaded")
+        self.print_and_status_update("Decoding DWD pixel frames")
+        import time
+
+        t_dec = time.perf_counter()
+        features = payload["dwd_features"].to(self.device_torch)
+        grid = payload["dwd_grid"]
+        if features.shape[0] != grid[0] * grid[1] * grid[2]:
+            raise ValueError(
+                f"DWD feature rows {tuple(features.shape)} do not fill grid {grid}"
+            )
+        pixels = head(features[None], grid)
+        video = self._dwd_affine.decode(pixels)
+        video = ((video.float() + 1.0) * 127.5).round().to(torch.uint8)
+        video = video[0].permute(0, 2, 3, 1).cpu()
+        print_acc(
+            f"DWD head decode: grid {tuple(grid)}, {video.shape[0]} frames, "
+            f"{time.perf_counter() - t_dec:.1f}s"
+        )
+        if not payload["is_video"]:
+            return Image.fromarray(video[0].numpy())
+        return video
 
     def _load_transformer(self) -> MiniMaxH3Transformer:
         # the transformer variant is picked by the partition filter inside
@@ -1465,15 +1850,34 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
         )
 
         # --- video vae alone (or reuse the resident one in keep mode) ---
+        # DWD payloads skip this stage entirely: their pixels come from the
+        # head the round attached, so a round of only-DWD samples never
+        # loads the video vae
         prior = self.vae
-        own_video = prior is None or prior.video_vae is None
+        need_video_vae = any(
+            payload.get("dwd_features") is None
+            for _gc, _i, payload in staged_samples
+        )
+        own_video = need_video_vae and (prior is None or prior.video_vae is None)
         if own_video:
             self.print_and_status_update("Loading video VAE")
             video_vae = self._staged_video_vae()
             self.vae = MiniMaxH3VaeBundle(video_vae=video_vae)
         frames = []
+        has_dwd = any(
+            payload.get("dwd_features") is not None
+            for _gc, _i, payload in staged_samples
+        )
+        if has_dwd:
+            self._dwd_head_load()
         for _gen_config, _idx, payload in staged_samples:
-            frames.append(h3_decode_video_payload(self, payload))
+            if payload.get("dwd_features") is not None:
+                frames.append(self._dwd_decode_payload(payload))
+            else:
+                frames.append(h3_decode_video_payload(self, payload))
+        if has_dwd:
+            self._dwd_head_free()
+            flush()
         if own_video:
             self.vae = prior
             del video_vae
