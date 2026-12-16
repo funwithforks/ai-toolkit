@@ -53,7 +53,7 @@ def _exact_flush(q, q8, K, V, qs, vs, ids, valid, m, l, acc, b, h, bh,
 
 @triton.jit
 def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
-                          IDS, COUNT, IDST,
+                          IDS, COUNT, IDST, HSTART,
                           T: tl.constexpr, N: tl.constexpr, H: tl.constexpr,
                           D: tl.constexpr, PREFIX: tl.constexpr, SCALE: tl.constexpr,
                           BK: tl.constexpr = 64, HEAD_MAJOR: tl.constexpr = False,
@@ -78,7 +78,7 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
     if (qtile + 1) * BQ <= PREFIX and not DENSE_PREFIX:
         return
     qi = qtile // (64 // BQ)
-    b, h = bh // H, bh % H
+    b, h = bh // H, bh % H + HSTART
     rows = qtile * BQ + tl.arange(0, BQ)
     ds = tl.arange(0, D)
     q = tl.load(Q + (b * T + rows[:, None]).to(tl.int64) * QST + h * D + ds[None, :], (rows < T)[:, None], 0)
@@ -237,7 +237,7 @@ def prepare_ids(q, route, *, compact=False):
     return ids, count
 
 
-def attention(q,k,v,route,*,prefix_tokens=0,dense=None,bk=64,head_major=False,warps=4,fp8=False,stages=1,covariance=None,cov_gamma=0.,lse=None):
+def attention(q,k,v,route,*,prefix_tokens=0,dense=None,bk=64,head_major=False,warps=4,fp8=False,stages=1,covariance=None,cov_gamma=0.,lse=None,head_chunk=0):
     b,t,h,d=q.shape;n=triton.cdiv(t,64)
     out=torch.empty_like(q)
     original_k,original_v=k,v
@@ -246,15 +246,35 @@ def attention(q,k,v,route,*,prefix_tokens=0,dense=None,bk=64,head_major=False,wa
         k,v,ks,vs=quantized_kv(k,v);head_major=True
     elif head_major:
         k=k.permute(0,2,1,3).contiguous();v=v.permute(0,2,1,3).contiguous()
+    if prefix_tokens and dense is None:
+        raise RuntimeError('Selected common dense backend required')
+    if head_chunk and head_chunk < h and not fp8 and not head_major:
+        for start in range(0, h, head_chunk):
+            end = min(h, start + head_chunk)
+            ch = end - start
+            part = {key: route[key][start:end] for key in ('kc','vm','flags','bits')}
+            ids, count = prepare_ids(q[:, :, :ch], part, compact=True)
+            cov = covariance[start:end] if covariance is not None else q
+            packed_attention_walk[(n, b * ch)](
+                q,k,v,part['kc'],part['vm'],part['flags'],part['bits'],
+                out,q,q,cov,out if lse is None else lse,q,
+                ids,count,ids.stride(1),start,
+                t,n,h,d,prefix_tokens,d**-.5*math.log2(math.e),bk,False,False,
+                GAMMA=float(cov_gamma),
+                QST=q.stride(1),KST=k.stride(1),VST=v.stride(1),OST=out.stride(1),
+                WRITE_LSE=lse is not None,
+                num_warps=warps,num_stages=stages)
+        if prefix_tokens:
+            out[:,:prefix_tokens]=dense(q[:,:prefix_tokens],original_k,original_v)
+        return out
     ids, count = prepare_ids(q, route, compact=True)
     packed_attention_walk[(n,b*h)](q,k,v,route['kc'],route['vm'],route['flags'],route['bits'],out,ks,vs,covariance if covariance is not None else q,out if lse is None else lse,q,
-                              ids,count,ids.stride(1),
+                              ids,count,ids.stride(1),0,
                               t,n,h,d,prefix_tokens,d**-.5*math.log2(math.e),bk,head_major,fp8,GAMMA=float(cov_gamma),
                               QST=q.stride(1),KST=k.stride(1),VST=v.stride(1),OST=out.stride(1),
                               WRITE_LSE=lse is not None,
                               num_warps=warps,num_stages=stages)
     if prefix_tokens:
-        if dense is None:raise RuntimeError('Selected common dense backend required')
         out[:,:prefix_tokens]=dense(q[:,:prefix_tokens],original_k,original_v)
     return out
 

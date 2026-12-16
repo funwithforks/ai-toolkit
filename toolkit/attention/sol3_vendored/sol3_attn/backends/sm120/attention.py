@@ -70,7 +70,7 @@ def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None,
         out = compact.attention(
             q, k, v, route, prefix_tokens=prefix_tokens, dense=dense,
             bk=bk, warps=warps, covariance=covariance, cov_gamma=gamma,
-            lse=lse,
+            lse=lse, head_chunk=min(14, q.shape[2]),
         )
         _report_footprint(q, route, covariance, gamma)
         count_launch("joint_walk")
