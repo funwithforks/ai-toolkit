@@ -24,7 +24,8 @@ def offsets_kernel(F, OFF, COUNT, T:tl.constexpr, N:tl.constexpr, NN:tl.constexp
     tl.store(COUNT+bh*N+qi,tl.sum(c,0))
 
 @triton.jit
-def compact_kernel(F, BITS, OFF, IDS, T:tl.constexpr,N:tl.constexpr,J:tl.constexpr=8):
+def compact_kernel(F, BITS, OFF, IDS, T:tl.constexpr,N:tl.constexpr,J:tl.constexpr=8,
+                   IDST=1,U16:tl.constexpr=False):
     qi,bh,jtile=tl.program_id(0),tl.program_id(1),tl.program_id(2)
     js=jtile*J+tl.arange(0,J);ts=tl.arange(0,64)
     ix=(bh*N+qi)*N+js
@@ -34,10 +35,14 @@ def compact_kernel(F, BITS, OFF, IDS, T:tl.constexpr,N:tl.constexpr,J:tl.constex
         selected=((f==-1)[:,None]|((f>0)[:,None]&(((bits[:,None]>>ts[None,:].to(tl.uint64))&1)!=0)))&((js[:,None]*64+ts[None,:])<T)&(js<N)[:,None]
         rank=tl.cumsum(selected.to(tl.int32),1)-1
         start=tl.load(OFF+ix,js<N,0)
-        tl.store(IDS+(bh*N+qi).to(tl.int64)*T+start[:,None]+rank,js[:,None]*64+ts[None,:],selected)
+        val=js[:,None]*64+ts[None,:]
+        if U16:
+            val=val.to(tl.uint16)
+        tl.store(IDS+(bh*N+qi).to(tl.int64)*IDST+start[:,None]+rank,val,selected)
 
 @triton.jit
-def compact_popc(F,BITS,OFF,IDS,T:tl.constexpr,N:tl.constexpr,J:tl.constexpr=32):
+def compact_popc(F,BITS,OFF,IDS,T:tl.constexpr,N:tl.constexpr,J:tl.constexpr=32,
+                 IDST=1,U16:tl.constexpr=False):
     qi,bh,jtile=tl.program_id(0),tl.program_id(1),tl.program_id(2)
     js=jtile*J+tl.arange(0,J);ts=tl.arange(0,64)
     ix=(bh*N+qi)*N+js
@@ -49,7 +54,10 @@ def compact_popc(F,BITS,OFF,IDS,T:tl.constexpr,N:tl.constexpr,J:tl.constexpr=32)
         rank=tl.inline_asm_elementwise("popc.b64 $0, $1;","=r,l",[bits[:,None]&lower[None,:]],dtype=tl.int32,is_pure=True,pack=1)
         rank=tl.where((f==-1)[:,None],ts[None,:],rank)
         start=tl.load(OFF+ix,js<N,0)
-        tl.store(IDS+(bh*N+qi).to(tl.int64)*T+start[:,None]+rank,js[:,None]*64+ts[None,:],selected)
+        val=js[:,None]*64+ts[None,:]
+        if U16:
+            val=val.to(tl.uint16)
+        tl.store(IDS+(bh*N+qi).to(tl.int64)*IDST+start[:,None]+rank,val,selected)
 
 
 @triton.jit
@@ -127,7 +135,8 @@ def prepare(q,route):
     if CSR_IMPL=="popc":kernel,j=compact_popc,16
     elif CSR_IMPL=="scan":kernel,j=compact_kernel,32
     else:raise ValueError("Unknown CSR implementation")
-    kernel[(n,b*h,triton.cdiv(n,j))](route['flags'],route['bits'],off,ids,t,n,j,num_warps=4)
+    kernel[(n,b*h,triton.cdiv(n,j))](route['flags'],route['bits'],off,ids,t,n,j,
+                                     ids.stride(1),False,num_warps=4)
     CSR_CALLS+=1
     return ids,count
 

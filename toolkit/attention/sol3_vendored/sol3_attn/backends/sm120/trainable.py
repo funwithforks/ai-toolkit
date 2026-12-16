@@ -45,7 +45,7 @@ class Sol3WalkFn(torch.autograd.Function):
         compact.packed_attention_walk[(n, b * h)](
             q, k, v, route['kc'], route['vm'], route['flags'], route['bits'],
             out, q, q, covariance if covariance is not None else q, lse, out_sm,
-            ids, count,
+            ids, count, ids.stride(1),
             t, n, h, d, prefix_tokens, d ** -0.5 * math.log2(math.e),
             cfg_bk, False, False, GAMMA=float(gamma),
             QST=q.stride(1), KST=k.stride(1), VST=v.stride(1), OST=out.stride(1),

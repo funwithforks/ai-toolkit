@@ -53,7 +53,7 @@ def _exact_flush(q, q8, K, V, qs, vs, ids, valid, m, l, acc, b, h, bh,
 
 @triton.jit
 def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
-                          IDS, COUNT,
+                          IDS, COUNT, IDST,
                           T: tl.constexpr, N: tl.constexpr, H: tl.constexpr,
                           D: tl.constexpr, PREFIX: tl.constexpr, SCALE: tl.constexpr,
                           BK: tl.constexpr = 64, HEAD_MAJOR: tl.constexpr = False,
@@ -127,7 +127,7 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
       total = tl.load(COUNT + bh * N + qi)
       for start in range(0, total, BK):
           pos = start + idx
-          ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
+          ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * IDST + pos,
                         pos < total, 0)
           m, l, acc = _exact_flush(q, q8, K, V, qs_s, vs_s, ids, pos < total,
                                    m, l, acc, b, h, bh, T, D, SCALE, KST, VST,
@@ -177,7 +177,7 @@ def packed_attention_walk(Q, K, V, KC, VM, F, BITS, O, KS, VS, COV, LSE, OSM,
 _IDS_CACHE = {}
 
 
-def prepare_ids(q, route):
+def prepare_ids(q, route, *, compact=False):
     """The vendored compaction launches, run verbatim from
     _providers/sol3_compact (offsets_kernel + compact_popc), hoisting
     selection compaction out of the attention hot path. Buffers live in
@@ -189,20 +189,51 @@ def prepare_ids(q, route):
     from ._providers.sol3_compact import offsets_kernel, compact_popc
     b, t, h, d = q.shape
     n = triton.cdiv(t, 64)
-    key = (b * h, t, q.device.index)
+    if not compact:
+        key = (b * h, t, q.device.index, "full")
+        bufs = _IDS_CACHE.get(key)
+        if bufs is None:
+            if len(_IDS_CACHE) > 3:
+                _IDS_CACHE.clear()
+            bufs = (torch.empty((b * h, n, n), device=q.device, dtype=torch.int32),
+                    torch.empty((b * h, n), device=q.device, dtype=torch.int32),
+                    torch.empty((b * h, n, t), device=q.device, dtype=torch.int32))
+            _IDS_CACHE[key] = bufs
+        off, count, ids = bufs
+        offsets_kernel[(n, b * h)](route['flags'], off, count, t, n,
+                                   triton.next_power_of_2(n), num_warps=4)
+        compact_popc[(n, b * h, triton.cdiv(n, 16))](route['flags'], route['bits'],
+                                                     off, ids, t, n, 16,
+                                                     ids.stride(1), False,
+                                                     num_warps=4)
+        return ids, count
+
+    ids_dtype = torch.uint16 if t <= 65535 else torch.int32
+    key = (b * h, t, q.device.index, "compact", ids_dtype)
     bufs = _IDS_CACHE.get(key)
     if bufs is None:
         if len(_IDS_CACHE) > 3:
             _IDS_CACHE.clear()
-        bufs = (torch.empty((b * h, n, n), device=q.device, dtype=torch.int32),
+        bufs = [torch.empty((b * h, n, n), device=q.device, dtype=torch.int32),
                 torch.empty((b * h, n), device=q.device, dtype=torch.int32),
-                torch.empty((b * h, n, t), device=q.device, dtype=torch.int32))
+                None, 0]
         _IDS_CACHE[key] = bufs
-    off, count, ids = bufs
+    off, count, ids, capacity = bufs
     offsets_kernel[(n, b * h)](route['flags'], off, count, t, n,
                                triton.next_power_of_2(n), num_warps=4)
+    bound = max(int(count.max().item()), 1)
+    if ids is None or bound > capacity:
+        capacity = min(t, ((bound + 1023) // 1024) * 1024)
+        if capacity < bound:
+            capacity = bound
+        ids = torch.empty((b * h, n, capacity), device=q.device,
+                          dtype=ids_dtype)
+        bufs[2], bufs[3] = ids, capacity
     compact_popc[(n, b * h, triton.cdiv(n, 16))](route['flags'], route['bits'],
-                                                 off, ids, t, n, 16, num_warps=4)
+                                                 off, ids, t, n, 16,
+                                                 ids.stride(1),
+                                                 ids_dtype == torch.uint16,
+                                                 num_warps=4)
     return ids, count
 
 
@@ -215,9 +246,9 @@ def attention(q,k,v,route,*,prefix_tokens=0,dense=None,bk=64,head_major=False,wa
         k,v,ks,vs=quantized_kv(k,v);head_major=True
     elif head_major:
         k=k.permute(0,2,1,3).contiguous();v=v.permute(0,2,1,3).contiguous()
-    ids, count = prepare_ids(q, route)
+    ids, count = prepare_ids(q, route, compact=True)
     packed_attention_walk[(n,b*h)](q,k,v,route['kc'],route['vm'],route['flags'],route['bits'],out,ks,vs,covariance if covariance is not None else q,out if lse is None else lse,q,
-                              ids,count,
+                              ids,count,ids.stride(1),
                               t,n,h,d,prefix_tokens,d**-.5*math.log2(math.e),bk,head_major,fp8,GAMMA=float(cov_gamma),
                               QST=q.stride(1),KST=k.stride(1),VST=v.stride(1),OST=out.stride(1),
                               WRITE_LSE=lse is not None,

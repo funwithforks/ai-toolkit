@@ -1,14 +1,11 @@
 """Run the SM120 joint exact/representative kernel.
 
 Vendored from sol3-attn 0.1.0 (Apache-2.0; see LICENSE and
-THIRD_PARTY_NOTICES.md in the vendored root). Local rewrite: upstream's
-per-head-chunk launch loop and its (batch*heads, blocks, tokens)
-compaction index are replaced by the single-launch bitmap walk in
-fused_attention.packed_attention_walk -- no ids buffer, no compaction
-kernels, one launch over all heads. The protected prefix is one dense
-call instead of a per-chunk loop. Per-head results are unchanged: each
-kernel program owns one (batch, head) pair, so chunking was never a
-math boundary (verified bitwise against the upstream ids path).
+THIRD_PARTY_NOTICES.md in the vendored root). The forward-only entry
+uses fused_attention.packed_attention_walk, one launch over all heads
+over the ids selection index built by prepare_ids (offsets_kernel +
+compact_popc in _providers/sol3_compact). The protected prefix is one
+dense call instead of a per-chunk loop.
 
 The launch tuple and route constants come from the package's only SM120
 profile; they are inherited starting points pending this model's own
@@ -46,12 +43,15 @@ def _report_footprint(q, route, covariance, gamma):
                       if torch.is_tensor(x))
     if covariance is not None:
         nbytes += covariance.numel() * covariance.element_size()
-    # the compaction index is part of the resident footprint
-    b, t, h, _ = q.shape
-    n = (t + 63) // 64
-    nbytes += b * h * (n * n * 2 + n * t) * 4
+    index_bytes = 0
+    for cache_key, bufs in compact._IDS_CACHE.items():
+        if cache_key[1] == q.shape[1] and cache_key[2] == q.device.index:
+            index_bytes += sum(x.numel() * x.element_size() for x in bufs
+                               if torch.is_tensor(x))
+    nbytes += index_bytes
     print(f"  sol3 route footprint: {nbytes / 2**20:.1f} MiB resident "
-          f"(shape {tuple(q.shape)}, cov_gamma={gamma})")
+          f"(shape {tuple(q.shape)}, cov_gamma={gamma}, "
+          f"compaction index {index_bytes / 2**20:.1f} MiB)")
 
 
 def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None, lse=None):
@@ -66,13 +66,13 @@ def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None,
     with _WORKSPACE.call(q, counters) as state:
         route = make_route(q, k, v, cfg, prefix_tokens)
         covariance = sol3_kv_covariance.global_covariance(k, v, prefix_tokens) if gamma else None
-        _report_footprint(q, route, covariance, gamma)
         bk, warps = _PROFILE.joint_launch if state.optimized else (128, 8)
         out = compact.attention(
             q, k, v, route, prefix_tokens=prefix_tokens, dense=dense,
             bk=bk, warps=warps, covariance=covariance, cov_gamma=gamma,
             lse=lse,
         )
+        _report_footprint(q, route, covariance, gamma)
         count_launch("joint_walk")
         return out, route
 
