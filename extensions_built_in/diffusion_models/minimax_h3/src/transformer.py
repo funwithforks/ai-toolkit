@@ -300,7 +300,10 @@ class MiniMaxH3Attention(nn.Module):
                     "target-video row); the caller did not supply one"
                 )
             gamma = float(os.environ.get("SOL3_COV_GAMMA", _SOL3_GAMMA))
-            qs, ks, vs = (t.contiguous() for t in (q, k, v))
+            if torch.is_grad_enabled():
+                qs, ks, vs = (t.contiguous() for t in (q, k, v))
+            else:
+                qs, ks, vs = q, k, v
             try:
                 if torch.is_grad_enabled():
                     from toolkit.attention.sol3_vendored.sol3_attn \

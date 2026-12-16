@@ -7,7 +7,7 @@ import torch,triton
 import triton.language as tl
 CACHE={};LAST={}
 @triton.jit
-def moments(QB,K,F,P,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.constexpr,SCALE:tl.constexpr,QSKIP:tl.constexpr,BQ:tl.constexpr,BK:tl.constexpr,NT:tl.constexpr):
+def moments(QB,K,F,P,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.constexpr,SCALE:tl.constexpr,QSKIP:tl.constexpr,BQ:tl.constexpr,BK:tl.constexpr,NT:tl.constexpr,KST):
     qtile,ktile,bh=tl.program_id(0),tl.program_id(1),tl.program_id(2)
     qs=qtile*BQ+tl.arange(0,BQ);ds=tl.arange(0,D);kt=ktile*BK+tl.arange(0,BK);b,h=bh//H,bh%H
     f=tl.load(F+(bh*N+qs[:,None])*N+kt[None,:]//64,(qs<N)[:,None]&(kt<T)[None,:],-2)
@@ -15,7 +15,7 @@ def moments(QB,K,F,P,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.constexpr
     count=tl.sum(eligible.to(tl.float32),1);mean=tl.zeros((BQ,),tl.float32);m2=tl.zeros((BQ,),tl.float32)
     if tl.sum(count,0)>0:
         q=tl.load(QB+(bh*N+qs[:,None])*D+ds[None,:],(qs<N)[:,None],0).to(tl.bfloat16)
-        k=tl.load(K+((b*T+kt[:,None]).to(tl.int64)*H+h)*D+ds[None,:],(kt<T)[:,None],0)
+        k=tl.load(K+(b*T+kt[:,None]).to(tl.int64)*KST+h*D+ds[None,:],(kt<T)[:,None],0)
         score=tl.dot(q,tl.trans(k))*SCALE*1.4426950408889634
         mean=tl.sum(tl.where(eligible,score,0.),1)/tl.maximum(count,1.)
         m2=tl.sum(tl.where(eligible,(score-mean[:,None])*(score-mean[:,None]),0.),1)
@@ -30,7 +30,7 @@ def reduce(P,CUT,MU,SIGMA,N:tl.constexpr,NT:tl.constexpr,NN:tl.constexpr,BETA:tl
     sigma=tl.sqrt(tl.maximum(var,0.)+1.e-6);cut=tl.where(amount>0,mu+BETA*sigma,float('inf'))
     target=bh*N+qi;tl.store(CUT+target,cut);tl.store(MU+target,mu);tl.store(SIGMA+target,sigma)
 @triton.jit
-def select(QB,K,F,BITS,CUT,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.constexpr,SCALE:tl.constexpr,QSKIP:tl.constexpr,BQ:tl.constexpr,BK:tl.constexpr):
+def select(QB,K,F,BITS,CUT,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.constexpr,SCALE:tl.constexpr,QSKIP:tl.constexpr,BQ:tl.constexpr,BK:tl.constexpr,KST):
     qtile,ktile,bh=tl.program_id(0),tl.program_id(1),tl.program_id(2)
     qs=qtile*BQ+tl.arange(0,BQ);ds=tl.arange(0,D);kt=ktile*BK+tl.arange(0,BK);b,h=bh//H,bh%H
     js=ktile*(BK//64)+tl.arange(0,BK//64)
@@ -40,7 +40,7 @@ def select(QB,K,F,BITS,CUT,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.con
     bits=tl.full((BQ,BK//64),0,tl.uint64);count=tl.zeros((BQ,BK//64),tl.int32)
     if tl.sum(tl.sum((f>=0)&active[:,None],1),0)>0:
         q=tl.load(QB+(bh*N+qs[:,None])*D+ds[None,:],(qs<N)[:,None],0).to(tl.bfloat16)
-        k=tl.load(K+((b*T+kt[:,None]).to(tl.int64)*H+h)*D+ds[None,:],(kt<T)[:,None],0)
+        k=tl.load(K+(b*T+kt[:,None]).to(tl.int64)*KST+h*D+ds[None,:],(kt<T)[:,None],0)
         score=tl.dot(q,tl.trans(k))*SCALE*1.4426950408889634
         cut=tl.load(CUT+bh*N+qs,qs<N,float('inf'))
         chosen=tl.reshape((score>cut[:,None])&(kt<T)[None,:],(BQ,BK//64,64))
@@ -56,7 +56,7 @@ def route(qb,k,flags,bits,cut,*,t,n,h,d,scale,qskip,beta,bq=32,bk=256):
         CACHE.clear()
         CACHE[key]=(torch.empty((k.shape[0]*h,n,nt,3),device=k.device,dtype=torch.float32),torch.empty((k.shape[0]*h,n),device=k.device),torch.empty((k.shape[0]*h,n),device=k.device))
     p,mu,sigma=CACHE[key];grid=(triton.cdiv(n,bq),nt,k.shape[0]*h)
-    moments[grid](qb,k,flags,p,t,n,h,d,scale,qskip,bq,bk,nt,num_warps=4,num_stages=2)
+    moments[grid](qb,k,flags,p,t,n,h,d,scale,qskip,bq,bk,nt,k.stride(1),num_warps=4,num_stages=2)
     reduce[(n,k.shape[0]*h)](p,cut,mu,sigma,n,nt,triton.next_power_of_2(nt),beta,num_warps=4)
-    select[grid](qb,k,flags,bits,cut,t,n,h,d,scale,qskip,bq,bk,num_warps=4,num_stages=2)
+    select[grid](qb,k,flags,bits,cut,t,n,h,d,scale,qskip,bq,bk,k.stride(1),num_warps=4,num_stages=2)
     LAST.clear();LAST.update(mu=mu,sigma=sigma,cut=cut,partial=p,all_eligible_keys_each_query=True,score_recomputed=True)

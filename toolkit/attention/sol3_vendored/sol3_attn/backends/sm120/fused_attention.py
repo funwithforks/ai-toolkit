@@ -239,7 +239,7 @@ def prepare_ids(q, route, *, compact=False):
 
 def attention(q,k,v,route,*,prefix_tokens=0,dense=None,bk=64,head_major=False,warps=4,fp8=False,stages=1,covariance=None,cov_gamma=0.,lse=None,head_chunk=0):
     b,t,h,d=q.shape;n=triton.cdiv(t,64)
-    out=torch.empty_like(q)
+    out=torch.empty(q.shape,device=q.device,dtype=q.dtype)
     original_k,original_v=k,v
     ks=vs=q
     if fp8:

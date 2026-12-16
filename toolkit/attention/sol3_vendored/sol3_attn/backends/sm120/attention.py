@@ -55,7 +55,8 @@ def _report_footprint(q, route, covariance, gamma):
 
 
 def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None, lse=None):
-    q, k, v = (x.contiguous() for x in (q, k, v))
+    if any(x.stride(-1) != 1 or x.stride(2) != q.shape[-1] for x in (q, k, v)):
+        raise ValueError("Sol3 SM120 expects BTHD q, k and v with a dense last dim and head_dim stride")
     if not 0 <= prefix_tokens < q.shape[1] or (prefix_tokens and dense is None):
         raise ValueError("A protected prefix requires the native dense-query callback")
     cfg = dict(config or {})

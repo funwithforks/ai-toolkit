@@ -45,7 +45,7 @@ def route_only(q,k,v,*,cfg,scale=None,tau=1.,thresh_type='diag',kv_splits=1,sink
  st=(t-sink_tokens if sink_start is None else sink_start) if sink_tokens else 0;s0=st//64;s1=triton.cdiv(st+sink_tokens,64) if sink_tokens else 0;qskip=sink_tokens if cfg.get('skip_prefix',True) and st==0 else 0
  cap=float('inf') if cfg.get('disable_risk_cap',True) else float(cfg.get('risk_keyvar_cap',0.));alpha=float(cfg.get('risk_keyvar_alpha',1.))
  kc,vm,c,mom,kv,qb,cut,flags,bits,off,full,counts,index,us,ls,ms,th2=buffers(q,1,cfg.get('summary_dtype','bf16')=='bf16',True)
- pool_qkv[(n,b*h)](q,k,v,qb,kc,vm,c,kv,t,n,h,d,True,num_warps=4,num_stages=1)
+ pool_qkv[(n,b*h)](q,k,v,qb,kc,vm,c,kv,t,n,h,d,True,q.stride(1),k.stride(1),v.stride(1),num_warps=4,num_stages=1)
  moments_fast[(b*h,)](kc,c,mom,t,n,h,d,num_warps=4,num_stages=1)
  key=(tuple(q.shape),q.device)
  if key not in CACHE:CACHE[key]=torch.empty((b*h,n,n),device=q.device,dtype=torch.float32)

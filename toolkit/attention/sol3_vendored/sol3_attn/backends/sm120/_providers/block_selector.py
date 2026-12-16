@@ -26,16 +26,16 @@ def pool_fast(K,V,KC,VM,C,KV,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.c
 
 
 @triton.jit
-def pool_qkv(Q,K,V,QB,KC,VM,C,KV,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.constexpr,KEYVAR:tl.constexpr):
+def pool_qkv(Q,K,V,QB,KC,VM,C,KV,T:tl.constexpr,N:tl.constexpr,H:tl.constexpr,D:tl.constexpr,KEYVAR:tl.constexpr,QST,KST,VST):
     j,bh=tl.program_id(0),tl.program_id(1)
     b,h=bh//H,bh%H
     t=j*64+tl.arange(0,64);d=tl.arange(0,D)
-    ix=((b*T+t[:,None]).to(tl.int64)*H+h)*D+d[None,:]
+    base=(b*T+t[:,None]).to(tl.int64)
     valid=t<T; n=tl.minimum(64,T-j*64).to(tl.float32)
-    qq=tl.load(Q+ix,valid[:,None],0).to(tl.float32)
+    qq=tl.load(Q+base*QST+h*D+d[None,:],valid[:,None],0).to(tl.float32)
     tl.store(QB+(bh*N+j)*D+d,tl.sum(qq,0)/n)
-    k=tl.load(K+ix,valid[:,None],0).to(tl.float32)
-    v=tl.load(V+ix,valid[:,None],0).to(tl.float32)
+    k=tl.load(K+base*KST+h*D+d[None,:],valid[:,None],0).to(tl.float32)
+    v=tl.load(V+base*VST+h*D+d[None,:],valid[:,None],0).to(tl.float32)
     km=tl.sum(k,0)/n; vs=tl.sum(v,0); vm=vs/n
     var=tl.sum(tl.sum(tl.where(valid[:,None],(v-vm[None,:])*(v-vm[None,:]),0),0),0)/(n*D)
     rms=tl.sqrt(tl.maximum(var,0))
@@ -536,7 +536,7 @@ def fast(q,k,v,*,cfg=None,scale=None,tau=1.,thresh_type='diag',kv_splits=1,sink_
   attention_qtile=cfg.get('attention_qtile',64);assert attention_qtile in [16,32,64]
   assert fused or attention_qtile==64,'Smaller compute tiles are only enabled in the fused kernel'
   kc,vm,c,mom,kv,qb,th,flags,bits,off,full,counts,index,us,ls,ms,th2=buffers(q,capacity,vm_bf16,fused)
-  if cfg.get('fuse_pool',False):pool_qkv[(n,b*h)](q,k,v,qb,kc,vm,c,kv,t,n,h,d,(cap>0 or risk_cap>0),num_warps=4,num_stages=1)
+  if cfg.get('fuse_pool',False):pool_qkv[(n,b*h)](q,k,v,qb,kc,vm,c,kv,t,n,h,d,(cap>0 or risk_cap>0),q.stride(1),k.stride(1),v.stride(1),num_warps=4,num_stages=1)
   else:pool_fast[(n,b*h)](k,v,kc,vm,c,kv,t,n,h,d,(cap>0 or risk_cap>0),num_warps=4,num_stages=1)
   moments_fast[(b*h,)](kc,c,mom,t,n,h,d,num_warps=4,num_stages=1)
   from .sol3 import query_pool
