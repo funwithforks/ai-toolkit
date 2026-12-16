@@ -209,3 +209,56 @@ def gated_residual(x, gate_tbl, y, idx):
         return _GatedResidual.apply(x, gate_tbl, y, idx)
     dt = x.dtype
     return x + gate_tbl[idx].to(dt) * y
+
+
+@triton.jit
+def _norm_mod_fwd(x_ptr, w_ptr, s_ptr, sh_ptr, idx_ptr, out_ptr, D, eps,
+                  stride_t, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    x_row = x_ptr + row * D
+    ss = 0.0
+    for d0 in range(0, D, BLOCK):
+        m = d0 + offs < D
+        x = tl.load(x_row + d0 + offs, mask=m, other=0.0).to(tl.float32)
+        ss += tl.sum(x * x, axis=0)
+    inv = tl.rsqrt(ss / D + eps)
+    t = tl.load(idx_ptr + row).to(tl.int64) * stride_t
+    for d0 in range(0, D, BLOCK):
+        m = d0 + offs < D
+        x = tl.load(x_row + d0 + offs, mask=m, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + d0 + offs, mask=m, other=0.0).to(tl.float32)
+        s = tl.load(s_ptr + t + d0 + offs, mask=m, other=0.0)
+        sh = tl.load(sh_ptr + t + d0 + offs, mask=m, other=0.0)
+        y = x * inv * w * (1.0 + s) + sh
+        tl.store(
+            out_ptr + row * D + d0 + offs,
+            y.to(out_ptr.dtype.element_ty),
+            mask=m,
+        )
+
+
+def fused_norm_modulated(h, norm_weight, eps, scale_tbl, shift_tbl, idx):
+    if not h.is_cuda or h.dtype not in (torch.bfloat16, torch.float16):
+        raise RuntimeError(
+            "h3 sampling fused norm+modulation requires CUDA bf16/fp16 activations"
+        )
+    if scale_tbl.dtype != torch.float32 or shift_tbl.dtype != torch.float32:
+        raise RuntimeError(
+            "h3 sampling fused norm+modulation requires float32 modulation tables"
+        )
+    if scale_tbl.stride(1) != 1 or shift_tbl.stride(1) != 1:
+        raise RuntimeError(
+            "h3 sampling fused norm+modulation requires contiguous table rows"
+        )
+    h2 = h.contiguous()
+    w = norm_weight.to(torch.float32).contiguous()
+    idx32 = idx.to(torch.int32).contiguous()
+    out = torch.empty_like(h2)
+    D = h2.shape[-1]
+    n_rows = h2.numel() // D
+    _norm_mod_fwd[(n_rows,)](
+        h2, w, scale_tbl, shift_tbl, idx32, out, D, float(eps),
+        scale_tbl.stride(0), BLOCK=2048, num_warps=8,
+    )
+    return out

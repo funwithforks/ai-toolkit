@@ -536,6 +536,7 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
     }
     _dwd_overlay = None
     _dwd_capture = None
+    _dwd_capture_armed = False
     _dwd_affine = None
 
     def setup_inference_lora(self):
@@ -585,13 +586,13 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
         dtype = self.torch_dtype
         device = self.device_torch
 
-        lora_suffixes = (".lora_A.weight", ".lora_B.weight", ".lora_down.weight",
-                         ".lora_up.weight", ".alpha")
+        from toolkit.inference_lora import InferenceLoRA
+
         groups: dict = {}
         with safe_open(lora_path, framework="pt") as f:
             for key in f.keys():
-                if key.endswith(lora_suffixes):
-                    continue  # hook mode already owns these
+                if InferenceLoRA._split(key)[1] is not None:
+                    continue  # adapter lora entries own these
                 base, _, part = key.rpartition(".")
                 groups.setdefault(base, {})[part] = f.get_tensor(key)
 
@@ -733,16 +734,18 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
         norm_out.eval()
 
         def cap_final(module, args):
-            # park straight to host: the packed activations are ~1 GB and
-            # idle on the card between the loop and the decode phase
+            if not self._dwd_capture_armed:
+                return
             cap = self._dwd_capture or {}
             cap["final"] = tuple(
-                a.detach().to("cpu", copy=True) if torch.is_tensor(a) else a
+                a.detach() if torch.is_tensor(a) else a
                 for a in args[:3]
             )
             self._dwd_capture = cap
 
         def cap_layout(module, args, kwargs):
+            if not self._dwd_capture_armed:
+                return
             cap = self._dwd_capture or {}
             vi = kwargs.get("video_indices")
             if vi is not None:
@@ -750,6 +753,7 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
             self._dwd_capture = cap
 
         self._dwd_capture = {}
+        self._dwd_capture_armed = False
         hooks.append(transformer.final_layer.register_forward_pre_hook(cap_final))
         hooks.append(
             transformer.register_forward_pre_hook(cap_layout, with_kwargs=True)
@@ -803,8 +807,15 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
         # closures staged -- the weights live on the entries, not there
         if self.inference_lora is not None:
             self.inference_lora.detach()
-        head = DWDHead(in_channels=transformer.params.hidden_size,
-                       **self.DWD_GEOMETRY)
+            self.inference_lora.entries = []
+            self.inference_lora.unmatched = []
+        head = DWDHead(
+            in_channels=transformer.params.hidden_size,
+            norm_fp32=bool(
+                self.model_config.model_kwargs.get("sample_dwd_norm_fp32", True)
+            ),
+            **self.DWD_GEOMETRY,
+        )
         remaining, _num = import_comfy_quantized_layers(
             head, overlay["head_state"], orig_dtype=self.torch_dtype
         )
@@ -815,6 +826,7 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
         head.requires_grad_(False)
         head.eval()
         overlay["head"] = head
+        overlay.pop("head_state", None)
         print_acc(
             f"DWD pixel head loaded: "
             f"{torch.cuda.memory_allocated() / 2**30:.2f} GiB allocated, "
@@ -856,6 +868,7 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
                 delattr(transformer, attr)
         self._dwd_overlay = None
         self._dwd_capture = None
+        self._dwd_capture_armed = False
         self._dwd_affine = None
         flush()
         print_acc("DWD overlay released")
@@ -873,16 +886,16 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
         import time
 
         t_dec = time.perf_counter()
-        features = payload["dwd_features"].to(self.device_torch)
+        features = payload.pop("dwd_features").to(self.device_torch)
         grid = payload["dwd_grid"]
         if features.shape[0] != grid[0] * grid[1] * grid[2]:
             raise ValueError(
                 f"DWD feature rows {tuple(features.shape)} do not fill grid {grid}"
             )
         pixels = head(features[None], grid)
-        video = self._dwd_affine.decode(pixels)
-        video = ((video.float() + 1.0) * 127.5).round().to(torch.uint8)
-        video = video[0].permute(0, 2, 3, 1).cpu()
+        del features
+        video = self._dwd_affine.decode_uint8_frames(pixels)
+        del pixels
         print_acc(
             f"DWD head decode: grid {tuple(grid)}, {video.shape[0]} frames, "
             f"{time.perf_counter() - t_dec:.1f}s"
@@ -1081,6 +1094,50 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
                         "  - WARNING: int8_cutlass_bwd requested but no layer "
                         "qualified — the feature is inert this run."
                     )
+        sampling_kwargs = self.model_config.model_kwargs
+        sample_fused_rq = sampling_kwargs.get("sample_fused_rq", None)
+        if sample_fused_rq is not None:
+            sample_fused_rq = bool(sample_fused_rq)
+            n = 0
+            for m in transformer.modules():
+                if getattr(m, "cr8_qdata", None) is not None:
+                    m.cr8_sample_fused_rq = sample_fused_rq
+                    n += 1
+            if sample_fused_rq and n:
+                self.print_and_status_update(
+                    f"  - sampling fused rotate+quantize enabled on {n} "
+                    f"quantized linears (training path unchanged)"
+                )
+        sample_lora_fold = bool(sampling_kwargs.get("sample_lora_fold", False))
+        if sample_lora_fold:
+            n = 0
+            for m in transformer.modules():
+                if getattr(m, "cr8_qdata", None) is not None:
+                    m.cr8_sample_lora_fold = True
+                    n += 1
+            if n:
+                self.print_and_status_update(
+                    f"  - sampling LoRA epilogue fold: {n} quantized linears "
+                    f"eligible for adapter entries"
+                )
+        sample_norm_mod = bool(sampling_kwargs.get("sample_fused_norm_mod", False))
+        sample_qk_rope = bool(sampling_kwargs.get("sample_fused_qk_rope", False))
+        if sample_norm_mod or sample_qk_rope:
+            for block in transformer.blocks:
+                block.sample_fused_norm_mod = sample_norm_mod
+                block.attn.sample_fused_qk_rope = sample_qk_rope
+            enabled = [
+                name
+                for name, flag in (
+                    ("norm+modulation", sample_norm_mod),
+                    ("QK norm+RoPE", sample_qk_rope),
+                )
+                if flag
+            ]
+            self.print_and_status_update(
+                f"  - H3 sampling fused kernels enabled: {', '.join(enabled)} "
+                f"(training path unchanged)"
+            )
         return transformer
 
     def _load_text_encoder(self):
@@ -1909,6 +1966,9 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
             gen_config.save_image_atomic(img, idx)
             gen_config.log_image(img, idx)
             self._after_sample_image(idx, len(staged_samples))
+            frames[j] = None
+            waves[j] = None
+            del img
             flush()
 
     # ------------------------------------------------------------------
@@ -1969,6 +2029,7 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
     # ComfyUI's MiniMax-H3 keys are the original checkpoint keys, so the
     # standard diffusion_model prefix maps directly
     lora_keys_use_comfy_prefix = True
+    inference_lora_lora_keys_only = True
 
 
 class MinimaxH3Ref2VAModel(MinimaxH3Model):

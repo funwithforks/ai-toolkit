@@ -41,7 +41,8 @@ T_SHIFT = 2  # temporal window shift of odd layers
 TIME_NORM = 5
 PATCH, PATCH_T, OUT_CH = 16, 4, 3
 FRAMES_TO_TRIM = 3  # frames dropped from the first latent of every block
-FF_ROWS_CHUNK = 32768  # token rows per FF chunk (~0.8 GiB of bf16 streams)
+FF_ROWS_CHUNK = 8192  # token rows per FF chunk
+DWD_NORM_CHUNK_ROWS = 2048  # rows per norm chunk
 
 
 def _rope(T, H, W, s, st, device):
@@ -99,11 +100,50 @@ def use_padded_attention(device, dtype):
     )
 
 
+def _rmsnorm_chunked(x, norm, fp32=True, chunk_rows=DWD_NORM_CHUNK_ROWS):
+    out = torch.empty_like(x)
+    weight = None if norm.weight is None else norm.weight
+    if fp32:
+        weight = None if weight is None else weight.float()
+    elif weight is not None and weight.dtype != x.dtype:
+        weight = weight.to(x.dtype)
+    for lo in range(0, x.shape[0], chunk_rows):
+        hi = min(lo + chunk_rows, x.shape[0])
+        if fp32:
+            out[lo:hi] = F.rms_norm(
+                x[lo:hi].float(), norm.normalized_shape, weight, norm.eps
+            ).to(x.dtype)
+        else:
+            out[lo:hi] = F.rms_norm(
+                x[lo:hi], norm.normalized_shape, weight, norm.eps
+            )
+    return out
+
+
+def _rmsnorm_inplace_(slot, norm, fp32=True, chunk_rows=DWD_NORM_CHUNK_ROWS):
+    weight = None if norm.weight is None else norm.weight
+    if fp32:
+        weight = None if weight is None else weight.float()
+    elif weight is not None and weight.dtype != slot.dtype:
+        weight = weight.to(slot.dtype)
+    for lo in range(0, slot.shape[0], chunk_rows):
+        hi = min(lo + chunk_rows, slot.shape[0])
+        x = slot[lo:hi]
+        if fp32:
+            y = F.rms_norm(
+                x.float(), norm.normalized_shape, weight, norm.eps
+            ).to(x.dtype)
+        else:
+            y = F.rms_norm(x, norm.normalized_shape, weight, norm.eps)
+        x.copy_(y)
+
+
 class SolAttention(nn.Module):
     """Fused qkv attention for the window/global token mix."""
 
-    def __init__(self):
+    def __init__(self, norm_fp32=True):
         super().__init__()
+        self.norm_fp32 = bool(norm_fp32)
         self.to_qkv = nn.Linear(DIM, 3 * DIM)
         self.to_out = nn.Linear(DIM, DIM)
         self.norm_q = RMSNormFP32(HEAD_DIM, eps=NORM_EPS, elementwise_affine=False)
@@ -114,6 +154,21 @@ class SolAttention(nn.Module):
         q = self.norm_q(qkv[..., 0, :])
         k = self.norm_k(qkv[..., 1, :])
         return q, k, qkv[..., 2, :]
+
+    def qkv_norm(self, rows, norm):
+        out = torch.empty(
+            (rows.shape[0], 3 * DIM), device=rows.device, dtype=rows.dtype
+        )
+        for lo in range(0, rows.shape[0], DWD_NORM_CHUNK_ROWS):
+            hi = min(lo + DWD_NORM_CHUNK_ROWS, rows.shape[0])
+            h = _rmsnorm_chunked(
+                rows[lo:hi], norm, fp32=self.norm_fp32
+            )
+            out[lo:hi] = self.to_qkv(h)
+        qkv = out.view(*rows.shape[:-1], NUM_HEADS, 3, HEAD_DIM)
+        _rmsnorm_inplace_(qkv[..., 0, :], self.norm_q, fp32=self.norm_fp32)
+        _rmsnorm_inplace_(qkv[..., 1, :], self.norm_k, fp32=self.norm_fp32)
+        return qkv[..., 0, :], qkv[..., 1, :], qkv[..., 2, :]
 
     def attend_padded(self, q, k, v, key_mask):
         """q (b, Lq, heads, dim), k/v (b, K, heads, dim), key_mask (b, K)
@@ -143,13 +198,14 @@ class SolBlock(nn.Module):
     global tokens of the native blocks it overlaps), global attention over
     the whole native block, gated residuals."""
 
-    def __init__(self):
+    def __init__(self, norm_fp32=True):
         super().__init__()
+        self.norm_fp32 = bool(norm_fp32)
         self.norm1 = RMSNormFP32(DIM, eps=NORM_EPS)
         self.norm2 = RMSNormFP32(DIM, eps=NORM_EPS)
         self.scale1 = nn.Parameter(torch.zeros(DIM))
         self.scale2 = nn.Parameter(torch.zeros(DIM))
-        self.attn = SolAttention()
+        self.attn = SolAttention(norm_fp32=norm_fp32)
         self.ff = FeedForward(DIM, mult=FFN_MULT)
 
     def _attn_one(self, q, k, v, idx):
@@ -175,7 +231,7 @@ class SolBlock(nn.Module):
         nb, S = g.shape[1:3]
         s, st = (WINDOW // 2, T_SHIFT) if shifted else (0, 0)
         rows = torch.cat([x.flatten(0, 3), g.flatten(0, 2)], dim=0)
-        q, k, v = self.attn.qkv(self.norm1(rows))
+        q, k, v = self.attn.qkv_norm(rows, self.norm1)
         del rows
         N = B * T * H * W
         rope = _rope(T, H, W, s, st, x.device)
@@ -208,7 +264,10 @@ class SolBlock(nn.Module):
         hidden = torch.empty_like(rows)
         for lo in range(0, rows.shape[0], FF_ROWS_CHUNK):
             hi = min(lo + FF_ROWS_CHUNK, rows.shape[0])
-            h = self.norm2(rows[lo:hi].float()).to(rows.dtype)
+            if self.norm_fp32:
+                h = self.norm2(rows[lo:hi].float()).to(rows.dtype)
+            else:
+                h = _rmsnorm_chunked(rows[lo:hi], self.norm2, fp32=False)
             gate_up = self.ff.w1(h)
             gate, up = gate_up[..., : D * FFN_MULT], gate_up[..., D * FFN_MULT :]
             F.silu(gate, inplace=True)
@@ -343,16 +402,38 @@ class DWDNormOut(nn.Module):
         self.norm = nn.LayerNorm(hidden, eps=eps, elementwise_affine=False)
         self.linear = nn.Linear(t_dim, 2 * hidden)
 
-    def forward(self, hidden_states, temb, timestep_indices):
+    def forward(
+        self,
+        hidden_states,
+        temb,
+        timestep_indices,
+        row_indices=None,
+        out_dtype=torch.float32,
+        chunk_rows=DWD_NORM_CHUNK_ROWS,
+    ):
         emb = F.linear(
             F.silu(temb).float(),
             self.linear.weight.float(),
             self.linear.bias.float() if self.linear.bias is not None else None,
         )
         scale, shift = emb.chunk(2, dim=-1)
-        return self.norm(hidden_states.float()) * (1.0 + scale[timestep_indices]) + shift[
-            timestep_indices
-        ]
+        b, s, d = hidden_states.shape
+        n_rows = row_indices.numel() if row_indices is not None else s
+        out = torch.empty(
+            (b, n_rows, d), device=hidden_states.device, dtype=out_dtype
+        )
+        for lo in range(0, n_rows, chunk_rows):
+            hi = min(lo + chunk_rows, n_rows)
+            if row_indices is not None:
+                rows = row_indices[lo:hi]
+                xs = hidden_states.index_select(1, rows)
+                idx = timestep_indices.index_select(1, rows)
+            else:
+                xs = hidden_states[:, lo:hi]
+                idx = timestep_indices[:, lo:hi]
+            y = self.norm(xs.float()) * (1.0 + scale[idx]) + shift[idx]
+            out[:, lo:hi] = y.to(out_dtype)
+        return out
 
 
 class DWDHead(nn.Module):
@@ -372,8 +453,10 @@ class DWDHead(nn.Module):
         pixel_patch_size: Tuple[int, int, int] = (4, 32, 32),
         first_frame_pixel_patch_size: Tuple[int, int, int] = (1, 32, 32),
         first_frame_period: int = BLOCK,
+        norm_fp32: bool = True,
     ):
         super().__init__()
+        self.norm_fp32 = bool(norm_fp32)
         p_t, src_h, src_w = pixel_patch_size
         assert p_t == PATCH_T and src_h % PATCH == 0 and src_w % PATCH == 0, (
             f"pixel_patch_size must cover whole Sol tokens, got {pixel_patch_size}"
@@ -385,7 +468,9 @@ class DWDHead(nn.Module):
         self.expansion = (src_h // PATCH, src_w // PATCH)
         self.feature_expand = nn.Linear(in_channels, DIM * self.expansion[0] * self.expansion[1])
         self.register_tokens = nn.Parameter(torch.zeros(1, NUM_REGISTER_TOKENS, DIM))
-        self.blocks = nn.ModuleList([SolBlock() for _ in range(num_layers)])
+        self.blocks = nn.ModuleList(
+            [SolBlock(norm_fp32=norm_fp32) for _ in range(num_layers)]
+        )
         self.norm_out = nn.LayerNorm(DIM, eps=NORM_EPS)
         self.proj_out = nn.Linear(DIM, OUT_CH * PATCH_T * PATCH * PATCH)
         self.first_frame_proj_out = nn.Linear(
@@ -468,13 +553,30 @@ class PixelAffine:
         self.std = torch.tensor(std, dtype=torch.float32)
         self._on_device = {}
 
-    def decode(self, pixels: torch.Tensor) -> torch.Tensor:
-        pair = self._on_device.get(pixels.device)
+    def _device_pair(self, device):
+        pair = self._on_device.get(device)
         if pair is None:
             pair = (
-                self.mean.to(pixels.device).reshape(1, 1, -1, 1, 1),
-                self.std.to(pixels.device).reshape(1, 1, -1, 1, 1),
+                self.mean.to(device).reshape(1, 1, -1, 1, 1),
+                self.std.to(device).reshape(1, 1, -1, 1, 1),
             )
-            self._on_device[pixels.device] = pair
-        mean, std = pair
+            self._on_device[device] = pair
+        return pair
+
+    def decode(self, pixels: torch.Tensor) -> torch.Tensor:
+        mean, std = self._device_pair(pixels.device)
         return (pixels.float() * std + mean).clamp(-1, 1)
+
+    def decode_uint8_frames(self, pixels: torch.Tensor) -> torch.Tensor:
+        """(B, F, C, H, W) head-native pixels -> (F, H, W, C) uint8 on CPU."""
+        mean, std = self._device_pair(pixels.device)
+        b, f, c, h, w = pixels.shape
+        frames = torch.empty((f, h, w, c), dtype=torch.uint8)
+        frame_elems = max(1, c * h * w)
+        chunk_f = max(1, min(f, (8 * 1024 * 1024) // frame_elems))
+        for lo in range(0, f, chunk_f):
+            hi = min(lo + chunk_f, f)
+            chunk = (pixels[:, lo:hi].float() * std + mean).clamp(-1, 1)
+            chunk = ((chunk + 1.0) * 127.5).round().to(torch.uint8)
+            frames[lo:hi] = chunk[0].permute(0, 2, 3, 1).cpu()
+        return frames

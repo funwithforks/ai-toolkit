@@ -75,3 +75,7 @@ def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None,
         )
         count_launch("joint_walk")
         return out, route
+
+
+def release():
+    return _WORKSPACE.release()

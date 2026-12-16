@@ -239,6 +239,8 @@ class MiniMaxH3Pipeline:
         # --- denoise loop --------------------------------------------------
         num_steps = sigmas_v.shape[0] - 1
         for i in range(num_steps):
+            if getattr(model, "_dwd_overlay", None) is not None:
+                model._dwd_capture_armed = i == num_steps - 1
             sv, sv_next = sigmas_v[i], sigmas_v[i + 1]
             sa, sa_next = sigmas_a[i], sigmas_a[i + 1]
             t_v = 1.0 - float(sv)
@@ -302,6 +304,15 @@ class MiniMaxH3Pipeline:
             ratio_a = sa_next / sa if float(sa) != 0.0 else 0.0
             audio_rows = ratio_a * audio_rows + (1.0 - ratio_a) * denoised_a
 
+        model_config = getattr(model, "model_config", None)
+        model_kwargs = getattr(model_config, "model_kwargs", None) or {}
+        if model_kwargs.get("sol3_attn", False):
+            from toolkit.attention.sol3_vendored.sol3_attn.interface import (
+                release_workspace,
+            )
+
+            release_workspace()
+
         # --- decode --------------------------------------------------------
         video_latents = unpatchify_video_tokens(video_rows, t_lat, h_lat, w_lat)
         audio_latents = None
@@ -339,34 +350,58 @@ class MiniMaxH3Pipeline:
                 )
                 x, temb, timestep_indices = cap["final"]
                 dev = model.device_torch
+                rows = cap["video_indices"][num_cond:].to(dev)
                 feats = norm_out(
-                    x.to(dev), temb.to(dev), timestep_indices.to(dev)
+                    x.to(dev),
+                    temb.to(dev),
+                    timestep_indices.to(dev),
+                    row_indices=rows,
+                    out_dtype=torch.bfloat16,
                 )
-                feats = feats.index_select(1, cap["video_indices"])[0, num_cond:]
-                payload["dwd_features"] = feats.to(torch.bfloat16).cpu()
+                payload["dwd_features"] = feats[0].to("cpu")
                 payload["dwd_grid"] = (t_lat, h_lat // 2, w_lat // 2)
                 model._dwd_capture = None
+                model._dwd_capture_armed = False
             return payload
         return decode_h3_payload(model, video_latents, audio_latents, is_video, with_audio)
+
+
+def _video_to_uint8_frames(video: torch.Tensor) -> torch.Tensor:
+    """(B, C, T, H, W) in [-1, 1] -> (T, H, W, C) uint8 on CPU."""
+    b, c, t, h, w = video.shape
+    frames = torch.empty((t, h, w, c), dtype=torch.uint8)
+    frame_elems = max(1, c * h * w)
+    chunk_t = max(1, min(t, (8 * 1024 * 1024) // frame_elems))
+    for lo in range(0, t, chunk_t):
+        hi = min(lo + chunk_t, t)
+        chunk = video[:, :, lo:hi].float().clamp(-1, 1)
+        chunk = ((chunk + 1.0) * 127.5).round().to(torch.uint8)
+        frames[lo:hi] = chunk[0].permute(1, 2, 3, 0).cpu()
+    return frames
 
 
 def h3_decode_video_payload(model, payload):
     """Video VAE stage: pixel frames parked on cpu (uint8 (T, H, W, C)) or a
     PIL image in image mode. model.vae must hold the video vae."""
-    video = model.decode_latents(payload["video_latents"])  # (1, 3, T, H, W) in [-1, 1]
-    video = ((video.float().clamp(-1, 1) + 1.0) * 127.5).round().to(torch.uint8)
-    video = video[0].permute(1, 2, 3, 0).cpu()  # (T, H, W, C)
+    latents = payload.pop("video_latents")
+    video = model.decode_latents(latents)  # (1, 3, T, H, W) in [-1, 1]
+    del latents
+    frames = _video_to_uint8_frames(video)  # (T, H, W, C)
+    del video
     if not payload["is_video"]:
-        return Image.fromarray(video[0].numpy())
-    return video
+        return Image.fromarray(frames[0].numpy())
+    return frames
 
 
 def h3_decode_audio_payload(model, payload):
     """Audio VAE stage: stereo waveform on cpu. model.vae must hold the
     audio vae."""
-    if not payload.get("with_audio") or payload.get("audio_latents") is None:
+    if not payload.get("with_audio"):
         return None
-    waveform = model.decode_audio_latents(payload["audio_latents"].float())
+    latents = payload.pop("audio_latents", None)
+    if latents is None:
+        return None
+    waveform = model.decode_audio_latents(latents.float())
     return waveform[:, 0].cpu()  # (2, samples) stereo
 
 

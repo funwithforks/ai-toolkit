@@ -39,7 +39,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from .kernels import fused_norm as _fused_norm, swiglu_mul as _fused_swiglu_mul
-from .adaln_fusion import gated_residual, modulated_norm
+from .adaln_fusion import fused_norm_modulated, gated_residual, modulated_norm
 
 MODALITY_NUM = 3  # 0 = video, 1 = text, 2 = audio; -1 marks padding rows
 
@@ -243,11 +243,25 @@ class MiniMaxH3Attention(nn.Module):
         k = k.view(b, s, self.heads, self.head_dim)
         v = v.view(b, s, self.heads, self.head_dim)
 
-        q = _fused_norm(q, self.q_norm)
-        k = _fused_norm(k, self.k_norm)
-        if rotary_emb is not None:
-            q = apply_rotary_emb(q, *rotary_emb)
-            k = apply_rotary_emb(k, *rotary_emb)
+        if (
+            rotary_emb is not None
+            and not torch.is_grad_enabled()
+            and getattr(self, "sample_fused_qk_rope", False)
+        ):
+            from .rope_fusion import fused_norm_rope
+
+            q = fused_norm_rope(
+                q, self.q_norm.weight, self.q_norm.eps, *rotary_emb
+            )
+            k = fused_norm_rope(
+                k, self.k_norm.weight, self.k_norm.eps, *rotary_emb
+            )
+        else:
+            q = _fused_norm(q, self.q_norm)
+            k = _fused_norm(k, self.k_norm)
+            if rotary_emb is not None:
+                q = apply_rotary_emb(q, *rotary_emb)
+                k = apply_rotary_emb(k, *rotary_emb)
 
         if vsa is not None and self.to_gate_compress is not None:
             from .vsa import vsa_attention
@@ -352,7 +366,9 @@ class MiniMaxH3Mlp(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate, up = self.fc1(x).chunk(2, dim=-1)
-        return self.fc2(_fused_swiglu_mul(gate, up))
+        h = _fused_swiglu_mul(gate, up)
+        del gate, up
+        return self.fc2(h)
 
 
 class MiniMaxH3AdalnProj(nn.Module):
@@ -477,9 +493,19 @@ class MiniMaxH3Block(nn.Module):
         # one fused kernel per modulation point: the eager form gathered six
         # (B, S, hidden) float32 table rows and cast them per block, which
         # dominated the bs4 elementwise traffic (see adaln_fusion.py)
-        h = modulated_norm(
-            _fused_norm(x, self.norm1), scale_msa, shift_msa, adaln_indices
+        use_sample_norm_mod = (
+            not torch.is_grad_enabled()
+            and getattr(self, "sample_fused_norm_mod", False)
         )
+        if use_sample_norm_mod:
+            h = fused_norm_modulated(
+                x, self.norm1.weight, self.norm1.eps,
+                scale_msa, shift_msa, adaln_indices,
+            )
+        else:
+            h = modulated_norm(
+                _fused_norm(x, self.norm1), scale_msa, shift_msa, adaln_indices
+            )
         x = gated_residual(
             x,
             gate_msa,
@@ -487,9 +513,15 @@ class MiniMaxH3Block(nn.Module):
             adaln_indices,
         )
 
-        h = modulated_norm(
-            _fused_norm(x, self.norm2), scale_mlp, shift_mlp, adaln_indices
-        )
+        if use_sample_norm_mod:
+            h = fused_norm_modulated(
+                x, self.norm2.weight, self.norm2.eps,
+                scale_mlp, shift_mlp, adaln_indices,
+            )
+        else:
+            h = modulated_norm(
+                _fused_norm(x, self.norm2), scale_mlp, shift_mlp, adaln_indices
+            )
         x = gated_residual(x, gate_mlp, self.mlp(h), adaln_indices)
         return x
 

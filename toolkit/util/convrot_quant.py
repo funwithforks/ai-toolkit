@@ -2527,6 +2527,26 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
                 "training (STE) branch"
             )
 
+        lora_rank = None
+        if not x.requires_grad and cr8_lora is not None:
+            lora_r, lora_u = cr8_lora
+            lora_rank = lora_r.shape[1]
+            if (
+                lora_r.shape[0] != m
+                or lora_rank == 0
+                or lora_rank & (lora_rank - 1)
+                or lora_rank > 64
+                or tuple(lora_u.shape) != (out_f, lora_rank)
+            ):
+                raise RuntimeError(
+                    "convrot int8 sampling lora fold: rank activation/up weight "
+                    "shape mismatch or unsupported rank"
+                )
+            if not _int8_gemm_supported(x.device):
+                raise RuntimeError(
+                    "convrot int8 sampling lora fold requested without int8 GEMM support"
+                )
+
         if x.requires_grad:
             # training: gated on requires_grad alone so both gradient-checkpoint
             # passes take the same branch
@@ -2599,7 +2619,12 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
             out = F.linear(x_ste, w, module.bias)
             return out.reshape(*x.shape[:-1], out_f)
 
-        if m <= FUSED_GEMV_MAX_M and x.is_cuda and _triton_available():
+        if (
+            m <= FUSED_GEMV_MAX_M
+            and x.is_cuda
+            and _triton_available()
+            and cr8_lora is None
+        ):
             # decode-size batches: one fused launch instead of the 4-kernel
             # eager chain (bit-identical output, no unpacked weight transient)
             args = self._gemv_args(module)
@@ -2621,7 +2646,10 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
         if _int8_gemm_supported(x.device):
             # row padding for _int_mm happens inside the act-quant op (compile
             # safety); slice the mm output back to m rows (a contiguous prefix)
-            if getattr(module, "cr8_fused_rq", False):
+            sample_fused_rq = getattr(module, "cr8_sample_fused_rq", None)
+            if sample_fused_rq is None:
+                sample_fused_rq = getattr(module, "cr8_fused_rq", False)
+            if sample_fused_rq:
                 # opt-in fused rotate+quantize (one CTA per row, shared-memory
                 # butterfly, amax folded in): ~1.6x over the gemm+act-quant
                 # chain. Its quantization grid is computed from fp32 butterflies
@@ -2645,6 +2673,28 @@ class ConvRotInt8Quantizer(OstrisQuantizer):
                 aq, a_s = _int8_act_quant_padded(
                     _rotate_shared(x, rot, in_f), self.act_qmax
                 )
+            if lora_rank is not None:
+                lora_r, lora_u = cr8_lora
+                qdata_t = self._qdata(module).t()
+                w_s = self._scales(module)
+                out = torch.empty(m, out_f, device=aq.device, dtype=x.dtype)
+                rows_c = max(512, (512 << 20) // (out_f * 4))
+                c0 = 0
+                while c0 < m:
+                    c1 = min(m, c0 + rows_c)
+                    if m - c1 < 16:
+                        c1 = m
+                    out[c0:c1] = _int8_epilogue(
+                        torch._int_mm(aq[c0:c1], qdata_t),
+                        a_s[c0:c1],
+                        w_s,
+                        module.bias,
+                        x.dtype,
+                        lora=(lora_r[c0:c1], lora_u),
+                        epi_dot=True,
+                    )
+                    c0 = c1
+                return out.reshape(*x.shape[:-1], out_f)
             # sampling/inference forwards take the fused CUTLASS arm by
             # default: one kernel writes the bf16 result directly, with no
             # int32 accumulator transient (torch._int_mm materializes m*n

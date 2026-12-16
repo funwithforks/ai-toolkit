@@ -156,6 +156,7 @@ class InferenceLoRA:
         self.num_skipped_keys = 0  # keys with no recognized lora/diff/lokr suffix
         self.convert_error: Optional[str] = None
         self._hooks: List = []
+        self._wrappers: List = []
 
     # ---- loading / key resolution ----
     def load(self, holder, status_fn=None) -> "InferenceLoRA":
@@ -168,8 +169,24 @@ class InferenceLoRA:
         self.local_path = resolve_lora_file(self.path, status_fn=status_fn)
         if status_fn:
             status_fn(f"Loading LoRA {self.name} from {self.local_path}")
-        sd = load_file(self.local_path)
-        self.num_keys = len(sd)
+        if getattr(holder, "inference_lora_lora_keys_only", False):
+            from safetensors import safe_open
+
+            with safe_open(self.local_path, framework="pt") as f:
+                keys = list(f.keys())
+                sd = {}
+                skipped = 0
+                for key in keys:
+                    if self._split(key)[1] is None:
+                        skipped += 1
+                        continue
+                    sd[key] = f.get_tensor(key)
+            self.num_keys = len(keys)
+            self.num_skipped_keys = skipped
+        else:
+            sd = load_file(self.local_path)
+            self.num_keys = len(sd)
+            self.num_skipped_keys = 0
         convert = getattr(holder, "convert_lora_weights_before_load", None)
         if callable(convert):
             try:
@@ -178,7 +195,6 @@ class InferenceLoRA:
                 self.convert_error = f"{type(e).__name__}: {e}"
         roots = self._roots(holder)
         grouped: Dict[Tuple[int, str], dict] = {}
-        self.num_skipped_keys = 0
         for key, tensor in sd.items():
             base, part = self._split(key)
             if part is None:
@@ -284,6 +300,66 @@ class InferenceLoRA:
         return None, None
 
     # ---- hook mode ----
+    @staticmethod
+    def _can_sample_fold(entry: LoRAEntry) -> bool:
+        module = entry.module
+        if not getattr(module, "cr8_sample_lora_fold", False):
+            return False
+        if getattr(module, "cr8_qdata", None) is None:
+            return False
+        if getattr(module, "_inference_lora_sample_fold", False):
+            return False
+        if getattr(getattr(module, "ostris_quantizer", None), "accepts_cr8_lora", False) is not True:
+            return False
+        if entry.A is None or entry.B is None:
+            return False
+        if entry.A.dim() != 2 or entry.B.dim() != 2:
+            return False
+        if entry.kron is not None or entry.diff is not None or entry.diff_b is not None:
+            return False
+        rank = entry.A.shape[0]
+        if rank == 0 or rank & (rank - 1) or rank > 64:
+            return False
+        if entry.B.shape[1] != rank:
+            return False
+        if entry.A.shape[1] != getattr(module, "in_features", -1):
+            return False
+        if entry.B.shape[0] != getattr(module, "out_features", -1):
+            return False
+        return True
+
+    def _attach_sample_fold(self, entry: LoRAEntry, lora: "InferenceLoRA"):
+        module = entry.module
+        cache = {}
+        orig_forward = module.forward
+        had_instance_forward = "forward" in module.__dict__
+
+        def forward_with_lora(x, *args, **kwargs):
+            if (
+                torch.is_grad_enabled()
+                or lora.strength == 0
+                or kwargs.get("cr8_lora") is not None
+                or kwargs.get("cr8_lora2") is not None
+            ):
+                return orig_forward(x, *args, **kwargs)
+            key = (x.device, x.dtype, lora.strength)
+            if key not in cache:
+                cache.clear()
+                A = entry.A.to(device=x.device, dtype=x.dtype).t().contiguous()
+                B = entry.B.to(device=x.device, dtype=x.dtype).contiguous()
+                scale = entry.scale * lora.strength
+                cache[key] = (A, B, scale)
+            A, B, scale = cache[key]
+            rank = (x.reshape(-1, x.shape[-1]) @ A)
+            rank.mul_(scale)
+            call_kwargs = dict(kwargs)
+            call_kwargs["cr8_lora"] = (rank, B)
+            return orig_forward(x, *args, **call_kwargs)
+
+        module.forward = forward_with_lora
+        module._inference_lora_sample_fold = True
+        self._wrappers.append((module, had_instance_forward, orig_forward))
+
     def attach(self):
         """Forward hooks that add strength * delta(x) to each module's output."""
         self.detach()
@@ -291,6 +367,9 @@ class InferenceLoRA:
             hookable = (e.A is not None and e.A.dim() == 2) or e.kron_is_linear \
                 or e.diff is not None or e.diff_b is not None
             if not hookable:
+                continue
+            if self._can_sample_fold(e):
+                self._attach_sample_fold(e, self)
                 continue
             lora = self
 
@@ -357,6 +436,14 @@ class InferenceLoRA:
         for h in self._hooks:
             h.remove()
         self._hooks = []
+        for module, had_instance_forward, orig_forward in self._wrappers:
+            if had_instance_forward:
+                module.forward = orig_forward
+            else:
+                module.__dict__.pop("forward", None)
+            if hasattr(module, "_inference_lora_sample_fold"):
+                del module._inference_lora_sample_fold
+        self._wrappers = []
 
     # ---- merge mode ----
     @torch.no_grad()

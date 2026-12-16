@@ -137,3 +137,86 @@ def fused_rope(x, cos, sin):
             "H3_ROPE_FUSE=0 restores the torch path)"
         )
     return out
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _norm_rope_kernel(
+        x_ptr,
+        w_ptr,
+        c_ptr,
+        s_ptr,
+        out_ptr,
+        stride_b,
+        stride_s,
+        stride_h,
+        S,
+        n_rows,
+        eps,
+        H: tl.constexpr,
+        ROT: tl.constexpr,
+        HALF: tl.constexpr,
+        D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        h = row % H
+        bs = row // H
+        b = bs // S
+        s = bs - b * S
+        base = b * stride_b + s * stride_s + h * stride_h
+        j = tl.arange(0, D)
+        x = tl.load(x_ptr + base + j).to(tl.float32)
+        ss = tl.sum(x * x, axis=0)
+        inv = tl.rsqrt(ss / D + eps)
+        w = tl.load(w_ptr + j).to(tl.float32)
+        y = x * inv * w
+        in_rot = j < ROT
+        partner = tl.where(j < HALF, j + HALF, j - HALF)
+        xp = tl.load(x_ptr + base + partner, mask=in_rot, other=0.0).to(tl.float32)
+        wp = tl.load(w_ptr + partner, mask=in_rot, other=0.0).to(tl.float32)
+        yp = xp * inv * wp
+        c = tl.load(c_ptr + bs * ROT + j, mask=in_rot, other=1.0).to(tl.float32)
+        sn = tl.load(s_ptr + bs * ROT + j, mask=in_rot, other=0.0).to(tl.float32)
+        sgn = tl.where(j < HALF, -1.0, 1.0)
+        out = tl.where(in_rot, y * c + sgn * yp * sn, y)
+        tl.store(out_ptr + row * D + j, out.to(out_ptr.dtype.element_ty))
+
+
+def fused_norm_rope(x, norm_weight, eps, cos, sin):
+    if (
+        not _HAS_TRITON
+        or not x.is_cuda
+        or x.dim() != 4
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        raise RuntimeError(
+            "h3 sampling fused QK norm+RoPE requires CUDA bf16/fp16 activation"
+        )
+    cos = cos.contiguous()
+    sin = sin.contiguous()
+    rot = cos.shape[-1]
+    if rot % 2 or rot > x.shape[-1] or cos.shape[:2] != x.shape[:2]:
+        raise RuntimeError("h3 sampling fused QK norm+RoPE: invalid rotary shape")
+    b, s, h, d = x.shape
+    out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    w = norm_weight.to(torch.float32).contiguous()
+    _norm_rope_kernel[(b * s * h,)](
+        x,
+        w,
+        cos,
+        sin,
+        out,
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        s,
+        b * s * h,
+        float(eps),
+        H=h,
+        ROT=rot,
+        HALF=rot // 2,
+        D=d,
+        num_warps=4,
+    )
+    return out
