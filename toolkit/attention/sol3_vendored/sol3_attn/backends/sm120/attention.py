@@ -22,6 +22,7 @@ from .routing import DEFAULT_COVARIANCE, make_route
 
 
 _PROFILE = PROFILES["fast"]
+_FP8_JOINT_LAUNCH = (128, 4)
 _WORKSPACE = Workspace("fast", __package__ + ".")
 _REPORTED = set()
 
@@ -67,7 +68,12 @@ def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None,
     with _WORKSPACE.call(q, counters) as state:
         route = make_route(q, k, v, cfg, prefix_tokens)
         covariance = sol3_kv_covariance.global_covariance(k, v, prefix_tokens) if gamma else None
-        bk, warps = _PROFILE.joint_launch if state.optimized else (128, 8)
+        if fp8:
+            bk, warps = _FP8_JOINT_LAUNCH
+        elif state.optimized:
+            bk, warps = _PROFILE.joint_launch
+        else:
+            bk, warps = 128, 8
         out = compact.attention(
             q, k, v, route, prefix_tokens=prefix_tokens, dense=dense,
             bk=bk, warps=warps, fp8=fp8, covariance=covariance,
