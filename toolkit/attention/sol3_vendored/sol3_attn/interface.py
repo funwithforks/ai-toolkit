@@ -72,7 +72,7 @@ def _forward(q, k, v, *, model=None, counters=None, **options):
         return forward(q, k, v, counters=counters, **options)
 
 
-def sol3_attn(q, k, v, *, prefix_tokens=0, dense=None, gamma=None):
+def sol3_attn(q, k, v, *, prefix_tokens=0, dense=None, gamma=None, precision="bf16"):
     """Compute forward-only, bidirectional attention on SM80 or SM120.
 
     Inputs are contiguous CUDA BF16 tensors of shape [1, T, H, 128].
@@ -82,8 +82,13 @@ def sol3_attn(q, k, v, *, prefix_tokens=0, dense=None, gamma=None):
     the heads. Return a tensor with the query's shape, dtype and device.
     gamma selects the covariance correction coefficient (the backend's
     cov_gamma config); None keeps the backend default.
+    precision selects the exact-pass compute precision ("bf16" or "fp8").
     """
-    config = None if gamma is None else {"cov_gamma": float(gamma)}
+    if precision not in ("bf16", "fp8"):
+        raise ValueError("precision must be 'bf16' or 'fp8'")
+    config = {"fp8": precision == "fp8"}
+    if gamma is not None:
+        config["cov_gamma"] = float(gamma)
     output, _route = _forward(q, k, v, prefix_tokens=prefix_tokens, dense=dense,
                               config=config)
     return output

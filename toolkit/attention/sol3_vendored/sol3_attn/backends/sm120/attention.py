@@ -60,6 +60,7 @@ def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None,
         raise ValueError("A protected prefix requires the native dense-query callback")
     cfg = dict(config or {})
     gamma = float(cfg.pop("cov_gamma", DEFAULT_COVARIANCE))
+    fp8 = bool(cfg.pop("fp8", False))
     if gamma not in (0.0, 0.25, 0.5, 1.0, 1.5):
         raise ValueError("Unsupported covariance coefficient")
 
@@ -69,8 +70,8 @@ def forward(q, k, v, *, counters=None, config=None, prefix_tokens=0, dense=None,
         bk, warps = _PROFILE.joint_launch if state.optimized else (128, 8)
         out = compact.attention(
             q, k, v, route, prefix_tokens=prefix_tokens, dense=dense,
-            bk=bk, warps=warps, covariance=covariance, cov_gamma=gamma,
-            lse=lse, head_chunk=min(14, q.shape[2]),
+            bk=bk, warps=warps, fp8=fp8, covariance=covariance,
+            cov_gamma=gamma, lse=lse, head_chunk=min(14, q.shape[2]),
         )
         _report_footprint(q, route, covariance, gamma)
         count_launch("joint_walk")

@@ -139,6 +139,7 @@ def set_frost_sdpa(flag: bool) -> None:
 
 
 _SOL3_ATTN = False
+_SOL3_SAMPLE_PRECISION = "fp8"
 
 # Shipped covariance-correction coefficient for the H3 sol3 branch. The
 # package default (1.0) is measured harmful on H3 live layers; 0.0 keeps
@@ -147,9 +148,12 @@ _SOL3_ATTN = False
 _SOL3_GAMMA = 0.0
 
 
-def set_sol3_attn(flag: bool) -> None:
-    global _SOL3_ATTN
+def set_sol3_attn(flag: bool, sample_precision: str = "fp8") -> None:
+    global _SOL3_ATTN, _SOL3_SAMPLE_PRECISION
+    if sample_precision not in ("bf16", "fp8"):
+        raise ValueError("sol3_sample_precision must be 'bf16' or 'fp8'")
     _SOL3_ATTN = bool(flag)
+    _SOL3_SAMPLE_PRECISION = sample_precision
 
 
 def apply_rotary_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
@@ -317,7 +321,7 @@ class MiniMaxH3Attention(nn.Module):
                     from toolkit.attention.sol3_vendored.sol3_attn import \
                         sol3_attn as _sol3_fn
                     out = _sol3_fn(qs, ks, vs, prefix_tokens=sol3_prefix,
-                                   gamma=gamma)
+                                   gamma=gamma, precision=_SOL3_SAMPLE_PRECISION)
             except ImportError as e:
                 from toolkit.util.kernel_report import report_missing
 

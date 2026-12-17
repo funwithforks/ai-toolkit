@@ -241,32 +241,38 @@ def attention(q,k,v,route,*,prefix_tokens=0,dense=None,bk=64,head_major=False,wa
     b,t,h,d=q.shape;n=triton.cdiv(t,64)
     out=torch.empty_like(q)
     original_k,original_v=k,v
-    ks=vs=q
-    if fp8:
-        k,v,ks,vs=quantized_kv(k,v);head_major=True
-    elif head_major:
-        k=k.permute(0,2,1,3).contiguous();v=v.permute(0,2,1,3).contiguous()
     if prefix_tokens and dense is None:
         raise RuntimeError('Selected common dense backend required')
-    if head_chunk and head_chunk < h and not fp8 and not head_major:
+    if head_chunk and head_chunk < h and (fp8 or not head_major):
         for start in range(0, h, head_chunk):
             end = min(h, start + head_chunk)
             ch = end - start
             part = {key: route[key][start:end] for key in ('kc','vm','flags','bits')}
             ids, count = prepare_ids(q[:, :, :ch], part, compact=True)
+            if fp8:
+                kk,vv,kss,vss = quantized_kv(k,v,start,end)
+                hm = True
+            else:
+                kk,vv,kss,vss = k,v,q,q
+                hm = False
             cov = covariance[start:end] if covariance is not None else q
             packed_attention_walk[(n, b * ch)](
-                q,k,v,part['kc'],part['vm'],part['flags'],part['bits'],
-                out,q,q,cov,out if lse is None else lse,q,
+                q,kk,vv,part['kc'],part['vm'],part['flags'],part['bits'],
+                out,kss,vss,cov,out if lse is None else lse,q,
                 ids,count,ids.stride(1),start,
-                t,n,h,d,prefix_tokens,d**-.5*math.log2(math.e),bk,False,False,
+                t,n,h,d,prefix_tokens,d**-.5*math.log2(math.e),bk,hm,fp8,
                 GAMMA=float(cov_gamma),
-                QST=q.stride(1),KST=k.stride(1),VST=v.stride(1),OST=out.stride(1),
+                QST=q.stride(1),KST=kk.stride(1),VST=vv.stride(1),OST=out.stride(1),
                 WRITE_LSE=lse is not None,
                 num_warps=warps,num_stages=stages)
         if prefix_tokens:
             out[:,:prefix_tokens]=dense(q[:,:prefix_tokens],original_k,original_v)
         return out
+    ks=vs=q
+    if fp8:
+        k,v,ks,vs=quantized_kv(k,v);head_major=True
+    elif head_major:
+        k=k.permute(0,2,1,3).contiguous();v=v.permute(0,2,1,3).contiguous()
     ids, count = prepare_ids(q, route, compact=True)
     packed_attention_walk[(n,b*h)](q,k,v,route['kc'],route['vm'],route['flags'],route['bits'],out,ks,vs,covariance if covariance is not None else q,out if lse is None else lse,q,
                               ids,count,ids.stride(1),0,
@@ -279,10 +285,11 @@ def attention(q,k,v,route,*,prefix_tokens=0,dense=None,bk=64,head_major=False,wa
     return out
 
 @triton.jit
-def channel_partial(K,V,PK,PV,T:tl.constexpr,H:tl.constexpr,D:tl.constexpr,NT:tl.constexpr,BT:tl.constexpr=256):
+def channel_partial(K,V,PK,PV,T:tl.constexpr,H:tl.constexpr,D:tl.constexpr,NT:tl.constexpr,HSTART,HC:tl.constexpr,BT:tl.constexpr=256):
     tile,bh=tl.program_id(0),tl.program_id(1)
     ts=tile*BT+tl.arange(0,BT);ds=tl.arange(0,D)
-    ix=((bh//H*T+ts[:,None]).to(tl.int64)*H+bh%H)*D+ds[None,:]
+    b=bh//HC;hl=HSTART+bh%HC
+    ix=((b*T+ts[:,None]).to(tl.int64)*H+hl)*D+ds[None,:]
     k=tl.load(K+ix,(ts<T)[:,None],0).to(tl.float32)
     v=tl.load(V+ix,(ts<T)[:,None],0).to(tl.float32)
     tl.store(PK+(bh*NT+tile)*D+ds,tl.max(tl.abs(k),0))
@@ -297,22 +304,25 @@ def channel_scale(PK,PV,KS,VS,NT:tl.constexpr,ND:tl.constexpr,D:tl.constexpr,BD:
     tl.store(KS+bh*D+ds,tl.maximum(tl.max(k,0)/448.,1.e-12),ds<D)
     tl.store(VS+bh*D+ds,tl.maximum(tl.max(v,0)/448.,1.e-12),ds<D)
 @triton.jit
-def quantize_channels(K,V,KS,VS,K8,V8,T:tl.constexpr,H:tl.constexpr,D:tl.constexpr,BT:tl.constexpr=128):
+def quantize_channels(K,V,KS,VS,K8,V8,T:tl.constexpr,H:tl.constexpr,D:tl.constexpr,HSTART,HC:tl.constexpr,BT:tl.constexpr=128):
     tile,bh=tl.program_id(0),tl.program_id(1)
     ts=tile*BT+tl.arange(0,BT);ds=tl.arange(0,D)
-    ix=((bh//H*T+ts[:,None]).to(tl.int64)*H+bh%H)*D+ds[None,:]
+    b=bh//HC;hl=HSTART+bh%HC
+    ix=((b*T+ts[:,None]).to(tl.int64)*H+hl)*D+ds[None,:]
     k=tl.load(K+ix,(ts<T)[:,None],0).to(tl.float32);v=tl.load(V+ix,(ts<T)[:,None],0).to(tl.float32)
     ks=tl.load(KS+bh*D+ds);vs=tl.load(VS+bh*D+ds)
     dst=(bh*T+ts[:,None]).to(tl.int64)*D+ds[None,:]
     tl.store(K8+dst,(k/ks[None,:]).to(tl.float8e4nv),(ts<T)[:,None])
     tl.store(V8+dst,(v/vs[None,:]).to(tl.float8e4nv),(ts<T)[:,None])
 
-def quantized_kv(k,v):
-    b,t,h,d=k.shape;nt=triton.cdiv(t,256)
-    pk=torch.empty((b*h,nt,d),device=k.device,dtype=torch.float32);pv=torch.empty_like(pk)
-    ks=torch.empty((b*h,d),device=k.device,dtype=torch.float32);vs=torch.empty_like(pk)
-    k8=torch.empty((b*h,t,d),device=k.device,dtype=torch.float8_e4m3fn);v8=torch.empty_like(k8)
-    channel_partial[(nt,b*h)](k,v,pk,pv,t,h,d,nt,num_warps=8)
-    channel_scale[(b*h,triton.cdiv(d,32))](pk,pv,ks,vs,nt,triton.next_power_of_2(nt),d,num_warps=4)
-    quantize_channels[(triton.cdiv(t,128),b*h)](k,v,ks,vs,k8,v8,t,h,d,num_warps=4)
+def quantized_kv(k,v,start=0,end=None):
+    b,t,h,d=k.shape
+    if end is None:end=h
+    ch=end-start;nt=triton.cdiv(t,256)
+    pk=torch.empty((b*ch,nt,d),device=k.device,dtype=torch.float32);pv=torch.empty_like(pk)
+    ks=torch.empty((b*ch,d),device=k.device,dtype=torch.float32);vs=torch.empty_like(ks)
+    k8=torch.empty((b*ch,t,d),device=k.device,dtype=torch.float8_e4m3fn);v8=torch.empty_like(k8)
+    channel_partial[(nt,b*ch)](k,v,pk,pv,t,h,d,nt,start,ch,num_warps=8)
+    channel_scale[(b*ch,triton.cdiv(d,32))](pk,pv,ks,vs,nt,triton.next_power_of_2(nt),d,num_warps=4)
+    quantize_channels[(triton.cdiv(t,128),b*ch)](k,v,ks,vs,k8,v8,t,h,d,start,ch,num_warps=4)
     return k8,v8,ks,vs

@@ -925,13 +925,16 @@ class MinimaxH3Model(PhasedLoadMixin, BaseModel):
         if self.model_config.model_kwargs.get("sol3_attn", False):
             from .src.transformer import set_sol3_attn
 
-            set_sol3_attn(True)
+            sol3_precision = str(
+                self.model_config.model_kwargs.get("sol3_sample_precision", "fp8")
+            ).lower()
+            set_sol3_attn(True, sol3_precision)
             print(
                 "  - Sol3 sparse attention enabled via model_kwargs "
                 "sol3_attn (training steps run the walk autograd "
                 "Function; no-grad runs use the forward-only kernel "
-                "entry; covariance correction off per live measurement, "
-                "SOL3_COV_GAMMA to A/B)"
+                f"entry; sampling precision {sol3_precision}; covariance "
+                "correction off per live measurement, SOL3_COV_GAMMA to A/B)"
             )
         transformer = MiniMaxH3Transformer.load_model(
             dit_path,
