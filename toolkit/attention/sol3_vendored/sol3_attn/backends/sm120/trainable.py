@@ -41,7 +41,7 @@ class Sol3WalkFn(torch.autograd.Function):
         # ids and count are shape-keyed shared buffers written by
         # launches ordered before this one on the same stream, so the
         # kernels below never see a stale row.
-        ids, count = compact.prepare_ids(q, route)
+        ids, count = compact.prepare_ids(q, route, compact=True)
         compact.packed_attention_walk[(n, b * h)](
             q, k, v, route['kc'], route['vm'], route['flags'], route['bits'],
             out, q, q, covariance if covariance is not None else q, lse, out_sm,

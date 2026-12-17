@@ -52,7 +52,7 @@ def _dq_flush(q, dO_t, lse, delta, K, V, ids, valid, dq, b, h, bh,
 
 @triton.jit
 def dq_walk(Q, dO, O_SM, K, V, KC, VM, F, BITS, LSE, DELTA, DQ, COV,
-            IDS, COUNT,
+            IDS, COUNT, IDST,
             T: tl.constexpr, N: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
             PREFIX: tl.constexpr, SCALE: tl.constexpr,
             BK: tl.constexpr = 64, BQ: tl.constexpr = 64,
@@ -108,7 +108,7 @@ def dq_walk(Q, dO, O_SM, K, V, KC, VM, F, BITS, LSE, DELTA, DQ, COV,
       total = tl.load(COUNT + bh * N + qi)
       for start in range(0, total, BK):
           pos = start + idx
-          ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * T + pos,
+          ids = tl.load(IDS + (bh * N + qi).to(tl.int64) * IDST + pos,
                         pos < total, 0)
           dq = _dq_flush(q, dO_t, lse, delta, K, V, ids, pos < total, dq,
                          b, h, bh, T, D, SCALE, KST, VST, vmask)
@@ -374,11 +374,11 @@ def backward(dO, q, k, v, out, route, lse, covariance, *, gamma, prefix,
     # the ids index is rebuilt from the saved flags/bits (deterministic;
     # the two compaction launches cost well under a millisecond), so the
     # dq exact pass iterates rows instead of walking key-block bitmaps.
-    ids, count = compact.prepare_ids(q, route)
+    ids, count = compact.prepare_ids(q, route, compact=True)
     dq_walk[(n, b * h)](q, dO, out, k, v, route['kc'], route['vm'],
                         route['flags'], route['bits'], lse, delta, dq,
                         covariance if covariance is not None else q,
-                        ids, count,
+                        ids, count, ids.stride(1),
                         t, n, h, d, prefix, s, BK=bk, GAMMA=float(gamma),
                         QST=q.stride(1), KST=k.stride(1), VST=v.stride(1),
                         DST=q.stride(1),

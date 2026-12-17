@@ -189,26 +189,27 @@ def prepare_ids(q, route, *, compact=False):
     from ._providers.sol3_compact import offsets_kernel, compact_popc
     b, t, h, d = q.shape
     n = triton.cdiv(t, 64)
+    ids_dtype = torch.uint16 if t <= 65535 else torch.int32
     if not compact:
-        key = (b * h, t, q.device.index, "full")
+        key = (b * h, t, q.device.index, "full", ids_dtype)
         bufs = _IDS_CACHE.get(key)
         if bufs is None:
             if len(_IDS_CACHE) > 3:
                 _IDS_CACHE.clear()
             bufs = (torch.empty((b * h, n, n), device=q.device, dtype=torch.int32),
                     torch.empty((b * h, n), device=q.device, dtype=torch.int32),
-                    torch.empty((b * h, n, t), device=q.device, dtype=torch.int32))
+                    torch.empty((b * h, n, t), device=q.device, dtype=ids_dtype))
             _IDS_CACHE[key] = bufs
         off, count, ids = bufs
         offsets_kernel[(n, b * h)](route['flags'], off, count, t, n,
                                    triton.next_power_of_2(n), num_warps=4)
         compact_popc[(n, b * h, triton.cdiv(n, 16))](route['flags'], route['bits'],
                                                      off, ids, t, n, 16,
-                                                     ids.stride(1), False,
+                                                     ids.stride(1),
+                                                     ids_dtype == torch.uint16,
                                                      num_warps=4)
         return ids, count
 
-    ids_dtype = torch.uint16 if t <= 65535 else torch.int32
     key = (b * h, t, q.device.index, "compact", ids_dtype)
     bufs = _IDS_CACHE.get(key)
     if bufs is None:
