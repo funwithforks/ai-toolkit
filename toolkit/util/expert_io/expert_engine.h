@@ -70,10 +70,14 @@ typedef struct {
 
 /* backend: EI_BACKEND_AUTO probes uring then falls to the preadv pool
  * (the choice + reason prints once at ei_open); the forced values are
- * test entry points so a harness can exercise each backend explicitly. */
+ * test entry points so a harness can exercise each backend explicitly.
+ * EI_BACKEND_CUFILE requires cuFile/GDS O_DIRECT support, GPU target only,
+ * no attached pools, and 4 KiB aligned key/row/entry geometry; it refuses
+ * loudly instead of falling back. */
 #define EI_BACKEND_AUTO 0
 #define EI_BACKEND_URING 1
 #define EI_BACKEND_POOL 2
+#define EI_BACKEND_CUFILE 3
 
 #define EI_OK 0
 #define EI_ERR_INVALID (-2) /* bad argument: unknown key, row out of range */

@@ -21,7 +21,7 @@ build; the loaded module's abi_version() is verified against it.
 import threading
 from pathlib import Path
 
-ABI_VERSION = "ei-abi-18"
+ABI_VERSION = "ei-abi-19"
 
 _SRC_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = Path(__file__).resolve().parents[3]

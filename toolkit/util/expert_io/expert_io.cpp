@@ -22,6 +22,20 @@
 
 #include <cuda_runtime.h>
 
+#if defined(__has_include)
+#if __has_include(<cufile.h>)
+#include <cufile.h>
+#define EI_HAVE_CUFILE 1
+#else
+#define EI_HAVE_CUFILE 0
+#endif
+#else
+#define EI_HAVE_CUFILE 0
+#endif
+
+#include <dlfcn.h>
+#include <fcntl.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -193,6 +207,7 @@ struct Slab {
     void *host = nullptr;
     void *dev = nullptr;  /* device mirror; GPU slabs only */
     bool pinned = false;
+    bool cufile_reg = false;
 };
 
 struct EiSource;
@@ -259,6 +274,8 @@ struct AsyncBatch {
 struct Chunk {
     Slab *slab = nullptr;
     std::vector<EiEntry> entries;
+    std::vector<long long> file_off;
+    bool cufile_direct = false;
     std::vector<uint64_t> entry_addrs; /* per-entry absolute device addr when destination-addressed */
     std::vector<void *> cpu_src;       /* per-entry pinned source for kChunkCpuDirect */
     std::vector<void *> admit_dst;     /* per-entry CPU-arena slot for tier-2 admission */
@@ -358,6 +375,19 @@ struct EiSource {
     size_t req_cap = 0;
     uint64_t req_seq = 0;
     cudaEvent_t prep_ev = nullptr;
+#if EI_HAVE_CUFILE
+    void *cf_lib = nullptr;
+    CUfileHandle_t cf_fh = nullptr;
+    int cf_fd = -1;
+    CUfileError_t (*cf_driver_open)(void) = nullptr;
+    CUfileError_t (*cf_driver_close)(void) = nullptr;
+    CUfileError_t (*cf_handle_register)(CUfileHandle_t *,
+                                        CUfileDescr_t *) = nullptr;
+    void (*cf_handle_deregister)(CUfileHandle_t) = nullptr;
+    CUfileError_t (*cf_buf_register)(const void *, size_t, int) = nullptr;
+    CUfileError_t (*cf_buf_deregister)(const void *) = nullptr;
+    ssize_t (*cf_read)(CUfileHandle_t, void *, size_t, off_t, off_t) = nullptr;
+#endif
     int debug_max_active = 0;  /* debug probe cap per CSR fault; 0 = off */
     EiStats stats{};
 
@@ -405,6 +435,176 @@ struct EiSource {
     int copy_device = -1;
     uint64_t next_batch = 1;
 };
+
+#if EI_HAVE_CUFILE
+static std::mutex g_cf_mu;
+static int g_cf_refs = 0;
+
+static bool cufile_load_api(EiSource *s, char *eb, size_t ebn) {
+    s->cf_lib = dlopen("libcufile.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!s->cf_lib) {
+        const char *de = dlerror();
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: libcufile.so.0: %s",
+                     de ? de : "dlopen failed");
+        return false;
+    }
+#define CF_LOAD(field, sym)                                                  \
+    s->field = reinterpret_cast<decltype(s->field)>(dlsym(s->cf_lib, sym));  \
+    if (!s->field) {                                                         \
+        if (eb && ebn) snprintf(eb, ebn, "expert_io: cuFile symbol %s missing", sym); \
+        dlclose(s->cf_lib);                                                  \
+        s->cf_lib = nullptr;                                                 \
+        return false;                                                        \
+    }
+    CF_LOAD(cf_driver_open, "cuFileDriverOpen");
+    CF_LOAD(cf_driver_close, "cuFileDriverClose_v2");
+    CF_LOAD(cf_handle_register, "cuFileHandleRegister");
+    CF_LOAD(cf_handle_deregister, "cuFileHandleDeregister");
+    CF_LOAD(cf_buf_register, "cuFileBufRegister");
+    CF_LOAD(cf_buf_deregister, "cuFileBufDeregister");
+    CF_LOAD(cf_read, "cuFileRead");
+#undef CF_LOAD
+    return true;
+}
+
+static void cufile_close_source(EiSource *s) {
+    if (!s) return;
+    if (s->cf_fh && s->cf_handle_deregister) {
+        s->cf_handle_deregister(s->cf_fh);
+        s->cf_fh = nullptr;
+    }
+    if (s->cf_fd >= 0 && s->cf_lib) {
+        close(s->cf_fd);
+        s->cf_fd = -1;
+    }
+    bool close_driver = false;
+    if (s->cf_lib) {
+        CUfileError_t (*driver_close)(void) = s->cf_driver_close;
+        {
+            std::lock_guard<std::mutex> lk(g_cf_mu);
+            if (g_cf_refs > 0) g_cf_refs--;
+            close_driver = (g_cf_refs == 0);
+        }
+        if (close_driver && driver_close) driver_close();
+        dlclose(s->cf_lib);
+        s->cf_lib = nullptr;
+    }
+    s->cf_driver_open = nullptr;
+    s->cf_driver_close = nullptr;
+    s->cf_handle_register = nullptr;
+    s->cf_handle_deregister = nullptr;
+    s->cf_buf_register = nullptr;
+    s->cf_buf_deregister = nullptr;
+    s->cf_read = nullptr;
+}
+
+static bool cufile_open_source(EiSource *s, int fd, char *eb, size_t ebn) {
+    if (!cufile_load_api(s, eb, ebn)) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_cf_mu);
+        CUfileError_t ce = s->cf_driver_open();
+        if (ce.err != CU_FILE_SUCCESS &&
+            ce.err != CU_FILE_DRIVER_ALREADY_OPEN) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: cuFileDriverOpen: %s",
+                         cufileop_status_error(ce.err));
+            dlclose(s->cf_lib);
+            s->cf_lib = nullptr;
+            return false;
+        }
+        g_cf_refs++;
+    }
+    char link_path[64];
+    char path[4096];
+    snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link_path, path, sizeof(path) - 1);
+    if (n <= 0 || n >= (ssize_t)sizeof(path) - 1) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: cuFile fd path: %s", strerror(errno));
+        cufile_close_source(s);
+        return false;
+    }
+    path[n] = '\0';
+    s->cf_fd = open(path, O_RDONLY | O_DIRECT);
+    if (s->cf_fd < 0) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: cuFile O_DIRECT open %s: %s", path,
+                     strerror(errno));
+        cufile_close_source(s);
+        return false;
+    }
+    CUfileDescr_t descr{};
+    descr.type = CU_FILE_HANDLE_TYPE_OPAQUE_FD;
+    descr.handle.fd = s->cf_fd;
+    CUfileError_t ce = s->cf_handle_register(&s->cf_fh, &descr);
+    if (ce.err != CU_FILE_SUCCESS) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: cuFileHandleRegister: %s",
+                     cufileop_status_error(ce.err));
+        cufile_close_source(s);
+        return false;
+    }
+    return true;
+}
+
+static bool cufile_register_buffer(EiSource *s, void *dev, size_t bytes,
+                                   char *eb, size_t ebn) {
+    if (!s->cf_buf_register) return false;
+    CUfileError_t ce = s->cf_buf_register(dev, bytes, 0);
+    if (ce.err != CU_FILE_SUCCESS) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: cuFileBufRegister %zu B: %s", bytes,
+                     cufileop_status_error(ce.err));
+        return false;
+    }
+    return true;
+}
+
+static void cufile_deregister_buffer(EiSource *s, void *dev) {
+    if (s->cf_buf_deregister && dev) (void)s->cf_buf_deregister(dev);
+}
+
+static bool cufile_read_chunk(EiSource *s, Chunk *c, std::string &err) {
+    for (size_t k = 0; k < c->entries.size(); k++) {
+        const EiEntry &e = c->entries[k];
+        const long long off = c->file_off[k];
+        ssize_t got = s->cf_read(s->cf_fh, c->slab->dev, (size_t)e.length,
+                                 (off_t)off, (off_t)e.offset_in_slab);
+        if (got != (ssize_t)e.length) {
+            if (got < 0 && -got >= CUFILEOP_BASE_ERR)
+                err = "expert_io: " + s->label + ": cuFileRead offset " +
+                      std::to_string(off) + " len " + std::to_string(e.length) +
+                      ": " +
+                      std::string(cufileop_status_error((CUfileOpError)(-got)));
+            else if (got < 0)
+                err = "expert_io: " + s->label + ": cuFileRead offset " +
+                      std::to_string(off) + " len " + std::to_string(e.length) +
+                      ": " + strerror(errno);
+            else
+                err = "expert_io: " + s->label + ": cuFileRead short at offset " +
+                      std::to_string(off) + ": " + std::to_string(got) + "/" +
+                      std::to_string(e.length);
+            return false;
+        }
+    }
+    return true;
+}
+#else
+static void cufile_close_source(EiSource *) {}
+static bool cufile_open_source(EiSource *, int, char *eb, size_t ebn) {
+    if (eb && ebn)
+        snprintf(eb, ebn, "expert_io: cuFile backend unavailable (no cufile.h)");
+    return false;
+}
+static bool cufile_register_buffer(EiSource *, void *, size_t, char *, size_t) {
+    return false;
+}
+static void cufile_deregister_buffer(EiSource *, void *) {}
+static bool cufile_read_chunk(EiSource *, Chunk *, std::string &) {
+    return false;
+}
+#endif
 
 static std::string ename(EiSource *s, uint32_t key_id) {
     auto it = s->key_index.find(key_id);
@@ -519,7 +719,27 @@ static Slab *slab_take(EiSource *s, bool is_gpu) {
     }
     Slab *sl = new Slab();
     size_t sz = (size_t)s->slab_bytes;
-    if (is_gpu) {
+    if (is_gpu && s->backend == EI_BACKEND_CUFILE) {
+        if (cudaMalloc(&sl->dev, sz) != cudaSuccess) {
+            delete sl;
+            return nullptr;
+        }
+        if (((uintptr_t)sl->dev & 4095) || (sz & 4095)) {
+            fprintf(stderr, "expert_io: %s: cuFile slab alignment: dev=%p "
+                    "size=%zu\n", s->label.c_str(), sl->dev, sz);
+            cudaFree(sl->dev);
+            delete sl;
+            return nullptr;
+        }
+        char eb[256];
+        if (!cufile_register_buffer(s, sl->dev, sz, eb, sizeof(eb))) {
+            fprintf(stderr, "expert_io: %s: %s\n", s->label.c_str(), eb);
+            cudaFree(sl->dev);
+            delete sl;
+            return nullptr;
+        }
+        sl->cufile_reg = true;
+    } else if (is_gpu) {
         if (cudaHostAlloc(&sl->host, sz, cudaHostAllocDefault) != cudaSuccess) {
             delete sl;
             return nullptr;
@@ -595,7 +815,9 @@ static bool chunk_dma(EiSource *s, Chunk *c, cudaStream_t stream, char *eb,
         c->ev_done = true;
         return true;
     }
-    if (c->mode == kChunkCpuDirect) {
+    if (c->cufile_direct) {
+        /* cuFile populated the device slab directly. */
+    } else if (c->mode == kChunkCpuDirect) {
         for (size_t k = 0; k < c->entries.size(); k++) {
             const EiEntry &e = c->entries[k];
             cudaError_t ce = cudaMemcpyAsync(
@@ -684,6 +906,13 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                    AsyncBatch *async_sink = nullptr) {
     *n_out = 0;
     if (n_keys <= 0 || n_rows == 0) return EI_OK;
+    if (s->backend == EI_BACKEND_CUFILE && !is_gpu) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: cufile backend requires a GPU target",
+                     s->label.c_str());
+        return EI_ERR_INVALID;
+    }
     EiPhaseTimer dbg_total(s->stats.fault_total);
     double dbg_t = ei_now_s();
     for (int i = 0; i < n_keys; i++) {
@@ -784,6 +1013,13 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
      * preassigned pool slot; tier-2 admissions read through the slab and
      * copy into the pinned arena; transient rows use the slab as before. ---- */
     EiPool *pool = is_gpu ? pool_for(s, key_ids, n_keys) : nullptr;
+    if (s->backend == EI_BACKEND_CUFILE && pool) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: cufile backend cannot use attached pools",
+                     s->label.c_str());
+        return EI_ERR_INVALID;
+    }
     struct PlanEntry {
         uint32_t key_id;
         uint64_t row;
@@ -1031,6 +1267,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         c->n_stages = cp.n_stages;
         c->ev_done = !is_gpu;
         c->entries = std::move(cp.entries);
+        c->file_off = std::move(cp.file_off);
         c->cpu_src = std::move(cp.cpu_src);
         c->entry_addrs = std::move(cp.entry_addrs);
         c->admit_dst = std::move(cp.admit_dst);
@@ -1038,8 +1275,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         size_t base = jobs.size();
         c->job0 = base;
         if (c->mode != kChunkCpuDirect) {
-            std::vector<long long> file_offs = std::move(cp.file_off);
-            if (file_offs.size() != c->entries.size()) {
+            if (c->file_off.size() != c->entries.size()) {
                 if (eb && ebn)
                     snprintf(eb, ebn,
                              "expert_io: %s: file offset plan mismatch",
@@ -1047,25 +1283,53 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 rc = EI_ERR_INVALID;
                 break;
             }
-            for (size_t k = 0; k < c->entries.size(); k++) {
-                auto &e = c->entries[k];
-                void *dst = (char *)sl->host + e.offset_in_slab;
-                const long long off = file_offs[k];
-                dbg_fd_bytes += e.length;
-                if (jobs.size() > base) {
-                    JobCtx &prev = jobs.back();
-                    if (prev.chunk == c &&
-                        (char *)prev.dst + prev.len == (char *)dst &&
-                        prev.off + (long long)prev.len == off) {
-                        prev.len += e.length;
-                        continue;
+            if (s->backend == EI_BACKEND_CUFILE && is_gpu) {
+                for (size_t k = 0; k < c->entries.size(); k++) {
+                    auto &e = c->entries[k];
+                    const long long off = c->file_off[k];
+                    if ((off & 4095) || (e.length & 4095) ||
+                        (e.offset_in_slab & 4095) ||
+                        ((uintptr_t)sl->dev & 4095)) {
+                        if (eb && ebn)
+                            snprintf(eb, ebn,
+                                     "expert_io: %s: cufile unaligned read "
+                                     "row %llu file_off=%lld len=%llu "
+                                     "slab_off=%llu",
+                                     s->label.c_str(),
+                                     (unsigned long long)e.row, off,
+                                     (unsigned long long)e.length,
+                                     (unsigned long long)e.offset_in_slab);
+                        rc = EI_ERR_INVALID;
+                        break;
                     }
+                    dbg_fd_bytes += e.length;
                 }
-                jobs.push_back(JobCtx{c, dst, e.length, off, nullptr});
+                if (rc != EI_OK) break;
+                c->cufile_direct = true;
+                c->njobs = 0;
+                c->pending.store(0);
+                c->reads_done = true;
+            } else {
+                for (size_t k = 0; k < c->entries.size(); k++) {
+                    auto &e = c->entries[k];
+                    void *dst = (char *)sl->host + e.offset_in_slab;
+                    const long long off = c->file_off[k];
+                    dbg_fd_bytes += e.length;
+                    if (jobs.size() > base) {
+                        JobCtx &prev = jobs.back();
+                        if (prev.chunk == c &&
+                            (char *)prev.dst + prev.len == (char *)dst &&
+                            prev.off + (long long)prev.len == off) {
+                            prev.len += e.length;
+                            continue;
+                        }
+                    }
+                    jobs.push_back(JobCtx{c, dst, e.length, off, nullptr});
+                }
+                c->njobs = jobs.size() - base;
+                c->pending.store((int)(jobs.size() - base));
+                c->reads_done = c->pending.load() == 0;
             }
-            c->njobs = jobs.size() - base;
-            c->pending.store((int)(jobs.size() - base));
-            c->reads_done = c->pending.load() == 0;
         } else {
             c->njobs = 0;
             c->pending.store(0);
@@ -1443,6 +1707,18 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             if (first_err.empty()) first_err = c->err;
             continue;  /* keep reaping the rest below */
         }
+        if (c->cufile_direct) {
+            std::string cf_err;
+            if (!cufile_read_chunk(s, c, cf_err)) {
+                c->failed = true;
+                c->err_code = EI_ERR_IO;
+                c->err = cf_err;
+                abort = true;
+                rc = c->err_code;
+                if (first_err.empty()) first_err = c->err;
+                continue;
+            }
+        }
         if (!chunk_dma(s, c, stream, eb, ebn)) {
             abort = true;
             rc = EI_ERR_CUDA;
@@ -1599,7 +1875,16 @@ EiSource *ei_open(int fd, const char *file_label, const EiKeySpec *keys,
     if (s->slab_bytes < max_row) s->slab_bytes = max_row;
 
     std::string reason;
-    if (backend != EI_BACKEND_POOL) {
+    if (backend == EI_BACKEND_CUFILE) {
+        char ceb[512];
+        if (!cufile_open_source(s, fd, ceb, sizeof(ceb))) {
+            if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "%s", ceb);
+            delete s;
+            return nullptr;
+        }
+        s->backend = EI_BACKEND_CUFILE;
+        reason = "cuFile O_DIRECT handle registered";
+    } else if (backend != EI_BACKEND_POOL) {
         if (s->ring.setup(kUringEntries)) {
             if (s->ring.register_fd(fd)) {
                 s->backend = EI_BACKEND_URING;
@@ -1627,8 +1912,11 @@ EiSource *ei_open(int fd, const char *file_label, const EiKeySpec *keys,
         s->backend = EI_BACKEND_POOL;
         reason = "pool requested by caller";
     }
-    printf("[expert_io] %s: backend=%s (%s)\n", s->label.c_str(),
-           s->backend == EI_BACKEND_URING ? "uring" : "preadv-pool",
+    const char *bname = s->backend == EI_BACKEND_URING
+                            ? "uring"
+                            : (s->backend == EI_BACKEND_CUFILE ? "cufile"
+                                                               : "preadv-pool");
+    printf("[expert_io] %s: backend=%s (%s)\n", s->label.c_str(), bname,
            reason.c_str());
     fflush(stdout);
 
@@ -1831,8 +2119,9 @@ void ei_close(EiSource *s) {
         delete sl;
     }
     for (Slab *sl : s->gpu_free) {
+        if (sl->cufile_reg) cufile_deregister_buffer(s, sl->dev);
         cudaFree(sl->dev);
-        cudaFreeHost(sl->host);
+        if (sl->host) cudaFreeHost(sl->host);
         delete sl;
     }
     if (s->req_host) cudaFreeHost(s->req_host);
@@ -1841,6 +2130,7 @@ void ei_close(EiSource *s) {
         if (s->tab_slots[i].host) cudaFreeHost(s->tab_slots[i].host);
         if (s->tab_slots[i].ev) cudaEventDestroy(s->tab_slots[i].ev);
     }
+    cufile_close_source(s);
     s->ring.teardown();
     delete s;
 }
@@ -2673,7 +2963,9 @@ int ei_handle_info(EiSource *s, uint64_t handle, void **host_ptr,
 
 const char *ei_backend_name(EiSource *s) {
     if (!s) return "none";
-    return s->backend == EI_BACKEND_URING ? "uring" : "preadv-pool";
+    if (s->backend == EI_BACKEND_URING) return "uring";
+    if (s->backend == EI_BACKEND_CUFILE) return "cufile";
+    return "preadv-pool";
 }
 
 int ei_get_stats(EiSource *s, EiStats *out) {

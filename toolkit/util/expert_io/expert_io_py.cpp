@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-18"
+#define EI_ABI_VERSION "ei-abi-19"
 
 namespace {
 
@@ -93,7 +93,8 @@ class Engine {
            uint64_t slab_bytes, int ring_depth) {
         int b = backend == "uring"   ? EI_BACKEND_URING
                 : backend == "pool"  ? EI_BACKEND_POOL
-                                     : EI_BACKEND_AUTO;
+                : backend == "cufile" ? EI_BACKEND_CUFILE
+                                      : EI_BACKEND_AUTO;
         char eb[512];
         EiSource *raw = ei_open(fd, label.c_str(), nullptr, 0, b, slab_bytes,
                                 ring_depth, eb, sizeof(eb));
