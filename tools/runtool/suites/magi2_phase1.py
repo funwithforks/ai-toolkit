@@ -72,7 +72,7 @@ _MARKERS = {
     "expert_engine_path":
         r"expert tier path: (?P<path>engine \(expert_io\)|legacy get_rows loop)",
     "expert_io_backend":
-        r"\[expert_io\] .*: backend=(?P<backend>uring|preadv-pool)",
+        r"\[expert_io\] .*: backend=(?P<backend>uring|preadv-pool|cufile)",
     # expert-apply path selection (holder print): graded
     # like expert_engine_path; exactly one presence per model load
     "expert_apply_path":

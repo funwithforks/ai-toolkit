@@ -684,6 +684,9 @@ class Magi2ExpertSource:
         self._staged_tables.clear()
         self._held.clear()
         self.release_pools()
+        eng = getattr(self._ws, "_ei_engine", None)
+        if eng is not None:
+            eng.trim_slabs()
 
     # -- tier address table --------------------------------------------------
 

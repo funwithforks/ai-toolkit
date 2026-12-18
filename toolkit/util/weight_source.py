@@ -806,8 +806,11 @@ class WeightSource:
         return dev
 
     def close(self):
-        """Drop the cached pread handles and row fd. Handed-out tensors keep
-        their memory (the library owns the file, not the tensors)."""
+        """Drop the cached pread handles, engine, and row fd. Handed-out
+        tensors keep their memory (the library owns the file, not the
+        tensors)."""
+        self._ei_engine = None
+        self._engine_registered = None
         self._handles.clear()
         if getattr(self, "_row_fd_cached", None) is not None:
             os.close(self._row_fd_cached)

@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-20"
+#define EI_ABI_VERSION "ei-abi-21"
 
 namespace {
 
@@ -856,6 +856,12 @@ class Engine {
             throw std::runtime_error("expert_io: ei_reset_stats failed");
     }
 
+    void trim_slabs() {
+        char eb[512];
+        if (ei_trim_slabs(src(), eb, sizeof(eb)) != EI_OK)
+            throw std::runtime_error(eb);
+    }
+
   private:
     py::list deliver(uint64_t *handles, int nh, char *eb,
                      py::list *entries_out = nullptr) {
@@ -1034,5 +1040,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("max_active"))
         .def("stats", &Engine::stats)
         .def("reset_stats", &Engine::reset_stats)
+        .def("trim_slabs", &Engine::trim_slabs)
         .def("backend_name", &Engine::backend_name);
 }

@@ -306,6 +306,11 @@ const char *ei_backend_name(EiSource *src);
 int ei_get_stats(EiSource *src, EiStats *out);
 int ei_reset_stats(EiSource *src);
 
+/* Wait for pending deferred slab releases and free cached staging slabs
+ * (including cuFile buffer deregistration). Keys, layers, and residency
+ * registrations remain valid; later faults allocate fresh slabs. */
+int ei_trim_slabs(EiSource *src, char *errbuf, size_t errbuf_len);
+
 /* Residency: mark a row as held in a GPU or CPU pool so the fault path does
  * not re-read it from the fd. tier 1 = gpu pool, tier 2 = cpu pool. The row
  * must be within the key's registered range; the buffers are caller-owned
