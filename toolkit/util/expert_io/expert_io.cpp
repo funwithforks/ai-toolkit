@@ -556,7 +556,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                    cudaStream_t stream, uint64_t *out_handles,
                    int max_handles, int *n_out, char *eb, size_t ebn,
                    void *table_dev = nullptr, void *rowmap_dev = nullptr,
-                   int64_t n_experts = 0, int *n_active_out = nullptr) {
+                   int64_t n_experts = 0, int *n_active_out = nullptr,
+                   const uint64_t *field_off = nullptr,
+                   const uint64_t *field_len = nullptr, int n_fields = 0) {
     *n_out = 0;
     if (n_keys <= 0 || n_rows == 0) return EI_OK;
     for (int i = 0; i < n_keys; i++) {
@@ -1045,7 +1047,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
      * re-derivation exists on this path. Every (row, field) must be
      * placed -- a gap is EI_ERR_INVALID, never a silent hole. ---- */
     if (table_dev) {
-        if (!is_gpu || n_keys <= 0 || n_experts <= 0 || !rowmap_dev) {
+        if (!is_gpu || n_keys <= 0 || n_experts <= 0 || !rowmap_dev ||
+            (n_fields > 0 &&
+             (n_keys != 1 || !field_off || !field_len))) {
             snprintf(eb, ebn,
                      "expert_io: %s: csr tables need gpu target, keys, "
                      "rowmap_dev, n_experts > 0",
@@ -1053,6 +1057,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             cleanup_published();
             return EI_ERR_INVALID;
         }
+        const int out_fields = n_fields > 0 ? n_fields : n_keys;
         std::map<uint32_t, int> pos;
         for (int i = 0; i < n_keys; i++) pos[key_ids[i]] = i;
         std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> byrow;
@@ -1074,7 +1079,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             if ((int)v.size() != n_keys) v.assign(n_keys, {0, 0});
             v[pos[e.key_id]] = {res_addrs[i], e.length};
         }
-        size_t tbytes = (size_t)n_rows * n_keys * 2 * sizeof(int64_t);
+        size_t tbytes = (size_t)n_rows * out_fields * 2 * sizeof(int64_t);
         size_t need = tbytes + (size_t)n_experts * sizeof(int32_t);
         EiSource::TableSlot &slot = s->tab_slots[s->tab_next % kTableSlots];
         s->tab_next++;
@@ -1138,23 +1143,53 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 cleanup_published();
                 return EI_ERR_INVALID;
             }
-            for (int f = 0; f < n_keys; f++) {
-                auto &al = it->second[f];
-                const EiKeySpec &ksf = s->keys[s->key_index[key_ids[f]]];
-                if (!al.first || al.second != ksf.row_bytes) {
+            if (n_fields > 0) {
+                const auto &slot = it->second[0];
+                if (!slot.first || slot.second == 0) {
                     snprintf(eb, ebn,
-                             "expert_io: %s: csr tables row %llu field %d "
-                             "(key %s) unplaced or length %llu != row_bytes "
-                             "%llu",
-                             s->label.c_str(), (unsigned long long)r, f,
-                             ename(s, key_ids[f]).c_str(),
-                             (unsigned long long)al.second,
-                             (unsigned long long)ksf.row_bytes);
+                             "expert_io: %s: csr blob row %llu unplaced",
+                             s->label.c_str(), (unsigned long long)r);
                     cleanup_published();
                     return EI_ERR_INVALID;
                 }
-                tt[((size_t)i * n_keys + f) * 2] = (int64_t)al.first;
-                tt[((size_t)i * n_keys + f) * 2 + 1] = (int64_t)al.second;
+                for (int f = 0; f < n_fields; f++) {
+                    if (field_off[f] > slot.second ||
+                        slot.second - field_off[f] < field_len[f]) {
+                        snprintf(eb, ebn,
+                                 "expert_io: %s: csr blob row %llu field %d "
+                                 "exceeds slot (%llu + %llu > %llu)",
+                                 s->label.c_str(), (unsigned long long)r, f,
+                                 (unsigned long long)field_off[f],
+                                 (unsigned long long)field_len[f],
+                                 (unsigned long long)slot.second);
+                        cleanup_published();
+                        return EI_ERR_INVALID;
+                    }
+                    tt[((size_t)i * out_fields + f) * 2] =
+                        (int64_t)(slot.first + field_off[f]);
+                    tt[((size_t)i * out_fields + f) * 2 + 1] =
+                        (int64_t)field_len[f];
+                }
+            } else {
+                for (int f = 0; f < n_keys; f++) {
+                    auto &al = it->second[f];
+                    const EiKeySpec &ksf = s->keys[s->key_index[key_ids[f]]];
+                    if (!al.first || al.second != ksf.row_bytes) {
+                        snprintf(eb, ebn,
+                                 "expert_io: %s: csr tables row %llu field %d "
+                                 "(key %s) unplaced or length %llu != row_bytes "
+                                 "%llu",
+                                 s->label.c_str(), (unsigned long long)r, f,
+                                 ename(s, key_ids[f]).c_str(),
+                                 (unsigned long long)al.second,
+                                 (unsigned long long)ksf.row_bytes);
+                        cleanup_published();
+                        return EI_ERR_INVALID;
+                    }
+                    tt[((size_t)i * out_fields + f) * 2] = (int64_t)al.first;
+                    tt[((size_t)i * out_fields + f) * 2 + 1] =
+                        (int64_t)al.second;
+                }
             }
             rm[r] = i;
         }
@@ -1394,9 +1429,13 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
                           void *cuda_stream,
                           uint64_t *out_handles, int max_handles, int *n_out,
                           void *table_dev, void *rowmap_dev,
-                          int *n_active_out, char *eb, size_t ebn) {
+                          int *n_active_out, char *eb, size_t ebn,
+                          const uint64_t *field_off = nullptr,
+                          const uint64_t *field_len = nullptr,
+                          int n_fields = 0) {
     if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
-        !key_ids || !out_handles || !n_out)
+        !key_ids || !out_handles || !n_out ||
+        (n_fields > 0 && (n_keys != 1 || !field_off || !field_len)))
         return EI_ERR_INVALID;
     (void)gather_ids_dev;  /* accepted, not dereferenced */
     cudaStream_t stream = (cudaStream_t)cuda_stream;
@@ -1494,7 +1533,8 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     }
     return fault_expanded(s, key_ids, n_keys, rows.data(), (int)rows.size(),
                           true, stream, out_handles, max_handles, n_out, eb,
-                          ebn, table_dev, rowmap_dev, n_experts, n_active_out);
+                          ebn, table_dev, rowmap_dev, n_experts, n_active_out,
+                          field_off, field_len, n_fields);
 }
 
 int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
@@ -1521,6 +1561,24 @@ int ei_fault_from_csr_tables(EiSource *s, const void *gather_ids_dev,
                           n_tokens, key_ids, n_keys, cuda_stream, out_handles,
                           max_handles, n_out, table_dev, rowmap_dev,
                           n_active_out, eb, ebn);
+}
+
+int ei_fault_from_csr_blob_tables(EiSource *s, const void *gather_ids_dev,
+                                  const void *expert_offsets_dev,
+                                  int64_t n_experts, int64_t n_tokens,
+                                  uint32_t blob_key_id, int n_fields,
+                                  const uint64_t *field_off,
+                                  const uint64_t *field_len,
+                                  void *cuda_stream,
+                                  uint64_t *out_handles, int max_handles,
+                                  int *n_out, void *table_dev,
+                                  void *rowmap_dev, int *n_active_out,
+                                  char *eb, size_t ebn) {
+    return fault_csr_impl(s, gather_ids_dev, expert_offsets_dev, n_experts,
+                          n_tokens, &blob_key_id, 1, cuda_stream,
+                          out_handles, max_handles, n_out, table_dev,
+                          rowmap_dev, n_active_out, eb, ebn, field_off,
+                          field_len, n_fields);
 }
 
 int ei_csr_census(EiSource *s, const uint32_t *key_ids, int n_keys,

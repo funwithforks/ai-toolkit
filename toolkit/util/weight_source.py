@@ -610,6 +610,39 @@ class WeightSource:
             table.data_ptr(), rowmap.data_ptr())
         return table, rowmap, int(n_active), lease
 
+    def fault_from_csr_device_tables_blob_lease(
+            self, blob_key, field_off, field_len, gather_ids,
+            expert_offsets, device):
+        """Blob-layout CSR table pass: faults the single slot key per
+        active expert and emits one table row per packed field."""
+        import torch
+        keys, n_experts = self._csr_validate([blob_key], gather_ids,
+                                              expert_offsets)
+        if device is None:
+            raise ValueError(
+                "fault_from_csr_device_tables_blob_lease: a device is "
+                "required")
+        dev = self._canon(device)
+        if dev.type != "cuda":
+            raise ValueError(
+                "fault_from_csr_device_tables_blob_lease: a cuda device is "
+                "required")
+        kid, _meta, _rb = self._engine_register(keys[0])
+        if len(field_off) != len(field_len) or not field_off:
+            raise ValueError(
+                "fault_from_csr_device_tables_blob_lease: field_off/field_len "
+                "must be non-empty equal-length lists")
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        table = torch.empty((n_experts * len(field_off), 2),
+                            dtype=torch.int64, device=dev)
+        rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
+        n_active, lease = self._engine().fault_csr_blob_tables_lease(
+            int(kid), [int(v) for v in field_off],
+            [int(v) for v in field_len], expert_offsets.data_ptr(),
+            n_experts, gather_ids.numel(), int(stream),
+            gather_ids.data_ptr(), table.data_ptr(), rowmap.data_ptr())
+        return table, rowmap, int(n_active), lease
+
     def materialize(self, device, *, allow_cpu: bool = False) -> dict:
         """Read the whole file with every tensor on ``device``.
 

@@ -153,6 +153,21 @@ int ei_fault_from_csr_tables(EiSource *src, const void *gather_ids_dev,
                              int *n_active_out,
                              char *errbuf, size_t errbuf_len);
 
+/* Blob-layout CSR table pass: one contiguous slot key per expert row,
+ * with the packed field offsets/lengths emitted into the device table for
+ * each active row (field order follows field_off/field_len). */
+int ei_fault_from_csr_blob_tables(EiSource *src, const void *gather_ids_dev,
+                                  const void *expert_offsets_dev,
+                                  int64_t n_experts, int64_t n_tokens,
+                                  uint32_t blob_key_id, int n_fields,
+                                  const uint64_t *field_off,
+                                  const uint64_t *field_len,
+                                  void *cuda_stream,
+                                  uint64_t *out_handles, int max_handles,
+                                  int *n_out, void *table_dev,
+                                  void *rowmap_dev, int *n_active_out,
+                                  char *errbuf, size_t errbuf_len);
+
 /* Active rows of the most recent ei_fault_from_csr* for this key set
  * (router census source): copies up to cap rows into rows_out, returns
  * the count, or -1 when no CSR fault has been recorded for these keys. */

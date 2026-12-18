@@ -1936,8 +1936,6 @@ class CoreMultiHeadMoE(nn.Module):
             raise RuntimeError(
                 "magi2: detached tier has no expert_source attached; "
                 "nothing addresses this layer for the kernel arm")
-        if src.layout == "blob":
-            return self._host_kernel_supply(expert_offsets, device)
         table, rowmap, n_staged, keep = src.kernel_tables(self.expert_prefix,
                                                           device)
         return table, rowmap, n_staged, keep

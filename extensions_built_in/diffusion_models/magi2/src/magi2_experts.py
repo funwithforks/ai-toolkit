@@ -329,10 +329,24 @@ class Magi2ExpertSource:
             names = [f"{b}{x}" for b in _EXPERT_BASES
                      for x in _EXPERT_SUFFIXES]
             keys = [f"{moe_prefix}.{n}" for n in names]
+        if lay is not None and lease:
+            fields = lay["fields"]
+            table, rowmap, n_active, batch_lease = (
+                self._ws.fault_from_csr_device_tables_blob_lease(
+                    keys[0], [f["offset"] for f in fields],
+                    [f["length"] for f in fields], gather_ids,
+                    expert_offsets, device))
+            self._staged.pop(moe_prefix, None)
+            self._staged_tables[moe_prefix] = (table, rowmap, n_active,
+                                               batch_lease)
+            if hold:
+                self._held.add(moe_prefix)
+            else:
+                self._held.discard(moe_prefix)
+            return n_active
         if lay is not None:
-            # blob layout: one key carries the whole slot, so the nine-entry
-            # engine table contract does not apply; keep the host placement
-            # table (2-tuple, consumed by layer_row_table) for this layout
+            # blob layout legacy non-kernel path: one key carries the whole
+            # slot; keep the host placement table (2-tuple) for layer_row_table
             table, by_key, kid_map = self._ws.fault_from_csr_table(
                 keys, gather_ids, expert_offsets, device)
             staged_tables = (table, kid_map)

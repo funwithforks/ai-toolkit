@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-12"
+#define EI_ABI_VERSION "ei-abi-13"
 
 namespace {
 
@@ -291,6 +291,50 @@ class Engine {
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
         }
+        auto lease = std::make_shared<BatchLease>();
+        lease->owner = src_;
+        lease->src = src();
+        lease->handles.assign(handles.begin(), handles.begin() + nh);
+        return py::make_tuple(n_active, lease);
+    }
+
+    py::tuple fault_csr_blob_tables_lease(
+        uint32_t blob_key_id, const std::vector<uint64_t> &field_off,
+        const std::vector<uint64_t> &field_len,
+        int64_t offsets_dev_ptr, int64_t n_experts, int64_t n_tokens,
+        int64_t stream, int64_t gather_ids_dev_ptr,
+        int64_t table_dev_ptr, int64_t rowmap_dev_ptr) {
+        std::vector<uint64_t> handles;
+        int nh = 0, n_active = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = run_fault(
+                [&](uint64_t *h, int cap, int *nout) {
+                    return ei_fault_from_csr_blob_tables(
+                        src(),
+                        gather_ids_dev_ptr
+                            ? (void *)(intptr_t)gather_ids_dev_ptr
+                            : nullptr,
+                        (void *)(intptr_t)offsets_dev_ptr, n_experts,
+                        n_tokens, blob_key_id, (int)field_off.size(),
+                        field_off.data(), field_len.data(),
+                        (void *)(intptr_t)stream, h, cap, nout,
+                        (void *)(intptr_t)table_dev_ptr,
+                        (void *)(intptr_t)rowmap_dev_ptr, &n_active, eb,
+                        sizeof(eb));
+                },
+                handles, nh);
+            if (rc == EI_OK)
+                rc = ei_finish(src(), handles.data(), nh, eb, sizeof(eb));
+            if (rc != EI_OK) {
+                char e2[256];
+                for (int i = 0; i < nh; i++)
+                    ei_release(src(), handles[i], e2, sizeof(e2));
+            }
+        }
+        if (rc != EI_OK) throw std::runtime_error(eb);
         auto lease = std::make_shared<BatchLease>();
         lease->owner = src_;
         lease->src = src();
@@ -656,6 +700,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("rowmap_dev_ptr"))
         .def("fault_csr_tables_lease", &Engine::fault_csr_tables_lease,
              py::arg("key_ids"), py::arg("offsets_dev_ptr"),
+             py::arg("n_experts"), py::arg("n_tokens"),
+             py::arg("stream") = 0,
+             py::arg("gather_ids_dev_ptr") = 0, py::arg("table_dev_ptr"),
+             py::arg("rowmap_dev_ptr"))
+        .def("fault_csr_blob_tables_lease",
+             &Engine::fault_csr_blob_tables_lease,
+             py::arg("blob_key_id"), py::arg("field_off"),
+             py::arg("field_len"), py::arg("offsets_dev_ptr"),
              py::arg("n_experts"), py::arg("n_tokens"),
              py::arg("stream") = 0,
              py::arg("gather_ids_dev_ptr") = 0, py::arg("table_dev_ptr"),
