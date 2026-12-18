@@ -204,6 +204,14 @@ struct DeferredSlabs {
     std::vector<cudaEvent_t> chunk_ev;
 };
 
+struct CensusRecord {
+    uint64_t seq = 0;
+    uint32_t key_off = 0;
+    uint32_t n_keys = 0;
+    uint32_t row_off = 0;
+    uint32_t n_rows = 0;
+};
+
 struct AsyncBatch {
     EiSource *src = nullptr;
     uint64_t id = 0;
@@ -340,9 +348,14 @@ struct EiSource {
     TableSlot tab_slots[kTableSlots];
     int tab_next = 0;
 
-    /* Active rows of the most recent CSR fault, per key set (census).
-     * Recorded only while ei_set_census is on (tracing). */
-    std::map<std::vector<uint32_t>, std::vector<uint64_t>> csr_census;
+    /* Preallocated CSR census ring: one record per fault while armed. */
+    static constexpr size_t kCensusSlots = 128;
+    std::vector<CensusRecord> census_records;
+    std::vector<uint32_t> census_keys;
+    std::vector<uint64_t> census_rows;
+    size_t census_keys_per_slot = 0;
+    size_t census_rows_per_slot = 0;
+    uint64_t census_seq = 0;
     bool census_on = false;
 
     /* Attached pools (sticky-on-use admission). pool_index maps every
@@ -1782,11 +1795,25 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     if (s->debug_max_active > 0 &&
         rows.size() > (size_t)s->debug_max_active)
         rows.resize((size_t)s->debug_max_active);
-    /* census: last active-row set for this key set (single consumer, like
-     * the residency table itself); recorded only while ei_set_census is on */
-    if (s->census_on)
-        s->csr_census[std::vector<uint32_t>(key_ids, key_ids + n_keys)] =
-            rows;
+    /* census: record active rows in the preallocated ring while armed */
+    if (s->census_on && n_keys > 0 &&
+        (size_t)n_keys <= s->census_keys_per_slot &&
+        rows.size() <= s->census_rows_per_slot &&
+        !s->census_records.empty()) {
+        const size_t slot =
+            (size_t)(s->census_seq % (uint64_t)EiSource::kCensusSlots);
+        CensusRecord &rec = s->census_records[slot];
+        rec.seq = s->census_seq;
+        rec.key_off = (uint32_t)(slot * s->census_keys_per_slot);
+        rec.n_keys = (uint32_t)n_keys;
+        rec.row_off = (uint32_t)(slot * s->census_rows_per_slot);
+        rec.n_rows = (uint32_t)rows.size();
+        for (int k = 0; k < n_keys; k++)
+            s->census_keys[(size_t)rec.key_off + (size_t)k] = key_ids[k];
+        for (size_t k = 0; k < rows.size(); k++)
+            s->census_rows[(size_t)rec.row_off + k] = rows[k];
+        s->census_seq++;
+    }
     s->stats.rows += rows.size();
     s->stats.csr_host += ei_now_s() - dbg_t;
     if (rows.empty()) {
@@ -2128,12 +2155,28 @@ int ei_csr_census(EiSource *s, const uint32_t *key_ids, int n_keys,
                   uint64_t *rows_out, int cap, char *eb, size_t ebn) {
     if (!s || !key_ids || n_keys <= 0 || !rows_out || cap <= 0)
         return EI_ERR_INVALID;
-    auto it = s->csr_census.find(std::vector<uint32_t>(key_ids,
-                                                       key_ids + n_keys));
-    if (it == s->csr_census.end()) return -1;
-    int n = (int)std::min((size_t)cap, it->second.size());
-    for (int i = 0; i < n; i++) rows_out[i] = it->second[i];
-    return (int)it->second.size();
+    const size_t count = (size_t)std::min<uint64_t>(
+        s->census_seq, (uint64_t)EiSource::kCensusSlots);
+    const uint64_t base = s->census_seq - count;
+    const CensusRecord *match = nullptr;
+    for (size_t i = 0; i < count; i++) {
+        uint64_t seq = base + i;
+        size_t slot = (size_t)(seq % (uint64_t)EiSource::kCensusSlots);
+        const CensusRecord &rec = s->census_records[slot];
+        if (rec.seq != seq || rec.n_keys != (uint32_t)n_keys) continue;
+        bool eq = true;
+        for (int k = 0; k < n_keys; k++)
+            if (s->census_keys[(size_t)rec.key_off + (size_t)k] != key_ids[k]) {
+                eq = false;
+                break;
+            }
+        if (eq) match = &rec;
+    }
+    if (!match) return -1;
+    int n = (int)std::min<size_t>((size_t)cap, match->n_rows);
+    for (int i = 0; i < n; i++)
+        rows_out[i] = s->census_rows[(size_t)match->row_off + (size_t)i];
+    return (int)match->n_rows;
 }
 
 int ei_wait(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
@@ -2377,13 +2420,24 @@ int ei_residency_clear(EiSource *s, char *eb, size_t ebn) {
 int ei_set_census(EiSource *s, int on) {
     if (!s) return EI_ERR_INVALID;
     s->census_on = on != 0;
-    if (on) s->csr_census.clear();
+    if (!on) return EI_OK;
+    size_t max_rows = 1;
+    for (const EiKeySpec &ks : s->keys)
+        max_rows = std::max<size_t>(max_rows, (size_t)ks.n_rows);
+    const size_t max_keys = std::max<size_t>(1, s->keys.size());
+    s->census_keys_per_slot = max_keys;
+    s->census_rows_per_slot = max_rows;
+    s->census_records.assign(EiSource::kCensusSlots, CensusRecord{});
+    s->census_keys.resize(EiSource::kCensusSlots * max_keys);
+    s->census_rows.resize(EiSource::kCensusSlots * max_rows);
+    s->census_seq = 0;
     return EI_OK;
 }
 
 int ei_census_count(EiSource *s) {
     if (!s) return 0;
-    return (int)s->csr_census.size();
+    return (int)std::min<uint64_t>(s->census_seq,
+                                   (uint64_t)EiSource::kCensusSlots);
 }
 
 int ei_set_debug_max_active(EiSource *s, int max_active) {
@@ -2395,24 +2449,34 @@ int ei_set_debug_max_active(EiSource *s, int max_active) {
 int ei_census_get(EiSource *s, int idx, uint32_t *keys, int max_keys,
                   int *n_keys, uint64_t *rows, int max_rows, int *n_rows,
                   char *eb, size_t ebn) {
-    if (!s || idx < 0 || (size_t)idx >= s->csr_census.size() || !n_keys ||
-        !n_rows) {
+    const size_t count = s ? (size_t)ei_census_count(s) : 0;
+    if (!s || idx < 0 || (size_t)idx >= count || !n_keys || !n_rows) {
         if (eb && ebn)
             snprintf(eb, ebn, "expert_io: %s: bad census index",
                      s ? s->label.c_str() : "none");
         return EI_ERR_INVALID;
     }
-    auto it = s->csr_census.begin();
-    std::advance(it, idx);
-    *n_keys = (int)it->first.size();
-    *n_rows = (int)it->second.size();
+    const uint64_t base = s->census_seq - count;
+    const uint64_t seq = base + (uint64_t)idx;
+    const size_t slot = (size_t)(seq % (uint64_t)EiSource::kCensusSlots);
+    const CensusRecord &rec = s->census_records[slot];
+    if (rec.seq != seq) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: census slot mismatch",
+                     s->label.c_str());
+        return EI_ERR_INVALID;
+    }
+    *n_keys = (int)rec.n_keys;
+    *n_rows = (int)rec.n_rows;
     if (max_keys > 0 && keys) {
-        int nk = std::min(*n_keys, max_keys);
-        for (int i = 0; i < nk; i++) keys[i] = it->first[i];
+        int nk = std::min((int)rec.n_keys, max_keys);
+        for (int i = 0; i < nk; i++)
+            keys[i] = s->census_keys[(size_t)rec.key_off + (size_t)i];
     }
     if (max_rows > 0 && rows) {
-        int nr = std::min(*n_rows, max_rows);
-        for (int i = 0; i < nr; i++) rows[i] = it->second[i];
+        int nr = std::min((int)rec.n_rows, max_rows);
+        for (int i = 0; i < nr; i++)
+            rows[i] = s->census_rows[(size_t)rec.row_off + (size_t)i];
     }
     return EI_OK;
 }
