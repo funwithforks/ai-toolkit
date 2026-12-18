@@ -684,6 +684,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         void *src_mem = nullptr;
         void *admit_dst = nullptr;
         uint64_t dst_addr = 0;
+        uint64_t file_off = 0;
     };
     std::vector<PlanEntry> normal_plans, cpu_plans, admit_gpu_plans;
     std::map<uint64_t, std::pair<int, uint64_t>> row_admit;  /* row -> (tier, slot) */
@@ -710,7 +711,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         const uint32_t kid = key_ids[i];
         for (auto &mr : misses[i]) {
             const uint64_t row = mr.first;
-            PlanEntry pe{kid, row, ks.row_bytes, nullptr, nullptr, 0};
+            PlanEntry pe{kid, row, ks.row_bytes, nullptr, nullptr, 0,
+                         ks.base_off + row * ks.row_bytes};
             if (mr.second) {
                 pe.src_mem = mr.second;
                 cpu_plans.push_back(pe);
@@ -765,6 +767,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     struct ChunkPlan {
         int mode = kChunkNormal;
         std::vector<EiEntry> entries;
+        std::vector<long long> file_off;
         std::vector<void *> cpu_src;
         std::vector<uint64_t> entry_addrs;
         std::vector<void *> admit_dst;
@@ -781,6 +784,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                    (off == 0 || off + plans[idx].len <= s->slab_bytes)) {
                 const PlanEntry &p = plans[idx];
                 cp.entries.push_back(EiEntry{p.key_id, p.row, off, p.len});
+                if (mode != kChunkCpuDirect)
+                    cp.file_off.push_back((long long)p.file_off);
                 if (mode == kChunkCpuDirect) {
                     cp.cpu_src.push_back(p.src_mem);
                     plan_cpu_bytes += p.len;
@@ -844,12 +849,19 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         size_t base = jobs.size();
         c->job0 = base;
         if (c->mode != kChunkCpuDirect) {
+            std::vector<long long> file_offs = std::move(cp.file_off);
+            if (file_offs.size() != c->entries.size()) {
+                if (eb && ebn)
+                    snprintf(eb, ebn,
+                             "expert_io: %s: file offset plan mismatch",
+                             s->label.c_str());
+                rc = EI_ERR_INVALID;
+                break;
+            }
             for (size_t k = 0; k < c->entries.size(); k++) {
                 auto &e = c->entries[k];
-                const EiKeySpec &ks = s->keys[s->key_index[e.key_id]];
                 void *dst = (char *)sl->host + e.offset_in_slab;
-                const long long off =
-                    (long long)(ks.base_off + e.row * ks.row_bytes);
+                const long long off = file_offs[k];
                 dbg_fd_bytes += e.length;
                 if (jobs.size() > base) {
                     JobCtx &prev = jobs.back();
@@ -1116,27 +1128,6 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             return EI_ERR_INVALID;
         }
         const int out_fields = n_fields > 0 ? n_fields : n_keys;
-        std::map<uint32_t, int> pos;
-        for (int i = 0; i < n_keys; i++) pos[key_ids[i]] = i;
-        std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> byrow;
-        for (Chunk *c : batch) {
-            for (size_t k = 0; k < c->entries.size(); k++) {
-                auto &e = c->entries[k];
-                auto &v = byrow[e.row];
-                if ((int)v.size() != n_keys) v.assign(n_keys, {0, 0});
-                const uint64_t addr = !c->entry_addrs.empty()
-                                          ? c->entry_addrs[k]
-                                          : (uint64_t)(uintptr_t)c->slab->dev +
-                                                e.offset_in_slab;
-                v[pos[e.key_id]] = {addr, e.length};
-            }
-        }
-        for (size_t i = 0; i < res_entries.size(); i++) {
-            auto &e = res_entries[i];
-            auto &v = byrow[e.row];
-            if ((int)v.size() != n_keys) v.assign(n_keys, {0, 0});
-            v[pos[e.key_id]] = {res_addrs[i], e.length};
-        }
         size_t tbytes = (size_t)n_rows * out_fields * 2 * sizeof(int64_t);
         size_t need = tbytes + (size_t)n_experts * sizeof(int32_t);
         EiSource::TableSlot &slot = s->tab_slots[s->tab_next % kTableSlots];
@@ -1181,7 +1172,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         int64_t *tt = static_cast<int64_t *>(slot.host);
         int32_t *rm = reinterpret_cast<int32_t *>(
             static_cast<char *>(slot.host) + tbytes);
+        memset(tt, 0, tbytes);
         for (int64_t i = 0; i < n_experts; i++) rm[i] = -1;
+        std::vector<int32_t> dense((size_t)n_experts, -1);
         for (int i = 0; i < n_rows; i++) {
             const uint64_t r = rows[i];
             if ((r >= (uint64_t)n_experts) ||
@@ -1193,19 +1186,79 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 cleanup_published();
                 return EI_ERR_INVALID;
             }
-            auto it = byrow.find(r);
-            if (it == byrow.end() || (int)it->second.size() != n_keys) {
+            dense[(size_t)r] = i;
+            rm[r] = i;
+        }
+        std::vector<uint64_t> field_row_bytes((size_t)n_keys);
+        for (int f = 0; f < n_keys; f++)
+            field_row_bytes[(size_t)f] =
+                s->keys[s->key_index[key_ids[f]]].row_bytes;
+        auto field_pos = [&](uint32_t kid) {
+            for (int i = 0; i < n_keys; i++)
+                if (key_ids[i] == kid) return i;
+            return -1;
+        };
+        std::vector<std::pair<uint64_t, uint64_t>> blob_rows;
+        if (n_fields > 0)
+            blob_rows.assign((size_t)n_rows, {0, 0});
+        auto place = [&](uint64_t row, uint32_t kid, uint64_t addr,
+                         uint64_t len) -> bool {
+            if (row >= (uint64_t)n_experts) {
                 snprintf(eb, ebn,
-                         "expert_io: %s: csr tables row %llu not fully "
-                         "staged (%zu/%d fields)",
-                         s->label.c_str(), (unsigned long long)r,
-                         it == byrow.end() ? 0 : it->second.size(), n_keys);
+                         "expert_io: %s: csr tables row %llu out of range "
+                         "[0,%lld)",
+                         s->label.c_str(), (unsigned long long)row,
+                         (long long)n_experts);
+                return false;
+            }
+            const int32_t idx = dense[(size_t)row];
+            if (idx < 0) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: csr tables row %llu not active",
+                         s->label.c_str(), (unsigned long long)row);
+                return false;
+            }
+            if (n_fields > 0) {
+                blob_rows[(size_t)idx] = {addr, len};
+                return true;
+            }
+            const int f = field_pos(kid);
+            if (f < 0) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: csr tables key_id %u not in key list",
+                         s->label.c_str(), kid);
+                return false;
+            }
+            const size_t ti = ((size_t)idx * out_fields + (size_t)f) * 2;
+            tt[ti] = (int64_t)addr;
+            tt[ti + 1] = (int64_t)len;
+            return true;
+        };
+        for (Chunk *c : batch) {
+            for (size_t k = 0; k < c->entries.size(); k++) {
+                auto &e = c->entries[k];
+                const uint64_t addr = !c->entry_addrs.empty()
+                                          ? c->entry_addrs[k]
+                                          : (uint64_t)(uintptr_t)c->slab->dev +
+                                                e.offset_in_slab;
+                if (!place(e.row, e.key_id, addr, e.length)) {
+                    cleanup_published();
+                    return EI_ERR_INVALID;
+                }
+            }
+        }
+        for (size_t i = 0; i < res_entries.size(); i++) {
+            auto &e = res_entries[i];
+            if (!place(e.row, e.key_id, res_addrs[i], e.length)) {
                 cleanup_published();
                 return EI_ERR_INVALID;
             }
+        }
+        for (int i = 0; i < n_rows; i++) {
+            const uint64_t r = rows[i];
             if (n_fields > 0) {
-                const auto &slot = it->second[0];
-                if (!slot.first || slot.second == 0) {
+                const auto &blob = blob_rows[(size_t)i];
+                if (!blob.first || blob.second == 0) {
                     snprintf(eb, ebn,
                              "expert_io: %s: csr blob row %llu unplaced",
                              s->label.c_str(), (unsigned long long)r);
@@ -1213,45 +1266,43 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                     return EI_ERR_INVALID;
                 }
                 for (int f = 0; f < n_fields; f++) {
-                    if (field_off[f] > slot.second ||
-                        slot.second - field_off[f] < field_len[f]) {
+                    if (field_off[f] > blob.second ||
+                        blob.second - field_off[f] < field_len[f]) {
                         snprintf(eb, ebn,
                                  "expert_io: %s: csr blob row %llu field %d "
                                  "exceeds slot (%llu + %llu > %llu)",
                                  s->label.c_str(), (unsigned long long)r, f,
                                  (unsigned long long)field_off[f],
                                  (unsigned long long)field_len[f],
-                                 (unsigned long long)slot.second);
+                                 (unsigned long long)blob.second);
                         cleanup_published();
                         return EI_ERR_INVALID;
                     }
                     tt[((size_t)i * out_fields + f) * 2] =
-                        (int64_t)(slot.first + field_off[f]);
+                        (int64_t)(blob.first + field_off[f]);
                     tt[((size_t)i * out_fields + f) * 2 + 1] =
                         (int64_t)field_len[f];
                 }
             } else {
                 for (int f = 0; f < n_keys; f++) {
-                    auto &al = it->second[f];
-                    const EiKeySpec &ksf = s->keys[s->key_index[key_ids[f]]];
-                    if (!al.first || al.second != ksf.row_bytes) {
+                    const size_t ti = ((size_t)i * out_fields + f) * 2;
+                    const uint64_t addr = (uint64_t)tt[ti];
+                    const uint64_t len = (uint64_t)tt[ti + 1];
+                    const uint64_t expect = field_row_bytes[(size_t)f];
+                    if (!addr || len != expect) {
                         snprintf(eb, ebn,
                                  "expert_io: %s: csr tables row %llu field %d "
                                  "(key %s) unplaced or length %llu != row_bytes "
                                  "%llu",
                                  s->label.c_str(), (unsigned long long)r, f,
                                  ename(s, key_ids[f]).c_str(),
-                                 (unsigned long long)al.second,
-                                 (unsigned long long)ksf.row_bytes);
+                                 (unsigned long long)len,
+                                 (unsigned long long)expect);
                         cleanup_published();
                         return EI_ERR_INVALID;
                     }
-                    tt[((size_t)i * out_fields + f) * 2] = (int64_t)al.first;
-                    tt[((size_t)i * out_fields + f) * 2 + 1] =
-                        (int64_t)al.second;
                 }
             }
-            rm[r] = i;
         }
         cudaError_t t1 = cudaMemcpyAsync(table_dev, tt, tbytes,
                                          cudaMemcpyHostToDevice, stream);
