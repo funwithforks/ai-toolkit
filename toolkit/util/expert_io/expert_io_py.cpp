@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-9"
+#define EI_ABI_VERSION "ei-abi-10"
 
 namespace {
 
@@ -33,6 +33,17 @@ struct HandleRef {
     EiSource *src;
     uint64_t handle;
     std::shared_ptr<std::atomic<int>> refs;
+};
+
+struct BatchLease {
+    std::shared_ptr<void> owner;
+    EiSource *src = nullptr;
+    std::vector<uint64_t> handles;
+    ~BatchLease() {
+        if (!src) return;
+        char eb[256];
+        for (uint64_t h : handles) ei_release(src, h, eb, sizeof(eb));
+    }
 };
 
 /* Finish a published batch; if any leg failed, release the published
@@ -213,6 +224,48 @@ class Engine {
             throw std::runtime_error(eb);
         }
         return deliver(handles, nh, eb);
+    }
+
+    /* Lease form of the CSR table pass: same fault and table output, but
+     * keeps the chunk/slab lifetime on one opaque lease instead of building
+     * one Python tensor per entry. */
+    py::tuple fault_csr_tables_lease(
+        const std::vector<uint32_t> &key_ids,
+        int64_t offsets_dev_ptr, int64_t n_experts, int64_t n_tokens,
+        int64_t stream, int64_t gather_ids_dev_ptr,
+        int64_t table_dev_ptr, int64_t rowmap_dev_ptr) {
+        uint64_t handles[1024];
+        int nh = 0, n_active = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = ei_fault_from_csr_tables(
+                src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
+                                          : nullptr,
+                (void *)(intptr_t)offsets_dev_ptr,
+                n_experts, n_tokens, key_ids.data(),
+                (int)key_ids.size(),
+                (void *)(intptr_t)stream, handles, 1024, &nh,
+                (void *)(intptr_t)table_dev_ptr,
+                (void *)(intptr_t)rowmap_dev_ptr, &n_active,
+                eb, sizeof(eb));
+            if (rc == EI_OK)
+                rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
+            if (rc != EI_OK) {
+                char e2[256];
+                for (int i = 0; i < nh; i++)
+                    ei_release(src(), handles[i], e2, sizeof(e2));
+            }
+        }
+        if (rc != EI_OK) {
+            throw std::runtime_error(eb);
+        }
+        auto lease = std::make_shared<BatchLease>();
+        lease->owner = src_;
+        lease->src = src();
+        lease->handles.assign(handles, handles + nh);
+        return py::make_tuple(n_active, lease);
     }
 
     /* Engine-placement variants: same faults, plus the
@@ -503,6 +556,7 @@ class Engine {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("abi_version", []() { return EI_ABI_VERSION; });
+    py::class_<BatchLease, std::shared_ptr<BatchLease>>(m, "BatchLease");
     py::class_<Engine>(m, "Engine")
         .def(py::init<int, const std::string &, const std::string &, uint64_t,
                       int>(),
@@ -524,6 +578,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("n_tokens"), py::arg("stream") = 0,
              py::arg("gather_ids_dev_ptr"))
         .def("fault_csr_tables", &Engine::fault_csr_tables,
+             py::arg("key_ids"), py::arg("offsets_dev_ptr"),
+             py::arg("n_experts"), py::arg("n_tokens"),
+             py::arg("stream") = 0,
+             py::arg("gather_ids_dev_ptr") = 0, py::arg("table_dev_ptr"),
+             py::arg("rowmap_dev_ptr"))
+        .def("fault_csr_tables_lease", &Engine::fault_csr_tables_lease,
              py::arg("key_ids"), py::arg("offsets_dev_ptr"),
              py::arg("n_experts"), py::arg("n_tokens"),
              py::arg("stream") = 0,

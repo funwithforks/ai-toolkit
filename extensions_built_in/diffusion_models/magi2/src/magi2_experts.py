@@ -311,7 +311,7 @@ class Magi2ExpertSource:
 
     def prefetch_layer_csr(self, moe_prefix: str, gather_ids,
                            expert_offsets, device,
-                           hold: bool = False) -> int:
+                           hold: bool = False, lease: bool = False) -> int:
         """Stage a layer's active experts straight from the router's CSR
         pair: the active-row derivation, the fault, and the kernel
         addressing table all happen in the engine (``ei_fault_from_csr_
@@ -336,6 +336,18 @@ class Magi2ExpertSource:
             table, by_key, kid_map = self._ws.fault_from_csr_table(
                 keys, gather_ids, expert_offsets, device)
             staged_tables = (table, kid_map)
+        elif lease:
+            table, rowmap, n_active, batch_lease = (
+                self._ws.fault_from_csr_device_tables_lease(
+                    keys, gather_ids, expert_offsets, device))
+            self._staged.pop(moe_prefix, None)
+            self._staged_tables[moe_prefix] = (table, rowmap, n_active,
+                                               batch_lease)
+            if hold:
+                self._held.add(moe_prefix)
+            else:
+                self._held.discard(moe_prefix)
+            return n_active
         else:
             table, rowmap, n_active, by_key = (
                 self._ws.fault_from_csr_device_tables(
@@ -373,14 +385,18 @@ class Magi2ExpertSource:
         them the slabs) across the launches. Raises when the layer was
         not staged through the table pass -- this never fetches."""
         st = self._staged_tables.get(moe_prefix)
-        if st is None or len(st) != 3:
+        if st is None or len(st) not in (3, 4):
             raise RuntimeError(
                 f"magi2: kernel_tables: no engine table for {moe_prefix}; "
                 "prefetch_layer_csr (table pass) must have staged this "
                 "layer -- there is no silent re-fault path")
-        table, rowmap, n_active = st
-        keep = [t for d in self._staged.get(moe_prefix, {}).values()
-                for t in (d.values() if isinstance(d, dict) else [d])]
+        if len(st) == 4:
+            table, rowmap, n_active, lease = st
+            keep = lease
+        else:
+            table, rowmap, n_active = st
+            keep = [t for d in self._staged.get(moe_prefix, {}).values()
+                    for t in (d.values() if isinstance(d, dict) else [d])]
         nf = len(self.expert_field_names())
         return table[:n_active * nf], rowmap, n_active, keep
 

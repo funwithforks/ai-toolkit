@@ -2107,7 +2107,8 @@ class CoreMultiHeadMoE(nn.Module):
             in_backward = torch._C._current_graph_task_id() != -1
             src.prefetch_layer_csr(self.expert_prefix, gather_ids,
                                    expert_offsets, x_heads.device,
-                                   hold=in_backward)
+                                   hold=in_backward,
+                                   lease=(self.expert_apply_path == "kernel"))
         out = _ExpertLayerFn.apply(self, x_heads, gather_ids, probs,
                                    expert_offsets, topk_indices)
         if engine and not in_backward:

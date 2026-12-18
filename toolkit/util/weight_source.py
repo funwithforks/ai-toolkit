@@ -585,6 +585,31 @@ class WeightSource:
             out[k] = rows_d
         return table, rowmap, int(n_active), out
 
+    def fault_from_csr_device_tables_lease(self, keys, gather_ids,
+                                           expert_offsets, device):
+        """CSR table pass that returns the device placement/rowmap plus one
+        opaque engine lease per batch instead of per-row/field tensors."""
+        import torch
+        keys, n_experts = self._csr_validate(keys, gather_ids, expert_offsets)
+        if device is None:
+            raise ValueError(
+                "fault_from_csr_device_tables_lease: a device is required")
+        dev = self._canon(device)
+        if dev.type != "cuda":
+            raise ValueError(
+                "fault_from_csr_device_tables_lease: a cuda device is "
+                "required")
+        regs = [self._engine_register(k) for k in keys]
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        table = torch.empty((n_experts * len(keys), 2), dtype=torch.int64,
+                            device=dev)
+        rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
+        n_active, lease = self._engine().fault_csr_tables_lease(
+            [r[0] for r in regs], expert_offsets.data_ptr(), n_experts,
+            gather_ids.numel(), int(stream), gather_ids.data_ptr(),
+            table.data_ptr(), rowmap.data_ptr())
+        return table, rowmap, int(n_active), lease
+
     def materialize(self, device, *, allow_cpu: bool = False) -> dict:
         """Read the whole file with every tensor on ``device``.
 
