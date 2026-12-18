@@ -20,10 +20,10 @@ This is deliberately quant-agnostic: the bytes are opaque to the tier --
 codes/scales are interpreted only by the kernel layer.
 
 This file answers "give me expert row(s) r of layer L on device D" and
-"how big is the static vs expert split", holds the per-layer staging dicts,
-and allocates the residency pool arenas; the pool state itself (membership,
-slots, admission) lives in the engine (see setup_pools). It also refuses,
-loudly, when a resident load cannot fit the detected card.
+"how big is the static vs expert split" and holds the per-layer staging
+dicts; the engine owns the residency pool arenas and state (membership,
+slots, admission -- see setup_pools). It also refuses, loudly, when a
+resident load cannot fit the detected card.
 """
 
 from __future__ import annotations
@@ -106,14 +106,11 @@ class Magi2ExpertSource:
         self._prefix_keys: dict = None
         self._expert_bytes = None
         self._static_bytes = None
-        # residency pools (gpu/cpu tiers): {prefix: PoolLayer} once setup_pools
-        # ran; None = pools off. Arenas are torch tensors owned here (device +
-        # pinned); the engine attaches to their raw pointers and owns every
-        # dynamic part -- membership, slot cursors, sticky admission (see
-        # ei_pool_attach) -- so the arenas must outlive the attach
-        # (release_pools clears the engine state first).
+        # residency pools (gpu/cpu tiers): {prefix: pool_handle | None} once
+        # setup_pools ran; None = pools off. The engine allocates and owns
+        # both arenas plus every dynamic part -- membership, slot cursors,
+        # sticky admission (see ei_pool_attach).
         self._pools: dict = None
-        self._pool_device = None
 
     # -- split accounting (drives the fit decision + load prints) ----------
 
@@ -143,6 +140,13 @@ class Magi2ExpertSource:
         if self._keys is None:
             self._keys = [k for k in list(self._ws.keys()) if is_expert_key(k)]
         return self._keys
+
+    def register_engine_keys(self) -> None:
+        """Register the whole expert key set with the engine once, before
+        any fault; the engine owns the name/geometry registry."""
+        keys = self.expert_keys()
+        if keys:
+            self._ws._engine_register_many(keys)
 
     # -- layout detection (frag9 = nine tensors per layer; blob = one
     # expert-major tensor per layer) --
@@ -437,11 +441,11 @@ class Magi2ExpertSource:
     # occupy the card permanently); the cpu pool keeps them in a pinned host
     # arena, and faults stage those rows through transient slabs while in
     # use. Rows in neither pool fault from the fd as before. The engine owns
-    # all pool state (membership, slot cursors, sticky admission -- see
-    # ei_pool_attach); this section allocates the arenas, converts GB to
-    # rows, and queries. Budgets arrive in GB (float) and divide evenly
-    # across the model's MoE layers, with the whole-row remainder landing
-    # on the last layer.
+    # all pool state, arenas, slot assignment, sticky admission and handles
+    # (see ei_pool_attach); this section converts GB to per-layer row
+    # budgets and calls the engine. Budgets arrive in GB (float) and divide
+    # evenly across the model's MoE layers, with the whole-row remainder
+    # landing on the last layer.
 
     _GiB = 2**30
 
@@ -537,33 +541,18 @@ class Magi2ExpertSource:
             raise ValueError(
                 f"magi2: pool budgets below one row: gpu_gb={gpu_gb} "
                 f"cpu_gb={cpu_gb} slot_bytes={slot_bytes}")
-        self._pool_device = torch.device(device)
         self._pools = {}
         eng = self._ws._engine()
         for i, p in enumerate(prefixes):
             fields, sb = self._field_geometry(p)
             key_ids = [self._ws._engine_register(k)[0]
                        for (k, _n, _o, _b) in fields]
-            self._pools[p] = {
-                "fields": fields,
-                "slot_bytes": sb,
-                "budget": (gpu_rows[i], cpu_rows[i]),
-                "key_ids": key_ids,
-                "gpu_arena": None,      # tier 1 VRAM (permanent rows)
-                "cpu_arena": None,      # tier 2 pinned host (permanent rows)
-            }
+            handle = None
             if gpu_rows[i] or cpu_rows[i]:
-                # arenas are allocated here (caller-owned) and handed to the
-                # engine as raw pointers; from here on every dynamic part --
-                # membership, slot cursors, sticky admission -- is engine
-                # state (ei_pool_attach).
-                g = self._pool_arena(p, 1) if gpu_rows[i] else None
-                c = self._pool_arena(p, 2) if cpu_rows[i] else None
-                eng.pool_attach(
+                handle = eng.pool_attach(
                     key_ids, [f[2] for f in fields], sb,
-                    g.data_ptr() if g is not None else 0,
-                    c.data_ptr() if c is not None else 0,
                     gpu_rows[i], cpu_rows[i])
+            self._pools[p] = handle
         print(
             f"magi2: expert pools on: layout={self.layout} "
             f"slot_bytes={slot_bytes} layers={len(prefixes)} "
@@ -573,39 +562,10 @@ class Magi2ExpertSource:
             f"{'+' + str(cpu_rows[-1] - cpu_rows[0]) + ' on last' if len(set(cpu_rows)) > 1 else ''}")
         return True
 
-    def _pool_arena(self, prefix: str, tier: int):
-        """Arena for one pool side (1: tier-1 VRAM, 2: tier-2 pinned host).
-        Sized to the tier's row budget, allocated on first use so layers
-        with no pooled rows cost nothing. Cpu rows hold no VRAM: the engine
-        stages them through transient slabs on each fault."""
-        pl = self._pools[prefix]
-        slot_bytes = pl["slot_bytes"]
-        budget = pl["budget"][tier - 1]
-        if budget == 0:
-            raise RuntimeError(
-                f"magi2: tier {tier} pool is off for {prefix} (budget 0); "
-                "check the expert_gpu_gb/expert_cpu_gb split")
-        name = "gpu_arena" if tier == 1 else "cpu_arena"
-        if pl[name] is None:
-            need = budget * slot_bytes
-            if tier == 1:
-                free, _total = torch.cuda.mem_get_info(self._pool_device)
-                if need > free:
-                    raise RuntimeError(
-                        f"magi2: expert pool arena {name} for {prefix} needs "
-                        f"{need / self._GiB:.2f} GiB but the device reports "
-                        f"{free / self._GiB:.2f} GiB free")
-                pl[name] = torch.empty((budget, slot_bytes), dtype=torch.uint8,
-                                       device=self._pool_device)
-            else:
-                pl[name] = torch.empty((budget, slot_bytes), dtype=torch.uint8,
-                                       pin_memory=True)
-        return pl[name]
-
     def add_pool_rows(self, moe_prefix: str, rows, tier: int) -> int:
         """Admit expert rows to a pool now (the expert_residency_list
-        pre-load): one batched engine fd read fills the arena slots and the
-        engine marks them resident -- the same admission the sticky path
+        pre-load): one batched engine fd read fills the engine-owned arena
+        slots and marks them resident -- the same admission the sticky path
         applies inside faults. Rows already resident are refused; pools are
         non-overlapping and static this round (no eviction)."""
         if self._pools is None:
@@ -614,24 +574,30 @@ class Magi2ExpertSource:
             raise ValueError(f"magi2: bad pool tier {tier}")
         if moe_prefix not in self._pools:
             raise ValueError(f"magi2: {moe_prefix!r} is not a pooled layer")
+        handle = self._pools[moe_prefix]
+        if handle is None:
+            raise RuntimeError(
+                f"magi2: tier {tier} pool is off for {moe_prefix} "
+                "(budget 0); check the expert_gpu_gb/expert_cpu_gb split")
         rows = [int(r) for r in rows]
         if not rows:
             return 0
-        pl = self._pools[moe_prefix]
-        return self._ws._engine().pool_prefill(pl["key_ids"], rows, tier)
+        return self._ws._engine().pool_prefill(handle, rows, tier)
 
     def pool_rows(self, moe_prefix: str, tier: int) -> list[int]:
         """The rows held in one pool of one layer, in admission (slot)
         order (engine record; diagnostics/suites)."""
         if self._pools is None or moe_prefix not in self._pools:
             return []
-        _rc, rows = self._ws._engine().pool_rows(
-            self._pools[moe_prefix]["key_ids"], tier)
+        handle = self._pools[moe_prefix]
+        if handle is None:
+            return []
+        _rc, rows = self._ws._engine().pool_rows(handle, tier)
         return [int(r) for r in rows]
 
     def release_pools(self) -> None:
-        """Clear the engine's residency and pool state, then drop the
-        arenas (order matters: the engine stores raw arena pointers)."""
+        """Clear the engine's residency and pool state, freeing the
+        engine-owned tier arenas."""
         if self._pools is None:
             return
         gpu = sum(len(self.pool_rows(p, 1)) for p in self._pools)
@@ -640,7 +606,6 @@ class Magi2ExpertSource:
               f"across {len(self._pools)} layers")
         self._ws._engine().residency_clear()
         self._pools = None
-        self._pool_device = None
 
     def drain(self) -> None:
         """Job teardown: drop every staging reference first (a delivered

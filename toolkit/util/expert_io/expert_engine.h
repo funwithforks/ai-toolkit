@@ -207,7 +207,7 @@ int ei_residency_get(EiSource *src, uint32_t key_id, uint64_t row,
                      EiResidentSlot *out, char *errbuf, size_t errbuf_len);
 
 /* Drop all residency marks and attached pools (the engine's whole
- * residency/admission state; arenas are caller-owned). */
+ * residency/admission state) and free the engine-owned tier arenas. */
 int ei_residency_clear(EiSource *src, char *errbuf, size_t errbuf_len);
 
 /* CSR census recording (the routing-census debug feed) is OFF by default:
@@ -215,32 +215,32 @@ int ei_residency_clear(EiSource *src, char *errbuf, size_t errbuf_len);
  * untraced run pays nothing for it. enable: nonzero = on. */
 int ei_set_census(EiSource *src, int enable);
 
-/* Attach the pool for one layer: the caller's field keys (registered with
- * ei_add_keys), their byte offsets inside a packed slot, the slot size, the
- * two caller-allocated arenas (raw pointers; a side with budget 0 may pass
- * NULL), and per-tier row budgets. One call at load; the engine then owns
- * membership, slot assignment (cursor: gpu tier first, then cpu overflow,
- * then nothing) and sticky-on-use admission inside the GPU fault path --
- * callers keep no mirror and re-register nothing. Each key may join one
- * pool only. Faults whose key set is not exactly one pool's membership read
- * the fd and admit nothing. */
+/* Attach the pool for one layer: the field keys (registered with
+ * ei_add_keys), their byte offsets inside a packed slot, the slot size, and
+ * per-tier row budgets. The engine allocates and owns both tier arenas;
+ * out_handle is the pool handle used by prefill/rows and returned in
+ * *out_handle. One call at load; the engine then owns membership, slot
+ * assignment (cursor: gpu tier first, then cpu overflow, then nothing) and
+ * sticky-on-use admission inside the GPU fault path -- callers keep no
+ * mirror and re-register nothing. Each key may join one pool only. Faults
+ * whose key set is not exactly one pool's membership read the fd and admit
+ * nothing. */
 int ei_pool_attach(EiSource *src, const uint32_t *key_ids, int n_keys,
                    const uint64_t *field_off, uint64_t slot_bytes,
-                   void *gpu_arena, void *cpu_arena,
                    uint64_t gpu_budget, uint64_t cpu_budget,
-                   char *errbuf, size_t errbuf_len);
+                   int64_t *out_handle, char *errbuf, size_t errbuf_len);
 
 /* Admit explicit rows to one pool side now (the expert_residency_list
  * pre-load): one batched fd read fills the arena slots and marks them.
  * Refuses rows already resident and batches that overflow the budget.
  * Returns the number of rows admitted. */
-int ei_pool_prefill(EiSource *src, const uint32_t *key_ids, int n_keys,
+int ei_pool_prefill(EiSource *src, int64_t pool_handle,
                     const uint64_t *rows, int n_rows, int tier,
                     char *errbuf, size_t errbuf_len);
 
 /* Rows held in one pool side, in admission (slot) order: copies up to cap
- * into rows_out, returns the count, or -1 when this key set has no pool. */
-int ei_pool_rows(EiSource *src, const uint32_t *key_ids, int n_keys, int tier,
+ * into rows_out, returns the count, or -1 when the handle has no pool. */
+int ei_pool_rows(EiSource *src, int64_t pool_handle, int tier,
                  uint64_t *rows_out, int cap,
                  char *errbuf, size_t errbuf_len);
 

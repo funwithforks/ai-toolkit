@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-8"
+#define EI_ABI_VERSION "ei-abi-9"
 
 namespace {
 
@@ -94,6 +94,64 @@ class Engine {
         geoms_.push_back(ks);
         ids_[name] = id;
         return id;
+    }
+
+    std::vector<uint32_t> register_keys(
+        const std::vector<std::tuple<std::string, uint64_t, uint64_t, uint64_t>>
+            &specs) {
+        std::vector<uint32_t> out;
+        std::vector<EiKeySpec> add;
+        std::vector<std::string> add_names;
+        size_t n_new = 0;
+        for (const auto &sp : specs) {
+            const std::string &name = std::get<0>(sp);
+            const uint64_t base_off = std::get<1>(sp);
+            const uint64_t row_bytes = std::get<2>(sp);
+            const uint64_t n_rows = std::get<3>(sp);
+            if (row_bytes == 0 || n_rows == 0) {
+                throw std::runtime_error(
+                    "expert_io: key " + name + " has zero geometry");
+            }
+            auto it = ids_.find(name);
+            if (it != ids_.end()) {
+                const EiKeySpec &ks = geoms_[it->second];
+                if (ks.base_off != base_off || ks.row_bytes != row_bytes ||
+                    ks.n_rows != n_rows) {
+                    throw std::runtime_error(
+                        "expert_io: registered geometry differs from request "
+                        "for " + name);
+                }
+                out.push_back(it->second);
+                continue;
+            }
+            for (const auto &prev : add_names) {
+                if (prev == name) {
+                    throw std::runtime_error(
+                        "expert_io: duplicate key in registration: " + name);
+                }
+            }
+            const uint32_t id =
+                static_cast<uint32_t>(geoms_.size() + n_new);
+            names_.push_back(std::make_unique<std::string>(name));
+            add.push_back(EiKeySpec{id, names_.back()->c_str(), base_off,
+                                    row_bytes, n_rows});
+            add_names.push_back(name);
+            out.push_back(id);
+            n_new++;
+        }
+        if (!add.empty()) {
+            char eb[512];
+            if (ei_add_keys(src(), add.data(), (int)add.size(), eb,
+                            sizeof(eb)) != EI_OK) {
+                for (size_t i = 0; i < add_names.size(); i++) names_.pop_back();
+                throw std::runtime_error(eb);
+            }
+            for (const auto &ks : add) geoms_.push_back(ks);
+            for (size_t i = 0; i < add.size(); i++) {
+                ids_[add_names[i]] = add[i].key_id;
+            }
+        }
+        return out;
     }
 
     /* returns [(key_id, row, uint8 1-D tensor)] */
@@ -312,40 +370,39 @@ class Engine {
     }
 
     /* Pool machinery (the residency tiers' home): attach is the one-time
-     * registration of a layer's field keys, slot offsets, and arena pointers;
-     * admission (sticky-on-use) then runs inside the engine's fault path with
-     * no caller bookkeeping. Arenas stay caller-owned torch tensors. */
-    void pool_attach(const std::vector<uint32_t> &key_ids,
-                     const std::vector<uint64_t> &field_off,
-                     uint64_t slot_bytes, int64_t gpu_ptr, int64_t cpu_ptr,
-                     uint64_t gpu_budget, uint64_t cpu_budget) {
+     * registration of a layer's field keys, slot offsets, and row budgets;
+     * the engine allocates and owns both tier arenas. Admission
+     * (sticky-on-use) runs inside the engine's fault path with no caller
+     * bookkeeping. Returns the pool handle used by prefill/rows. */
+    int64_t pool_attach(const std::vector<uint32_t> &key_ids,
+                        const std::vector<uint64_t> &field_off,
+                        uint64_t slot_bytes, uint64_t gpu_budget,
+                        uint64_t cpu_budget) {
         char eb[512];
+        int64_t handle = 0;
         int rc = ei_pool_attach(
             src(), key_ids.data(), (int)key_ids.size(), field_off.data(),
-            slot_bytes, gpu_ptr ? (void *)(intptr_t)gpu_ptr : nullptr,
-            cpu_ptr ? (void *)(intptr_t)cpu_ptr : nullptr, gpu_budget,
-            cpu_budget, eb, sizeof(eb));
+            slot_bytes, gpu_budget, cpu_budget, &handle, eb, sizeof(eb));
         if (rc != EI_OK) throw std::runtime_error(eb);
+        return handle;
     }
 
-    int pool_prefill(const std::vector<uint32_t> &key_ids,
-                     const std::vector<uint64_t> &rows, int tier) {
+    int pool_prefill(int64_t pool_handle, const std::vector<uint64_t> &rows,
+                     int tier) {
         char eb[512];
-        int rc = ei_pool_prefill(src(), key_ids.data(), (int)key_ids.size(),
-                                 rows.data(), (int)rows.size(), tier, eb,
-                                 sizeof(eb));
+        int rc = ei_pool_prefill(src(), pool_handle, rows.data(),
+                                 (int)rows.size(), tier, eb, sizeof(eb));
         if (rc < 0) throw std::runtime_error(eb);
         return rc;
     }
 
     /* Rows held in one pool side, in admission (slot) order:
-     * (count, rows); count -1 when this key set has no attached pool. */
-    py::tuple pool_rows(const std::vector<uint32_t> &key_ids, int tier) {
+     * (count, rows); count -1 when the handle has no attached pool. */
+    py::tuple pool_rows(int64_t pool_handle, int tier) {
         std::vector<uint64_t> buf(65536);
         char eb[512];
-        int rc = ei_pool_rows(src(), key_ids.data(), (int)key_ids.size(),
-                              tier, buf.data(), (int)buf.size(), eb,
-                              sizeof(eb));
+        int rc = ei_pool_rows(src(), pool_handle, tier, buf.data(),
+                              (int)buf.size(), eb, sizeof(eb));
         if (rc == EI_ERR_INVALID) throw std::runtime_error(eb);
         py::list rows;
         if (rc > 0)
@@ -453,6 +510,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("slab_bytes") = 0, py::arg("ring_depth") = 0)
         .def("ensure_key", &Engine::ensure_key, py::arg("name"),
              py::arg("base_off"), py::arg("row_bytes"), py::arg("n_rows"))
+        .def("register_keys", &Engine::register_keys, py::arg("specs"))
         .def("fault", &Engine::fault, py::arg("key_ids"), py::arg("rows"),
              py::arg("gpu"), py::arg("stream") = 0)
         .def("fault_csr", &Engine::fault_csr, py::arg("key_ids"),
@@ -479,11 +537,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("row"))
         .def("residency_clear", &Engine::residency_clear)
         .def("pool_attach", &Engine::pool_attach, py::arg("key_ids"),
-             py::arg("field_off"), py::arg("slot_bytes"), py::arg("gpu_ptr"),
-             py::arg("cpu_ptr"), py::arg("gpu_budget"), py::arg("cpu_budget"))
-        .def("pool_prefill", &Engine::pool_prefill, py::arg("key_ids"),
+             py::arg("field_off"), py::arg("slot_bytes"),
+             py::arg("gpu_budget"), py::arg("cpu_budget"))
+        .def("pool_prefill", &Engine::pool_prefill, py::arg("pool_handle"),
              py::arg("rows"), py::arg("tier"))
-        .def("pool_rows", &Engine::pool_rows, py::arg("key_ids"),
+        .def("pool_rows", &Engine::pool_rows, py::arg("pool_handle"),
              py::arg("tier"))
         .def("set_census", &Engine::set_census, py::arg("on"))
         .def("backend_name", &Engine::backend_name);

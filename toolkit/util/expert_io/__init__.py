@@ -6,8 +6,8 @@ preadv worker pool, staged in transfer slabs, and delivered to the GPU
 with one cudaMemcpyAsync per chunk. WeightSource.fault / .fault_from_csr
 are the sanctioned entry points; callers hand it key names and row
 indices and receive tensors. It also owns the expert residency tiers:
-the residency record, pool attach (field keys, slot offsets, arena
-pointers, budgets), cursor-based slot assignment and sticky-on-use
+the residency record, engine-owned tier arenas, pool attach (field keys,
+slot offsets, budgets), cursor-based slot assignment and sticky-on-use
 admission inside the fault path -- callers keep no mirror. Slabs remain
 staging (valid only while delivered tensors are alive); no eviction
 anywhere.
@@ -21,7 +21,7 @@ build; the loaded module's abi_version() is verified against it.
 import threading
 from pathlib import Path
 
-ABI_VERSION = "ei-abi-8"
+ABI_VERSION = "ei-abi-9"
 
 _SRC_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = Path(__file__).resolve().parents[3]

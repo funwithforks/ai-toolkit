@@ -913,6 +913,9 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 "address table can address: engine-staged (expert_engine) "
                 "or attached resident tensors (expert_offload=false) -- "
                 "refusing to silently run the loop")
+        if expert_offload and expert_kernel == "kernel" \
+                and source.engine_enabled:
+            source.register_engine_keys()
         _path_reason = {
             "kernel": "grouped nvfp4 tl.dot_scaled kernels",
             "loop": "interim Python row loop",

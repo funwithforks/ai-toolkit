@@ -9,8 +9,9 @@
  * reads execute on worker threads.
  *
  * Slabs are transfer staging: bytes are valid from the fault call that
- * returned the handle until its ei_release. Nothing here implements
- * retention, admission, or any residency policy across calls.
+ * returned the handle until its ei_release. Residency mass and admission
+ * live in the attached engine-owned pools; slabs are never a long-lived
+ * cache.
  *
  * Read scope is exact byte arithmetic the caller registered (row r of a
  * region = [base_off + r*row_bytes, +row_bytes)); the engine parses no
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -222,14 +224,14 @@ struct EiKeyResidency {
 };
 
 /* One attached pool: a layer's field keys sharing slot offsets inside two
- * caller-allocated arenas. Cursors fill slot k in admission order: the
- * first gpu_budget rows pack into gpu VRAM, the next cpu_budget into
- * pinned host. A faulted row with cursor room sticks (copied from its
- * completed slab, marked resident); when both are full the miss stays
- * transient and nothing further is considered. No eviction. */
+ * engine-owned arenas. Cursors fill slot k in admission order: the first
+ * gpu_budget rows pack into gpu VRAM, the next cpu_budget into pinned
+ * host. A faulted row with cursor room sticks (copied from its completed
+ * slab, marked resident); when both are full the miss stays transient and
+ * nothing further is considered. No eviction. */
 struct EiPool {
-    void *gpu = nullptr;   /* budget-slot_bytes VRAM arena */
-    void *cpu = nullptr;   /* budget-slot_bytes pinned arena */
+    void *gpu = nullptr;   /* budget-slot_bytes VRAM arena (engine-owned) */
+    void *cpu = nullptr;   /* budget-slot_bytes pinned arena (engine-owned) */
     std::vector<uint32_t> key_ids;
     std::vector<uint64_t> field_off;  /* byte offset of each key in a slot */
     uint64_t slot_bytes = 0;
@@ -303,6 +305,22 @@ static EiPool *pool_for(EiSource *s, const uint32_t *key_ids, int n_keys) {
         if (j == s->pool_index.end() || j->second != it->second) return nullptr;
     }
     return &s->pool_list[it->second];
+}
+
+static EiPool *pool_by_handle(EiSource *s, int64_t handle) {
+    if (handle <= 0 || (uint64_t)handle > s->pool_list.size()) return nullptr;
+    return &s->pool_list[(size_t)handle - 1];
+}
+
+static void free_pool_arenas(EiPool &pl) {
+    if (pl.gpu) {
+        cudaFree(pl.gpu);
+        pl.gpu = nullptr;
+    }
+    if (pl.cpu) {
+        cudaFreeHost(pl.cpu);
+        pl.cpu = nullptr;
+    }
 }
 
 /* Index of key_id within its pool's field order (-1 when absent); field_off
@@ -1148,6 +1166,9 @@ void ei_close(EiSource *s) {
         delete c;
     }
     s->chunks.clear();
+    for (auto &pl : s->pool_list) free_pool_arenas(pl);
+    s->pool_list.clear();
+    s->pool_index.clear();
     for (Slab *sl : s->cpu_free) {
         free(sl->host);
         delete sl;
@@ -1477,10 +1498,7 @@ int ei_residency_get(EiSource *s, uint32_t key_id, uint64_t row,
 
 int ei_residency_clear(EiSource *s, char *eb, size_t ebn) {
     if (!s) return EI_ERR_INVALID;
-    /* drop attached pools too: the cursors and row lists are pool state,
-     * and a fault must never admit into arenas the caller has released.
-     * Marks created outside any pool (direct ei_residency_set) die here as
-     * before. */
+    for (auto &pl : s->pool_list) free_pool_arenas(pl);
     s->residency.clear();
     s->pool_list.clear();
     s->pool_index.clear();
@@ -1495,20 +1513,38 @@ int ei_set_census(EiSource *s, int on) {
 
 int ei_pool_attach(EiSource *s, const uint32_t *key_ids, int n_keys,
                    const uint64_t *field_off, uint64_t slot_bytes,
-                   void *gpu_arena, void *cpu_arena, uint64_t gpu_budget,
-                   uint64_t cpu_budget, char *eb, size_t ebn) {
+                   uint64_t gpu_budget, uint64_t cpu_budget,
+                   int64_t *out_handle, char *eb, size_t ebn) {
     if (!s || n_keys <= 0 || !key_ids || !field_off || slot_bytes == 0 ||
-        (gpu_budget + cpu_budget) == 0 ||
-        (gpu_budget > 0 && !gpu_arena) || (cpu_budget > 0 && !cpu_arena)) {
+        (gpu_budget + cpu_budget) == 0 || !out_handle) {
         if (eb && ebn)
             snprintf(eb, ebn,
                      "expert_io: %s: ei_pool_attach: bad arguments",
                      s ? s->label.c_str() : "none");
         return EI_ERR_INVALID;
     }
+    if ((gpu_budget > 0 && slot_bytes > std::numeric_limits<size_t>::max() /
+                                         gpu_budget) ||
+        (cpu_budget > 0 && slot_bytes > std::numeric_limits<size_t>::max() /
+                                         cpu_budget)) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: ei_pool_attach: arena size overflow",
+                     s->label.c_str());
+        return EI_ERR_INVALID;
+    }
     std::lock_guard<std::mutex> lk(s->mu);
     EiPool pl;
     for (int i = 0; i < n_keys; i++) {
+        for (int j = 0; j < i; j++) {
+            if (key_ids[j] == key_ids[i]) {
+                if (eb && ebn)
+                    snprintf(eb, ebn,
+                             "expert_io: %s: pool attach: duplicate key_id %u",
+                             s->label.c_str(), key_ids[i]);
+                return EI_ERR_INVALID;
+            }
+        }
         auto it = s->key_index.find(key_ids[i]);
         if (it == s->key_index.end()) {
             if (eb && ebn)
@@ -1540,36 +1576,62 @@ int ei_pool_attach(EiSource *s, const uint32_t *key_ids, int n_keys,
         pl.key_ids.push_back(key_ids[i]);
         pl.field_off.push_back(field_off[i]);
     }
-    pl.gpu = gpu_arena;
-    pl.cpu = cpu_arena;
     pl.slot_bytes = slot_bytes;
     pl.gpu_budget = gpu_budget;
     pl.cpu_budget = cpu_budget;
+    if (gpu_budget > 0) {
+        const size_t bytes = (size_t)slot_bytes * (size_t)gpu_budget;
+        cudaError_t ce = cudaMalloc(&pl.gpu, bytes);
+        if (ce != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: pool gpu arena %.2f GiB: %s",
+                         s->label.c_str(), (double)bytes / (1024.0 * 1024.0 * 1024.0),
+                         cudaGetErrorString(ce));
+            return EI_ERR_CUDA;
+        }
+    }
+    if (cpu_budget > 0) {
+        const size_t bytes = (size_t)slot_bytes * (size_t)cpu_budget;
+        cudaError_t ce = cudaHostAlloc(&pl.cpu, bytes, cudaHostAllocDefault);
+        if (ce != cudaSuccess) {
+            free_pool_arenas(pl);
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: pool cpu arena %.2f GiB: %s",
+                         s->label.c_str(), (double)bytes / (1024.0 * 1024.0 * 1024.0),
+                         cudaGetErrorString(ce));
+            return EI_ERR_CUDA;
+        }
+    }
     size_t idx = s->pool_list.size();
     s->pool_list.push_back(std::move(pl));
     for (uint32_t kid : s->pool_list[idx].key_ids)
         s->pool_index[kid] = idx;
+    *out_handle = (int64_t)(idx + 1);
     return EI_OK;
 }
 
-int ei_pool_prefill(EiSource *s, const uint32_t *key_ids, int n_keys,
+int ei_pool_prefill(EiSource *s, int64_t pool_handle,
                     const uint64_t *rows, int n_rows, int tier, char *eb,
                     size_t ebn) {
-    if (!s || n_keys <= 0 || !key_ids || tier < 1 || tier > 2) {
+    if (!s || tier < 1 || tier > 2 || n_rows < 0 ||
+        (n_rows > 0 && !rows)) {
         if (eb && ebn)
             snprintf(eb, ebn, "expert_io: %s: ei_pool_prefill: bad arguments",
                      s ? s->label.c_str() : "none");
         return EI_ERR_INVALID;
     }
-    EiPool *pl = pool_for(s, key_ids, n_keys);
+    EiPool *pl = pool_by_handle(s, pool_handle);
     if (!pl) {
         if (eb && ebn)
             snprintf(eb, ebn,
-                     "expert_io: %s: pool prefill: no pool attached for these "
-                     "keys (call ei_pool_attach first)",
-                     s->label.c_str());
+                     "expert_io: %s: pool prefill: no pool for handle %lld",
+                     s->label.c_str(), (long long)pool_handle);
         return EI_ERR_INVALID;
     }
+    const uint32_t *key_ids = pl->key_ids.data();
+    const int n_keys = (int)pl->key_ids.size();
     std::vector<uint64_t> rset;
     for (int i = 0; i < n_rows; i++) rset.push_back(rows[i]);
     std::sort(rset.begin(), rset.end());
@@ -1678,16 +1740,15 @@ int ei_pool_prefill(EiSource *s, const uint32_t *key_ids, int n_keys,
     return (int)rset.size();
 }
 
-int ei_pool_rows(EiSource *s, const uint32_t *key_ids, int n_keys, int tier,
+int ei_pool_rows(EiSource *s, int64_t pool_handle, int tier,
                  uint64_t *rows_out, int cap, char *eb, size_t ebn) {
-    if (!s || n_keys <= 0 || !key_ids || tier < 1 || tier > 2 || !rows_out ||
-        cap <= 0) {
+    if (!s || tier < 1 || tier > 2 || !rows_out || cap <= 0) {
         if (eb && ebn)
             snprintf(eb, ebn, "expert_io: %s: ei_pool_rows: bad arguments",
                      s ? s->label.c_str() : "none");
         return EI_ERR_INVALID;
     }
-    EiPool *pl = pool_for(s, key_ids, n_keys);
+    EiPool *pl = pool_by_handle(s, pool_handle);
     if (!pl) return -1;
     const std::vector<uint64_t> &v = tier == 1 ? pl->gpu_rows : pl->cpu_rows;
     int n = (int)std::min((size_t)cap, v.size());

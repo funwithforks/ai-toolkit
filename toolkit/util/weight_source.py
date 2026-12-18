@@ -294,9 +294,39 @@ class WeightSource:
             self._ei_engine = eng
         return eng
 
+    def _engine_register_many(self, keys):
+        """Register a whole key set in one engine call; returns
+        [(key_id, meta, row_bytes)] in input order."""
+        specs = []
+        metas = []
+        for key in keys:
+            meta = self.tensor_meta(key)
+            if not meta.shape:
+                raise ValueError(f"fault: {key} is a scalar, has no rows")
+            row_elems = 1
+            for d in meta.shape[1:]:
+                row_elems *= d
+            row_bytes = row_elems * _SFT_ELEM_SIZES[meta.dtype]
+            base_off = self.data_start + meta.data_offsets[0]
+            specs.append((key, base_off, row_bytes, meta.shape[0]))
+            metas.append((key, meta, row_bytes))
+        ids = self._engine().register_keys(specs)
+        cache = getattr(self, "_engine_registered", None)
+        if cache is None:
+            cache = self._engine_registered = {}
+        out = []
+        for (key, meta, row_bytes), kid in zip(metas, ids):
+            entry = (int(kid), meta, row_bytes)
+            cache[key] = entry
+            out.append(entry)
+        return out
+
     def _engine_register(self, key: str):
         """Register one expert key's geometry; returns
         (key_id, meta, row_bytes)."""
+        cache = getattr(self, "_engine_registered", None)
+        if cache is not None and key in cache:
+            return cache[key]
         meta = self.tensor_meta(key)
         if not meta.shape:
             raise ValueError(f"fault: {key} is a scalar, has no rows")
