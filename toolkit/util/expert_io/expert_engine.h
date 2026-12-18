@@ -212,8 +212,15 @@ int ei_residency_clear(EiSource *src, char *errbuf, size_t errbuf_len);
 
 /* CSR census recording (the routing-census debug feed) is OFF by default:
  * the fault path writes the per-key-set record only while enabled, so an
- * untraced run pays nothing for it. enable: nonzero = on. */
+ * untraced run pays nothing for it. enable: nonzero = on (clears the
+ * previous forward's records). */
 int ei_set_census(EiSource *src, int enable);
+
+/* Snapshot access to the recorded CSR census records. */
+int ei_census_count(EiSource *src);
+int ei_census_get(EiSource *src, int idx, uint32_t *keys, int max_keys,
+                  int *n_keys, uint64_t *rows, int max_rows, int *n_rows,
+                  char *errbuf, size_t errbuf_len);
 
 /* Attach the pool for one layer: the field keys (registered with
  * ei_add_keys), their byte offsets inside a packed slot, the slot size, and

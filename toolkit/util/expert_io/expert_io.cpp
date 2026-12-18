@@ -1686,6 +1686,37 @@ int ei_residency_clear(EiSource *s, char *eb, size_t ebn) {
 int ei_set_census(EiSource *s, int on) {
     if (!s) return EI_ERR_INVALID;
     s->census_on = on != 0;
+    if (on) s->csr_census.clear();
+    return EI_OK;
+}
+
+int ei_census_count(EiSource *s) {
+    if (!s) return 0;
+    return (int)s->csr_census.size();
+}
+
+int ei_census_get(EiSource *s, int idx, uint32_t *keys, int max_keys,
+                  int *n_keys, uint64_t *rows, int max_rows, int *n_rows,
+                  char *eb, size_t ebn) {
+    if (!s || idx < 0 || (size_t)idx >= s->csr_census.size() || !n_keys ||
+        !n_rows) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: bad census index",
+                     s ? s->label.c_str() : "none");
+        return EI_ERR_INVALID;
+    }
+    auto it = s->csr_census.begin();
+    std::advance(it, idx);
+    *n_keys = (int)it->first.size();
+    *n_rows = (int)it->second.size();
+    if (max_keys > 0 && keys) {
+        int nk = std::min(*n_keys, max_keys);
+        for (int i = 0; i < nk; i++) keys[i] = it->first[i];
+    }
+    if (max_rows > 0 && rows) {
+        int nr = std::min(*n_rows, max_rows);
+        for (int i = 0; i < nr; i++) rows[i] = it->second[i];
+    }
     return EI_OK;
 }
 

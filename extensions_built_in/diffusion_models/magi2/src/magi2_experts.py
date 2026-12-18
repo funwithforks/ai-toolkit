@@ -400,24 +400,17 @@ class Magi2ExpertSource:
         nf = len(self.expert_field_names())
         return table[:n_active * nf], rowmap, n_active, keep
 
-    def engine_csr_rows(self, moe_prefix: str):
-        """Active rows of the layer's most recent CSR fault, read back
-        from the engine's census (routing-census tracing only; the fault
-        path itself never consults the host copy)."""
-        lay = self._blob_layout()
-        if lay is not None:
-            keys = [f"{moe_prefix}.{BLOB_LEAF}"]
-        else:
-            keys = [f"{moe_prefix}.{b}{x}" for b in _EXPERT_BASES
-                    for x in _EXPERT_SUFFIXES]
-        eng = self._ws._engine()
-        key_ids = [self._ws._engine_register(k)[0] for k in keys]
-        rc, rows = eng.csr_census(key_ids)
-        if rc < 0:
-            raise RuntimeError(
-                f"magi2: engine census has no record for {moe_prefix} "
-                f"(rc {rc}); a CSR fault must run before reading it")
-        return [int(r) for r in rows]
+    def drain_census(self) -> dict:
+        """All layer census records of the last forward, drained in one
+        call from the engine (prefix -> active rows)."""
+        eng = getattr(self._ws, "_ei_engine", None)
+        if eng is None:
+            return {}
+        out = {}
+        for key_name, rows in eng.drain_census():
+            prefix = key_name.rsplit(".", 1)[0] if "." in key_name else key_name
+            out[prefix] = [int(r) for r in rows]
+        return out
 
     def set_census(self, on: bool) -> None:
         """Arm/disarm the engine's CSR census recording (the routing-trace

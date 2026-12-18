@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-10"
+#define EI_ABI_VERSION "ei-abi-11"
 
 namespace {
 
@@ -516,6 +516,31 @@ class Engine {
             throw std::runtime_error("expert_io: ei_set_census: no source");
     }
 
+    py::list drain_census() {
+        py::list out;
+        int n = ei_census_count(src());
+        for (int idx = 0; idx < n; idx++) {
+            int nk = 0, nr = 0;
+            char eb[512];
+            if (ei_census_get(src(), idx, nullptr, 0, &nk, nullptr, 0, &nr,
+                              eb, sizeof(eb)) != EI_OK)
+                throw std::runtime_error(eb);
+            std::vector<uint32_t> keys((size_t)(nk > 0 ? nk : 0));
+            std::vector<uint64_t> rows((size_t)(nr > 0 ? nr : 0));
+            if (ei_census_get(src(), idx, keys.data(), nk, &nk, rows.data(),
+                              nr, &nr, eb, sizeof(eb)) != EI_OK)
+                throw std::runtime_error(eb);
+            if (nk <= 0) continue;
+            uint32_t kid = keys[0];
+            std::string name = kid < names_.size() ? *names_[kid]
+                                                   : std::to_string(kid);
+            py::list rowlist;
+            for (uint64_t r : rows) rowlist.append((int64_t)r);
+            out.append(py::make_tuple(name, rowlist));
+        }
+        return out;
+    }
+
     std::string backend_name() { return ei_backend_name(src()); }
 
   private:
@@ -650,5 +675,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("pool_rows", &Engine::pool_rows, py::arg("pool_handle"),
              py::arg("tier"))
         .def("set_census", &Engine::set_census, py::arg("on"))
+        .def("drain_census", &Engine::drain_census)
         .def("backend_name", &Engine::backend_name);
 }

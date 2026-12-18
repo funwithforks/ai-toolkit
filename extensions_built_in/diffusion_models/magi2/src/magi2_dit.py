@@ -1940,21 +1940,7 @@ class CoreMultiHeadMoE(nn.Module):
             return self._host_kernel_supply(expert_offsets, device)
         table, rowmap, n_staged, keep = src.kernel_tables(self.expert_prefix,
                                                           device)
-        self._record_route_bitmap_engine(src)
         return table, rowmap, n_staged, keep
-
-    def _record_route_bitmap_engine(self, src) -> None:
-        """Per-step routing census on the engine arm, read from the
-        engine's CSR record (this arm has no host active list, and the
-        census must not create one). No-op outside a traced call."""
-        data = _ROUTE_COLLECTOR["data"]
-        if data is None:
-            return
-        he = self.flatten_num_experts
-        bm = bytearray((he + 7) // 8)
-        for e in src.engine_csr_rows(self.expert_prefix):
-            bm[e >> 3] |= 1 << (e & 7)
-        data[self.expert_prefix] = bytes(bm)
 
     def _resident_kernel_supply(self, device, expert_offsets=None):
         """Resident/attached arm: full-expert placement table built once

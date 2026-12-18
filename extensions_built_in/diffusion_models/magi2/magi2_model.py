@@ -773,6 +773,20 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
             from .src.magi2_moe_kernels import _check_err
             _check_err(err)
             err.zero_()
+        if trace and layers is not None and src is not None:
+            census = src.drain_census()
+            if census:
+                from .src.magi2_dit import CoreMultiHeadMoE
+                he = next((m.flatten_num_experts for m in self.model.modules()
+                           if isinstance(m, CoreMultiHeadMoE)), None)
+                for prefix, rows in census.items():
+                    if he is None:
+                        break
+                    bm = bytearray((he + 7) // 8)
+                    for e in rows:
+                        if 0 <= e < he:
+                            bm[e >> 3] |= 1 << (e & 7)
+                    layers[prefix] = bytes(bm)
         if trace and layers is not None:
             self._route_call = getattr(self, "_route_call", 0) + 1
             _enqueue_route_record(
