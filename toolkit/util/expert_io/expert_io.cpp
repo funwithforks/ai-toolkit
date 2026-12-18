@@ -348,6 +348,7 @@ struct EiSource {
     void *req_dev = nullptr;
     size_t req_cap = 0;
     uint64_t req_seq = 0;
+    cudaEvent_t prep_ev = nullptr;
     int debug_max_active = 0;  /* debug probe cap per CSR fault; 0 = off */
     EiStats stats{};
 
@@ -1797,6 +1798,7 @@ void ei_close(EiSource *s) {
         delete sl;
     }
     if (s->req_host) cudaFreeHost(s->req_host);
+    if (s->prep_ev) cudaEventDestroy(s->prep_ev);
     for (int i = 0; i < kTableSlots; i++) {
         if (s->tab_slots[i].host) cudaFreeHost(s->tab_slots[i].host);
         if (s->tab_slots[i].ev) cudaEventDestroy(s->tab_slots[i].ev);
@@ -1893,17 +1895,33 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     }
     s->stats.prep_launch += ei_now_s() - dbg_t;
     dbg_t = ei_now_s();
-    for (;;) {
-        uint64_t got = __atomic_load_n(&rhost->ready_seq, __ATOMIC_ACQUIRE);
-        if (got == seq) break;
-        cudaError_t q = cudaStreamQuery(prep_stream);
-        if (q != cudaErrorNotReady && q != cudaSuccess) {
+    if (!s->prep_ev) {
+        if (cudaEventCreateWithFlags(&s->prep_ev, cudaEventDisableTiming) !=
+            cudaSuccess) {
             if (eb && ebn)
-                snprintf(eb, ebn, "expert_io: %s: CSR prep stream: %s",
-                         s->label.c_str(), cudaGetErrorString(q));
+                snprintf(eb, ebn, "expert_io: %s: CSR prep event: %s",
+                         s->label.c_str(), cudaGetErrorString(cudaGetLastError()));
             return EI_ERR_CUDA;
         }
-        std::this_thread::yield();
+    }
+    if (cudaEventRecord(s->prep_ev, prep_stream) != cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: CSR prep event record: %s",
+                     s->label.c_str(), cudaGetErrorString(cudaGetLastError()));
+        return EI_ERR_CUDA;
+    }
+    cudaError_t prep_ce = cudaEventSynchronize(s->prep_ev);
+    if (prep_ce != cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: CSR prep stream: %s",
+                     s->label.c_str(), cudaGetErrorString(prep_ce));
+        return EI_ERR_CUDA;
+    }
+    if (__atomic_load_n(&rhost->ready_seq, __ATOMIC_ACQUIRE) != seq) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: CSR prep sequence missing",
+                     s->label.c_str());
+        return EI_ERR_CUDA;
     }
     s->stats.prep_wait += ei_now_s() - dbg_t;
     dbg_t = ei_now_s();
