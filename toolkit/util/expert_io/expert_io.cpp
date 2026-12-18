@@ -219,6 +219,12 @@ struct CensusRecord {
     uint32_t n_rows = 0;
 };
 
+struct ReadyBatch {
+    int stage0 = 0;
+    int n_stages = 0;
+    cudaEvent_t ev = nullptr;
+};
+
 struct AsyncBatch {
     EiSource *src = nullptr;
     uint64_t id = 0;
@@ -228,6 +234,9 @@ struct AsyncBatch {
     int n_fields = 0;
     const LayerDesc *layer = nullptr;
     bool complete_rows = false;
+    bool streaming = false;
+    std::deque<ReadyBatch> ready_batches;
+    bool batch_done = false;
     std::vector<uint32_t> key_ids;
     std::vector<uint64_t> field_off, field_len;
     const void *gather_ids_dev = nullptr;
@@ -671,7 +680,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                    int64_t n_experts = 0, int *n_active_out = nullptr,
                    const uint64_t *field_off = nullptr,
                    const uint64_t *field_len = nullptr, int n_fields = 0,
-                   bool complete_rows_allowed = false) {
+                   bool complete_rows_allowed = false,
+                   AsyncBatch *async_sink = nullptr) {
     *n_out = 0;
     if (n_keys <= 0 || n_rows == 0) return EI_OK;
     EiPhaseTimer dbg_total(s->stats.fault_total);
@@ -915,6 +925,16 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                     break;
                 }
     }
+    if (complete_rows_allowed && !complete_rows) {
+        rollback_admissions();
+        *n_out = 0;
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: streaming requires complete-row normal "
+                     "plans with table output",
+                     s->label.c_str());
+        return EI_ERR_INVALID;
+    }
     bool pack_error = false;
     if (complete_rows) {
         std::vector<uint64_t> row_bytes((size_t)n_rows, 0);
@@ -1068,6 +1088,224 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         rollback_admissions();
         *n_out = 0;
         return rc;
+    }
+
+    auto emit_table = [&]() -> int {
+        if (!table_dev) return EI_OK;
+        EiPhaseTimer tbl_timer(s->stats.table);
+
+        if (!is_gpu || n_keys <= 0 || n_experts <= 0 || !rowmap_dev ||
+            (n_fields > 0 &&
+             (n_keys != 1 || !field_off || !field_len))) {
+            snprintf(eb, ebn,
+                     "expert_io: %s: csr tables need gpu target, keys, "
+                     "rowmap_dev, n_experts > 0",
+                     s->label.c_str());
+            return EI_ERR_INVALID;
+        }
+        const int out_fields = n_fields > 0 ? n_fields : n_keys;
+        size_t tbytes = (size_t)n_rows * out_fields * 2 * sizeof(int64_t);
+        size_t need = tbytes + (size_t)n_experts * sizeof(int32_t);
+        EiSource::TableSlot &slot = s->tab_slots[s->tab_next % kTableSlots];
+        s->tab_next++;
+        if (slot.ev && slot.in_use) {
+            double dbg_tw = ei_now_s();
+            cudaError_t ce = cudaEventSynchronize(slot.ev);
+            s->stats.tab_wait += ei_now_s() - dbg_tw;
+            if (ce != cudaSuccess) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: table slot wait: %s",
+                         s->label.c_str(), cudaGetErrorString(ce));
+                return EI_ERR_CUDA;
+            }
+            slot.in_use = false;
+        }
+        if (slot.cap < need) {
+            if (slot.host) cudaFreeHost(slot.host);
+            slot.host = nullptr;
+            slot.cap = 0;
+            if (cudaHostAlloc(&slot.host, need,
+                              cudaHostAllocDefault) != cudaSuccess) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: table scratch alloc failed",
+                         s->label.c_str());
+                return EI_ERR_CUDA;
+            }
+            slot.cap = need;
+        }
+        if (!slot.ev) {
+            if (cudaEventCreateWithFlags(&slot.ev, cudaEventDisableTiming) !=
+                cudaSuccess) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: table slot event failed",
+                         s->label.c_str());
+                return EI_ERR_CUDA;
+            }
+        }
+        int64_t *tt = static_cast<int64_t *>(slot.host);
+        int32_t *rm = reinterpret_cast<int32_t *>(
+            static_cast<char *>(slot.host) + tbytes);
+        memset(tt, 0, tbytes);
+        for (int64_t i = 0; i < n_experts; i++) rm[i] = -1;
+        std::vector<int32_t> dense((size_t)n_experts, -1);
+        for (int i = 0; i < n_rows; i++) {
+            const uint64_t r = rows[i];
+            if ((r >= (uint64_t)n_experts) ||
+                (i && rows[i - 1] >= r)) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: csr tables rows must ascend "
+                         "uniquely within [0,%lld)",
+                         s->label.c_str(), (long long)n_experts);
+                return EI_ERR_INVALID;
+            }
+            dense[(size_t)r] = i;
+            rm[r] = i;
+        }
+        std::vector<uint64_t> field_row_bytes((size_t)n_keys);
+        for (int f = 0; f < n_keys; f++)
+            field_row_bytes[(size_t)f] =
+                s->keys[s->key_index[key_ids[f]]].row_bytes;
+        auto field_pos = [&](uint32_t kid) {
+            for (int i = 0; i < n_keys; i++)
+                if (key_ids[i] == kid) return i;
+            return -1;
+        };
+        std::vector<std::pair<uint64_t, uint64_t>> blob_rows;
+        if (n_fields > 0)
+            blob_rows.assign((size_t)n_rows, {0, 0});
+        auto place = [&](uint64_t row, uint32_t kid, uint64_t addr,
+                         uint64_t len) -> bool {
+            if (row >= (uint64_t)n_experts) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: csr tables row %llu out of range "
+                         "[0,%lld)",
+                         s->label.c_str(), (unsigned long long)row,
+                         (long long)n_experts);
+                return false;
+            }
+            const int32_t idx = dense[(size_t)row];
+            if (idx < 0) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: csr tables row %llu not active",
+                         s->label.c_str(), (unsigned long long)row);
+                return false;
+            }
+            if (n_fields > 0) {
+                blob_rows[(size_t)idx] = {addr, len};
+                return true;
+            }
+            const int f = field_pos(kid);
+            if (f < 0) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: csr tables key_id %u not in key list",
+                         s->label.c_str(), kid);
+                return false;
+            }
+            const size_t ti = ((size_t)idx * out_fields + (size_t)f) * 2;
+            tt[ti] = (int64_t)addr;
+            tt[ti + 1] = (int64_t)len;
+            return true;
+        };
+        for (Chunk *c : batch) {
+            for (size_t k = 0; k < c->entries.size(); k++) {
+                auto &e = c->entries[k];
+                const uint64_t addr = !c->entry_addrs.empty()
+                                          ? c->entry_addrs[k]
+                                          : (uint64_t)(uintptr_t)c->slab->dev +
+                                                e.offset_in_slab;
+                if (!place(e.row, e.key_id, addr, e.length)) {
+                        return EI_ERR_INVALID;
+                }
+            }
+        }
+        for (size_t i = 0; i < res_entries.size(); i++) {
+            auto &e = res_entries[i];
+            if (!place(e.row, e.key_id, res_addrs[i], e.length)) {
+                return EI_ERR_INVALID;
+            }
+        }
+        for (int i = 0; i < n_rows; i++) {
+            const uint64_t r = rows[i];
+            if (n_fields > 0) {
+                const auto &blob = blob_rows[(size_t)i];
+                if (!blob.first || blob.second == 0) {
+                    snprintf(eb, ebn,
+                             "expert_io: %s: csr blob row %llu unplaced",
+                             s->label.c_str(), (unsigned long long)r);
+                        return EI_ERR_INVALID;
+                }
+                for (int f = 0; f < n_fields; f++) {
+                    if (field_off[f] > blob.second ||
+                        blob.second - field_off[f] < field_len[f]) {
+                        snprintf(eb, ebn,
+                                 "expert_io: %s: csr blob row %llu field %d "
+                                 "exceeds slot (%llu + %llu > %llu)",
+                                 s->label.c_str(), (unsigned long long)r, f,
+                                 (unsigned long long)field_off[f],
+                                 (unsigned long long)field_len[f],
+                                 (unsigned long long)blob.second);
+                                return EI_ERR_INVALID;
+                    }
+                    tt[((size_t)i * out_fields + f) * 2] =
+                        (int64_t)(blob.first + field_off[f]);
+                    tt[((size_t)i * out_fields + f) * 2 + 1] =
+                        (int64_t)field_len[f];
+                }
+            } else {
+                for (int f = 0; f < n_keys; f++) {
+                    const size_t ti = ((size_t)i * out_fields + f) * 2;
+                    const uint64_t addr = (uint64_t)tt[ti];
+                    const uint64_t len = (uint64_t)tt[ti + 1];
+                    const uint64_t expect = field_row_bytes[(size_t)f];
+                    if (!addr || len != expect) {
+                        snprintf(eb, ebn,
+                                 "expert_io: %s: csr tables row %llu field %d "
+                                 "(key %s) unplaced or length %llu != row_bytes "
+                                 "%llu",
+                                 s->label.c_str(), (unsigned long long)r, f,
+                                 ename(s, key_ids[f]).c_str(),
+                                 (unsigned long long)len,
+                                 (unsigned long long)expect);
+                                return EI_ERR_INVALID;
+                    }
+                }
+            }
+        }
+        cudaError_t t1 = cudaMemcpyAsync(table_dev, tt, tbytes,
+                                         cudaMemcpyHostToDevice, stream);
+        cudaError_t t2 = cudaMemcpyAsync(rowmap_dev, rm,
+                                         (size_t)n_experts * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, stream);
+        cudaError_t t3 = cudaGetLastError();
+        if (t1 != cudaSuccess || t2 != cudaSuccess || t3 != cudaSuccess) {
+            snprintf(eb, ebn, "expert_io: %s: kernel table H2D: %s",
+                     s->label.c_str(),
+                     cudaGetErrorString(t1 != cudaSuccess
+                                            ? t1
+                                            : (t2 != cudaSuccess ? t2 : t3)));
+            return EI_ERR_CUDA;
+        }
+        if (cudaEventRecord(slot.ev, stream) != cudaSuccess) {
+            snprintf(eb, ebn, "expert_io: %s: table slot event record: %s",
+                     s->label.c_str(),
+                     cudaGetErrorString(cudaGetLastError()));
+            return EI_ERR_CUDA;
+        }
+        slot.in_use = true;
+        if (n_active_out) *n_active_out = n_rows;
+            return EI_OK;
+    };
+
+    bool table_emitted = false;
+    if (async_sink) {
+        int trc = emit_table();
+        if (trc != EI_OK) {
+            unwind(false);
+            rollback_admissions();
+            *n_out = 0;
+            return trc;
+        }
+        table_emitted = true;
     }
 
     s->stats.chunks += (uint64_t)batch.size();
@@ -1226,6 +1464,19 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 mark_resident(s, e.key_id, e.row, 2, dst, e.length);
             }
         }
+        if (async_sink) {
+            if (c->n_stages <= 0 || !c->ev) {
+                abort = true;
+                rc = EI_ERR_CUDA;
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(async_sink->mu);
+                async_sink->ready_batches.push_back(
+                    ReadyBatch{c->stage0, c->n_stages, c->ev});
+            }
+            async_sink->cv.notify_all();
+        }
     }
     /* if we aborted, drain every remaining chunk so no worker/ring entry
      * references freed jobs, then unwind everything */
@@ -1279,227 +1530,14 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     s->stats.publish += ei_now_s() - dbg_t;
     dbg_t = ei_now_s();
 
-    /* ---- kernel table emission (router hand-off contract; CSR callers
-     * only): row-major (addr, len) per staged row x key_ids field order,
-     * plus the dense-slot rowmap, written to device in this pass. The
-     * grouped kernels read these and expert_offsets directly; no host-side
-     * re-derivation exists on this path. Every (row, field) must be
-     * placed -- a gap is EI_ERR_INVALID, never a silent hole. ---- */
-    if (table_dev) {
-        if (!is_gpu || n_keys <= 0 || n_experts <= 0 || !rowmap_dev ||
-            (n_fields > 0 &&
-             (n_keys != 1 || !field_off || !field_len))) {
-            snprintf(eb, ebn,
-                     "expert_io: %s: csr tables need gpu target, keys, "
-                     "rowmap_dev, n_experts > 0",
-                     s->label.c_str());
+    if (!table_emitted && table_dev) {
+        int table_rc = emit_table();
+        if (table_rc != EI_OK) {
             cleanup_published();
-            return EI_ERR_INVALID;
+            return table_rc;
         }
-        const int out_fields = n_fields > 0 ? n_fields : n_keys;
-        size_t tbytes = (size_t)n_rows * out_fields * 2 * sizeof(int64_t);
-        size_t need = tbytes + (size_t)n_experts * sizeof(int32_t);
-        EiSource::TableSlot &slot = s->tab_slots[s->tab_next % kTableSlots];
-        s->tab_next++;
-        if (slot.ev && slot.in_use) {
-            double dbg_tw = ei_now_s();
-            cudaError_t ce = cudaEventSynchronize(slot.ev);
-            s->stats.tab_wait += ei_now_s() - dbg_tw;
-            if (ce != cudaSuccess) {
-                snprintf(eb, ebn,
-                         "expert_io: %s: table slot wait: %s",
-                         s->label.c_str(), cudaGetErrorString(ce));
-                cleanup_published();
-                return EI_ERR_CUDA;
-            }
-            slot.in_use = false;
-        }
-        if (slot.cap < need) {
-            if (slot.host) cudaFreeHost(slot.host);
-            slot.host = nullptr;
-            slot.cap = 0;
-            if (cudaHostAlloc(&slot.host, need,
-                              cudaHostAllocDefault) != cudaSuccess) {
-                snprintf(eb, ebn,
-                         "expert_io: %s: table scratch alloc failed",
-                         s->label.c_str());
-                cleanup_published();
-                return EI_ERR_CUDA;
-            }
-            slot.cap = need;
-        }
-        if (!slot.ev) {
-            if (cudaEventCreateWithFlags(&slot.ev, cudaEventDisableTiming) !=
-                cudaSuccess) {
-                snprintf(eb, ebn,
-                         "expert_io: %s: table slot event failed",
-                         s->label.c_str());
-                cleanup_published();
-                return EI_ERR_CUDA;
-            }
-        }
-        int64_t *tt = static_cast<int64_t *>(slot.host);
-        int32_t *rm = reinterpret_cast<int32_t *>(
-            static_cast<char *>(slot.host) + tbytes);
-        memset(tt, 0, tbytes);
-        for (int64_t i = 0; i < n_experts; i++) rm[i] = -1;
-        std::vector<int32_t> dense((size_t)n_experts, -1);
-        for (int i = 0; i < n_rows; i++) {
-            const uint64_t r = rows[i];
-            if ((r >= (uint64_t)n_experts) ||
-                (i && rows[i - 1] >= r)) {
-                snprintf(eb, ebn,
-                         "expert_io: %s: csr tables rows must ascend "
-                         "uniquely within [0,%lld)",
-                         s->label.c_str(), (long long)n_experts);
-                cleanup_published();
-                return EI_ERR_INVALID;
-            }
-            dense[(size_t)r] = i;
-            rm[r] = i;
-        }
-        std::vector<uint64_t> field_row_bytes((size_t)n_keys);
-        for (int f = 0; f < n_keys; f++)
-            field_row_bytes[(size_t)f] =
-                s->keys[s->key_index[key_ids[f]]].row_bytes;
-        auto field_pos = [&](uint32_t kid) {
-            for (int i = 0; i < n_keys; i++)
-                if (key_ids[i] == kid) return i;
-            return -1;
-        };
-        std::vector<std::pair<uint64_t, uint64_t>> blob_rows;
-        if (n_fields > 0)
-            blob_rows.assign((size_t)n_rows, {0, 0});
-        auto place = [&](uint64_t row, uint32_t kid, uint64_t addr,
-                         uint64_t len) -> bool {
-            if (row >= (uint64_t)n_experts) {
-                snprintf(eb, ebn,
-                         "expert_io: %s: csr tables row %llu out of range "
-                         "[0,%lld)",
-                         s->label.c_str(), (unsigned long long)row,
-                         (long long)n_experts);
-                return false;
-            }
-            const int32_t idx = dense[(size_t)row];
-            if (idx < 0) {
-                snprintf(eb, ebn,
-                         "expert_io: %s: csr tables row %llu not active",
-                         s->label.c_str(), (unsigned long long)row);
-                return false;
-            }
-            if (n_fields > 0) {
-                blob_rows[(size_t)idx] = {addr, len};
-                return true;
-            }
-            const int f = field_pos(kid);
-            if (f < 0) {
-                snprintf(eb, ebn,
-                         "expert_io: %s: csr tables key_id %u not in key list",
-                         s->label.c_str(), kid);
-                return false;
-            }
-            const size_t ti = ((size_t)idx * out_fields + (size_t)f) * 2;
-            tt[ti] = (int64_t)addr;
-            tt[ti + 1] = (int64_t)len;
-            return true;
-        };
-        for (Chunk *c : batch) {
-            for (size_t k = 0; k < c->entries.size(); k++) {
-                auto &e = c->entries[k];
-                const uint64_t addr = !c->entry_addrs.empty()
-                                          ? c->entry_addrs[k]
-                                          : (uint64_t)(uintptr_t)c->slab->dev +
-                                                e.offset_in_slab;
-                if (!place(e.row, e.key_id, addr, e.length)) {
-                    cleanup_published();
-                    return EI_ERR_INVALID;
-                }
-            }
-        }
-        for (size_t i = 0; i < res_entries.size(); i++) {
-            auto &e = res_entries[i];
-            if (!place(e.row, e.key_id, res_addrs[i], e.length)) {
-                cleanup_published();
-                return EI_ERR_INVALID;
-            }
-        }
-        for (int i = 0; i < n_rows; i++) {
-            const uint64_t r = rows[i];
-            if (n_fields > 0) {
-                const auto &blob = blob_rows[(size_t)i];
-                if (!blob.first || blob.second == 0) {
-                    snprintf(eb, ebn,
-                             "expert_io: %s: csr blob row %llu unplaced",
-                             s->label.c_str(), (unsigned long long)r);
-                    cleanup_published();
-                    return EI_ERR_INVALID;
-                }
-                for (int f = 0; f < n_fields; f++) {
-                    if (field_off[f] > blob.second ||
-                        blob.second - field_off[f] < field_len[f]) {
-                        snprintf(eb, ebn,
-                                 "expert_io: %s: csr blob row %llu field %d "
-                                 "exceeds slot (%llu + %llu > %llu)",
-                                 s->label.c_str(), (unsigned long long)r, f,
-                                 (unsigned long long)field_off[f],
-                                 (unsigned long long)field_len[f],
-                                 (unsigned long long)blob.second);
-                        cleanup_published();
-                        return EI_ERR_INVALID;
-                    }
-                    tt[((size_t)i * out_fields + f) * 2] =
-                        (int64_t)(blob.first + field_off[f]);
-                    tt[((size_t)i * out_fields + f) * 2 + 1] =
-                        (int64_t)field_len[f];
-                }
-            } else {
-                for (int f = 0; f < n_keys; f++) {
-                    const size_t ti = ((size_t)i * out_fields + f) * 2;
-                    const uint64_t addr = (uint64_t)tt[ti];
-                    const uint64_t len = (uint64_t)tt[ti + 1];
-                    const uint64_t expect = field_row_bytes[(size_t)f];
-                    if (!addr || len != expect) {
-                        snprintf(eb, ebn,
-                                 "expert_io: %s: csr tables row %llu field %d "
-                                 "(key %s) unplaced or length %llu != row_bytes "
-                                 "%llu",
-                                 s->label.c_str(), (unsigned long long)r, f,
-                                 ename(s, key_ids[f]).c_str(),
-                                 (unsigned long long)len,
-                                 (unsigned long long)expect);
-                        cleanup_published();
-                        return EI_ERR_INVALID;
-                    }
-                }
-            }
-        }
-        cudaError_t t1 = cudaMemcpyAsync(table_dev, tt, tbytes,
-                                         cudaMemcpyHostToDevice, stream);
-        cudaError_t t2 = cudaMemcpyAsync(rowmap_dev, rm,
-                                         (size_t)n_experts * sizeof(int32_t),
-                                         cudaMemcpyHostToDevice, stream);
-        cudaError_t t3 = cudaGetLastError();
-        if (t1 != cudaSuccess || t2 != cudaSuccess || t3 != cudaSuccess) {
-            snprintf(eb, ebn, "expert_io: %s: kernel table H2D: %s",
-                     s->label.c_str(),
-                     cudaGetErrorString(t1 != cudaSuccess
-                                            ? t1
-                                            : (t2 != cudaSuccess ? t2 : t3)));
-            cleanup_published();
-            return EI_ERR_CUDA;
-        }
-        if (cudaEventRecord(slot.ev, stream) != cudaSuccess) {
-            snprintf(eb, ebn, "expert_io: %s: table slot event record: %s",
-                     s->label.c_str(),
-                     cudaGetErrorString(cudaGetLastError()));
-            cleanup_published();
-            return EI_ERR_CUDA;
-        }
-        slot.in_use = true;
-        if (n_active_out) *n_active_out = n_rows;
     }
 
-    if (table_dev) s->stats.table += ei_now_s() - dbg_t;
 
     /* ---- resident handle: descriptor-only, no slab, no fd read, no DMA ---- */
     if (!res_entries.empty()) {
@@ -1839,7 +1877,8 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
                           const uint64_t *field_len = nullptr,
                           int n_fields = 0,
                           void *dma_stream_arg = nullptr,
-                          bool complete_rows_allowed = false) {
+                          bool complete_rows_allowed = false,
+                          AsyncBatch *async_sink = nullptr) {
     if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
         !key_ids || !out_handles || !n_out ||
         (n_fields > 0 && (n_keys != 1 || !field_off || !field_len)))
@@ -1989,7 +2028,7 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
                           true, data_stream, out_handles, max_handles, n_out,
                           eb, ebn, table_dev, rowmap_dev, n_experts,
                           n_active_out, field_off, field_len, n_fields,
-                          complete_rows_allowed);
+                          complete_rows_allowed, async_sink);
 }
 
 int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
@@ -2070,7 +2109,8 @@ static void async_run_batch(EiSource *s, AsyncBatch *b) {
                 b->n_tokens, kids, nk, b->cuda_stream, b->handles.data(),
                 (int)b->handles.size(), &nh, b->table_dev, b->rowmap_dev,
                 &b->n_active, eb, sizeof(eb), foff, flen, nf,
-                (void *)s->copy_stream, b->complete_rows);
+                (void *)s->copy_stream, b->complete_rows,
+                b->streaming ? b : nullptr);
             if (rc == EI_ERR_FULL && nh > (int)b->handles.size()) {
                 b->handles.resize((size_t)nh);
                 continue;
@@ -2092,6 +2132,7 @@ static void async_run_batch(EiSource *s, AsyncBatch *b) {
         b->err_code = rc;
         b->err = err;
         b->ready_flag = true;
+        b->batch_done = true;
     }
     b->cv.notify_all();
 }
@@ -2121,7 +2162,8 @@ static int async_submit_impl(EiSource *s, bool is_blob, uint32_t blob_key_id,
                              int n_keys, void *cuda_stream, void *table_dev,
                              void *rowmap_dev, uint64_t *out_batch, char *eb,
                              size_t ebn, const LayerDesc *layer_desc = nullptr,
-                             bool complete_rows_allowed = false) {
+                             bool complete_rows_allowed = false,
+                             bool streaming = false) {
     const bool has_layer = layer_desc != nullptr;
     if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
         (!has_layer && (!key_ids || n_keys <= 0)) || !out_batch || !table_dev ||
@@ -2177,7 +2219,8 @@ static int async_submit_impl(EiSource *s, bool is_blob, uint32_t blob_key_id,
     b->blob_key_id = blob_key_id;
     b->n_fields = n_fields;
     b->layer = layer_desc;
-    b->complete_rows = complete_rows_allowed;
+    b->complete_rows = complete_rows_allowed || streaming;
+    b->streaming = streaming;
     if (!has_layer) {
         b->key_ids.assign(key_ids, key_ids + n_keys);
         if (n_fields > 0) {
@@ -2254,6 +2297,98 @@ int ei_fault_from_csr_layer_async(EiSource *s, uint32_t layer_id,
                              expert_offsets_dev, n_experts, n_tokens, nullptr,
                              0, cuda_stream, table_dev, rowmap_dev, out_batch,
                              eb, ebn, layer);
+}
+
+int ei_fault_from_csr_layer_stream_async(
+    EiSource *s, uint32_t layer_id, const void *gather_ids_dev,
+    const void *expert_offsets_dev, int64_t n_experts, int64_t n_tokens,
+    void *cuda_stream, void *table_dev, void *rowmap_dev,
+    uint64_t *out_batch, char *eb, size_t ebn) {
+    if (!s) return EI_ERR_INVALID;
+    const LayerDesc *layer = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        auto it = s->layers.find(layer_id);
+        if (it == s->layers.end()) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: unknown layer %u",
+                         s->label.c_str(), layer_id);
+            return EI_ERR_INVALID;
+        }
+        layer = &it->second;
+    }
+    return async_submit_impl(s, false, 0, 0, nullptr, nullptr, gather_ids_dev,
+                             expert_offsets_dev, n_experts, n_tokens, nullptr,
+                             0, cuda_stream, table_dev, rowmap_dev, out_batch,
+                             eb, ebn, layer, true, true);
+}
+
+int ei_async_next_ready(EiSource *s, uint64_t batch_id, void *cuda_stream,
+                        int *stage0, int *n_stages, char *eb, size_t ebn) {
+    if (!s || batch_id == 0 || !stage0 || !n_stages) return EI_ERR_INVALID;
+    AsyncBatch *b = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->async_mu);
+        auto it = s->async_batches.find(batch_id);
+        if (it == s->async_batches.end()) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: unknown async batch %llu",
+                         s->label.c_str(), (unsigned long long)batch_id);
+            return EI_ERR_INVALID;
+        }
+        b = it->second;
+    }
+    ReadyBatch rb;
+    {
+        std::unique_lock<std::mutex> lk(b->mu);
+        b->cv.wait(lk, [&] {
+            return b->failed || !b->ready_batches.empty() || b->batch_done;
+        });
+        if (b->failed) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", b->err.c_str());
+            return b->err_code;
+        }
+        if (b->ready_batches.empty()) return 0;
+        rb = b->ready_batches.front();
+        b->ready_batches.pop_front();
+    }
+    if (cudaStreamWaitEvent((cudaStream_t)cuda_stream, rb.ev, 0) !=
+        cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: ready stream wait: %s",
+                     s->label.c_str(), cudaGetErrorString(cudaGetLastError()));
+        return EI_ERR_CUDA;
+    }
+    *stage0 = rb.stage0;
+    *n_stages = rb.n_stages;
+    return 1;
+}
+
+int ei_async_active_count(EiSource *s, uint64_t batch_id, int *n_active,
+                          char *eb, size_t ebn) {
+    if (!s || batch_id == 0 || !n_active) return EI_ERR_INVALID;
+    AsyncBatch *b = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->async_mu);
+        auto it = s->async_batches.find(batch_id);
+        if (it == s->async_batches.end()) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: unknown async batch %llu",
+                         s->label.c_str(), (unsigned long long)batch_id);
+            return EI_ERR_INVALID;
+        }
+        b = it->second;
+    }
+    {
+        std::unique_lock<std::mutex> lk(b->mu);
+        b->cv.wait(lk, [&] { return b->ready_flag; });
+        if (b->failed) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", b->err.c_str());
+            return b->err_code;
+        }
+    }
+    *n_active = b->n_active;
+    return EI_OK;
 }
 
 int ei_async_wait_stream(EiSource *s, uint64_t batch_id, void *cuda_stream,

@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-17"
+#define EI_ABI_VERSION "ei-abi-18"
 
 namespace {
 
@@ -41,6 +41,25 @@ struct BatchLease {
     std::vector<uint64_t> handles;
     uint64_t async_batch = 0;
     int64_t compute_stream = 0;
+    py::object next_ready() {
+        if (!src || !async_batch) return py::none();
+        int s0 = 0, ns = 0;
+        char eb[512];
+        int rc = ei_async_next_ready(src, async_batch,
+                                     (void *)(intptr_t)compute_stream, &s0,
+                                     &ns, eb, sizeof(eb));
+        if (rc < 0) throw std::runtime_error(eb);
+        if (rc == 0) return py::none();
+        return py::make_tuple(s0, ns);
+    }
+    int active_count() {
+        if (!src || !async_batch) return 0;
+        int n = 0;
+        char eb[512];
+        int rc = ei_async_active_count(src, async_batch, &n, eb, sizeof(eb));
+        if (rc != EI_OK) throw std::runtime_error(eb);
+        return n;
+    }
     ~BatchLease() {
         if (!src) return;
         char eb[256];
@@ -386,6 +405,32 @@ class Engine {
         lease->async_batch = batch;
         lease->compute_stream = stream;
         return py::make_tuple(n_active, lease);
+    }
+
+    py::object fault_csr_layer_tables_stream_async(
+        uint32_t layer_id, int64_t offsets_dev_ptr, int64_t n_experts,
+        int64_t n_tokens, int64_t stream, int64_t gather_ids_dev_ptr,
+        int64_t table_dev_ptr, int64_t rowmap_dev_ptr) {
+        uint64_t batch = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = ei_fault_from_csr_layer_stream_async(
+                src(), layer_id,
+                gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
+                                   : nullptr,
+                (void *)(intptr_t)offsets_dev_ptr, n_experts, n_tokens,
+                (void *)(intptr_t)stream, (void *)(intptr_t)table_dev_ptr,
+                (void *)(intptr_t)rowmap_dev_ptr, &batch, eb, sizeof(eb));
+        }
+        if (rc != EI_OK) throw std::runtime_error(eb);
+        auto lease = std::make_shared<BatchLease>();
+        lease->owner = src_;
+        lease->src = src();
+        lease->async_batch = batch;
+        lease->compute_stream = stream;
+        return py::cast(lease);
     }
 
     py::tuple fault_csr_layer_tables_lease_async(
@@ -886,7 +931,9 @@ class Engine {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("abi_version", []() { return EI_ABI_VERSION; });
-    py::class_<BatchLease, std::shared_ptr<BatchLease>>(m, "BatchLease");
+    py::class_<BatchLease, std::shared_ptr<BatchLease>>(m, "BatchLease")
+        .def("next_ready", &BatchLease::next_ready)
+        .def("active_count", &BatchLease::active_count);
     py::class_<Engine>(m, "Engine")
         .def(py::init<int, const std::string &, const std::string &, uint64_t,
                       int>(),
@@ -929,6 +976,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("rowmap_dev_ptr"))
         .def("fault_csr_layer_tables_lease_async",
              &Engine::fault_csr_layer_tables_lease_async,
+             py::arg("layer_id"), py::arg("offsets_dev_ptr"),
+             py::arg("n_experts"), py::arg("n_tokens"),
+             py::arg("stream") = 0,
+             py::arg("gather_ids_dev_ptr") = 0, py::arg("table_dev_ptr"),
+             py::arg("rowmap_dev_ptr"))
+        .def("fault_csr_layer_tables_stream_async",
+             &Engine::fault_csr_layer_tables_stream_async,
              py::arg("layer_id"), py::arg("offsets_dev_ptr"),
              py::arg("n_experts"), py::arg("n_tokens"),
              py::arg("stream") = 0,

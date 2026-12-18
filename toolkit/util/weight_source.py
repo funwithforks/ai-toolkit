@@ -669,11 +669,13 @@ class WeightSource:
         table = torch.empty((n_experts * n_fields, 2), dtype=torch.int64,
                             device=dev)
         rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
-        n_active, lease = self._engine().fault_csr_layer_tables_lease_async(
+        lease = self._engine().fault_csr_layer_tables_stream_async(
             int(layer_id), expert_offsets.data_ptr(), n_experts,
             gather_ids.numel(), int(stream), gather_ids.data_ptr(),
             table.data_ptr(), rowmap.data_ptr())
-        return table, rowmap, int(n_active), lease
+        while lease.next_ready() is not None:
+            pass
+        return table, rowmap, int(lease.active_count()), lease
 
     def materialize(self, device, *, allow_cpu: bool = False) -> dict:
         """Read the whole file with every tensor on ``device``.

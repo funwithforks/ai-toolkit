@@ -245,6 +245,19 @@ int ei_fault_from_csr_layer_async(EiSource *src, uint32_t layer_id,
                                   void *cuda_stream, void *table_dev,
                                   void *rowmap_dev, uint64_t *out_batch,
                                   char *errbuf, size_t errbuf_len);
+int ei_fault_from_csr_layer_stream_async(
+    EiSource *src, uint32_t layer_id, const void *gather_ids_dev,
+    const void *expert_offsets_dev, int64_t n_experts, int64_t n_tokens,
+    void *cuda_stream, void *table_dev, void *rowmap_dev,
+    uint64_t *out_batch, char *errbuf, size_t errbuf_len);
+/* Streaming batches deliver complete-row stage ranges in order. Returns 1
+ * with the next range after enqueueing a compute-stream wait on its event,
+ * 0 when exhausted, or a negative EI error. */
+int ei_async_next_ready(EiSource *src, uint64_t batch, void *cuda_stream,
+                        int *stage0, int *n_stages, char *errbuf,
+                        size_t errbuf_len);
+int ei_async_active_count(EiSource *src, uint64_t batch, int *n_active,
+                          char *errbuf, size_t errbuf_len);
 int ei_async_wait_stream(EiSource *src, uint64_t batch, void *cuda_stream,
                          int *n_active_out, char *errbuf, size_t errbuf_len);
 int ei_async_release(EiSource *src, uint64_t batch, void *cuda_stream,
