@@ -808,13 +808,21 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             for (size_t k = 0; k < c->entries.size(); k++) {
                 auto &e = c->entries[k];
                 const EiKeySpec &ks = s->keys[s->key_index[e.key_id]];
-                jobs.push_back(JobCtx{c, (char *)sl->host + e.offset_in_slab,
-                                      e.length,
-                                      (long long)(ks.base_off +
-                                                  e.row * ks.row_bytes),
-                                      nullptr});
+                void *dst = (char *)sl->host + e.offset_in_slab;
+                const long long off =
+                    (long long)(ks.base_off + e.row * ks.row_bytes);
+                if (jobs.size() > base) {
+                    JobCtx &prev = jobs.back();
+                    if (prev.chunk == c &&
+                        (char *)prev.dst + prev.len == (char *)dst &&
+                        prev.off + (long long)prev.len == off) {
+                        prev.len += e.length;
+                        continue;
+                    }
+                }
+                jobs.push_back(JobCtx{c, dst, e.length, off, nullptr});
             }
-            c->njobs = c->entries.size();
+            c->njobs = jobs.size() - base;
             c->pending.store((int)(jobs.size() - base));
             c->reads_done = c->pending.load() == 0;
         } else {
