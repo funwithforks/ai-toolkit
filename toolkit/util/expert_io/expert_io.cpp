@@ -1919,8 +1919,9 @@ EiSource *ei_open(int fd, const char *file_label, const EiKeySpec *keys,
                             ? "uring"
                             : (s->backend == EI_BACKEND_CUFILE ? "cufile"
                                                                : "preadv-pool");
-    printf("[expert_io] %s: backend=%s (%s)\n", s->label.c_str(), bname,
-           reason.c_str());
+    printf("[expert_io] %s: backend=%s slab_bytes=%llu ring_depth=%d (%s)\n",
+           s->label.c_str(), bname, (unsigned long long)s->slab_bytes,
+           s->ring_depth, reason.c_str());
     fflush(stdout);
 
     if (s->backend == EI_BACKEND_POOL) {

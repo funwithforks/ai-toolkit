@@ -76,6 +76,14 @@ class WeightSource:
     def __init__(self, file_path: str):
         self.file_path = file_path
         self._handles = {}  # device string -> safe_open pread handle
+        self.engine_backend = "auto"
+        self.engine_slab_bytes = 0
+        self.engine_ring_depth = 0
+
+    def configure_engine(self, backend="auto", slab_bytes=0, ring_depth=0):
+        self.engine_backend = str(backend)
+        self.engine_slab_bytes = int(slab_bytes)
+        self.engine_ring_depth = int(ring_depth)
 
     # -- construction ---------------------------------------------------
 
@@ -289,8 +297,15 @@ class WeightSource:
         eng = getattr(self, "_ei_engine", None)
         if eng is None:
             from toolkit.util import expert_io
+            backend = os.environ.get("AITK_EXPERT_IO_BACKEND",
+                                     self.engine_backend)
+            slab_bytes = int(os.environ.get("AITK_EXPERT_IO_SLAB_BYTES",
+                                            self.engine_slab_bytes))
+            ring_depth = int(os.environ.get("AITK_EXPERT_IO_RING_DEPTH",
+                                            self.engine_ring_depth))
             eng = expert_io.Engine(self._row_fd(),
-                                   os.path.basename(self.file_path), "auto")
+                                   os.path.basename(self.file_path),
+                                   backend, slab_bytes, ring_depth)
             self._ei_engine = eng
         return eng
 
