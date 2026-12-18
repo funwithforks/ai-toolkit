@@ -111,6 +111,7 @@ class Magi2ExpertSource:
         # both arenas plus every dynamic part -- membership, slot cursors,
         # sticky admission (see ei_pool_attach).
         self._pools: dict = None
+        self._layer_handles: dict = {}
 
     # -- split accounting (drives the fit decision + load prints) ----------
 
@@ -150,6 +151,32 @@ class Magi2ExpertSource:
         n = int(getattr(self, "debug_max_active", 0) or 0)
         if n:
             self._ws._engine().set_debug_max_active(n)
+        self._register_engine_layers()
+
+    def _register_engine_layers(self) -> None:
+        prefixes = self._layer_prefixes()
+        if not prefixes:
+            return
+        lay = self._blob_layout()
+        specs = []
+        meta = []
+        for p in prefixes:
+            fields, _slot = self._field_geometry(p)
+            key_ids = [self._ws._engine_register(k)[0]
+                       for (k, _n, _o, _b) in fields]
+            if lay is not None:
+                foff = [int(f["offset"]) for f in lay["fields"]]
+                flen = [int(f["length"]) for f in lay["fields"]]
+                n_fields = len(foff)
+            else:
+                foff = []
+                flen = []
+                n_fields = len(key_ids)
+            specs.append((p, key_ids, foff, flen))
+            meta.append((p, n_fields))
+        ids = self._ws._engine().register_layers(specs)
+        self._layer_handles = {
+            p: (int(lid), nf) for (p, nf), lid in zip(meta, ids)}
 
     # -- layout detection (frag9 = nine tensors per layer; blob = one
     # expert-major tensor per layer) --
@@ -324,6 +351,21 @@ class Magi2ExpertSource:
         rows serve as descriptors, cpu-pool rows serve by memcpy from
         pinned RAM into a transient slab, and only rows in neither pool
         read the fd. Returns the staged row count."""
+        if lease:
+            lh = self._layer_handles.get(moe_prefix)
+            if lh is not None:
+                layer_id, n_fields = lh
+                table, rowmap, n_active, batch_lease = (
+                    self._ws.fault_from_csr_layer_tables_lease_async(
+                        layer_id, gather_ids, expert_offsets, device, n_fields))
+                self._staged.pop(moe_prefix, None)
+                self._staged_tables[moe_prefix] = (table, rowmap, n_active,
+                                                   batch_lease)
+                if hold:
+                    self._held.add(moe_prefix)
+                else:
+                    self._held.discard(moe_prefix)
+                return n_active
         lay = self._blob_layout()
         if lay is not None:
             names = [f["name"] for f in lay["fields"]]

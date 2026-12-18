@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-16"
+#define EI_ABI_VERSION "ei-abi-17"
 
 namespace {
 
@@ -172,6 +172,49 @@ class Engine {
             }
         }
         return out;
+    }
+
+    std::vector<uint32_t> register_layers(
+        const std::vector<std::tuple<std::string, std::vector<uint32_t>,
+                                     std::vector<uint64_t>,
+                                     std::vector<uint64_t>>> &specs) {
+        std::vector<uint32_t> ids;
+        std::vector<std::string> names;
+        names.reserve(specs.size());
+        for (const auto &sp : specs) names.push_back(std::get<0>(sp));
+        std::vector<EiLayerSpec> add;
+        add.reserve(specs.size());
+        uint32_t first_id = next_layer_id_;
+        for (size_t i = 0; i < specs.size(); i++) {
+            const auto &key_ids = std::get<1>(specs[i]);
+            const auto &field_off = std::get<2>(specs[i]);
+            const auto &field_len = std::get<3>(specs[i]);
+            if (key_ids.empty() || field_off.size() != field_len.size() ||
+                (field_off.empty() && !field_len.empty())) {
+                throw std::runtime_error(
+                    "expert_io: layer registration has empty keys or "
+                    "mismatched field arrays");
+            }
+            EiLayerSpec ls{};
+            ls.layer_id = next_layer_id_++;
+            ls.name = names[i].c_str();
+            ls.key_ids = key_ids.data();
+            ls.n_keys = (int)key_ids.size();
+            ls.field_off = field_off.empty() ? nullptr : field_off.data();
+            ls.field_len = field_len.empty() ? nullptr : field_len.data();
+            ls.n_fields = (int)field_off.size();
+            add.push_back(ls);
+            ids.push_back(ls.layer_id);
+        }
+        if (!add.empty()) {
+            char eb[512];
+            if (ei_add_layers(src(), add.data(), (int)add.size(), eb,
+                              sizeof(eb)) != EI_OK) {
+                next_layer_id_ = first_id;
+                throw std::runtime_error(eb);
+            }
+        }
+        return ids;
     }
 
     template <typename F>
@@ -324,6 +367,42 @@ class Engine {
                                    : nullptr,
                 (void *)(intptr_t)offsets_dev_ptr, n_experts, n_tokens,
                 key_ids.data(), (int)key_ids.size(),
+                (void *)(intptr_t)stream, (void *)(intptr_t)table_dev_ptr,
+                (void *)(intptr_t)rowmap_dev_ptr, &batch, eb, sizeof(eb));
+            if (rc == EI_OK)
+                rc = ei_async_wait_stream(src(), batch,
+                                          (void *)(intptr_t)stream, &n_active,
+                                          eb, sizeof(eb));
+            if (rc != EI_OK && batch) {
+                char e2[256];
+                ei_async_release(src(), batch, (void *)(intptr_t)stream, e2,
+                                 sizeof(e2));
+            }
+        }
+        if (rc != EI_OK) throw std::runtime_error(eb);
+        auto lease = std::make_shared<BatchLease>();
+        lease->owner = src_;
+        lease->src = src();
+        lease->async_batch = batch;
+        lease->compute_stream = stream;
+        return py::make_tuple(n_active, lease);
+    }
+
+    py::tuple fault_csr_layer_tables_lease_async(
+        uint32_t layer_id, int64_t offsets_dev_ptr, int64_t n_experts,
+        int64_t n_tokens, int64_t stream, int64_t gather_ids_dev_ptr,
+        int64_t table_dev_ptr, int64_t rowmap_dev_ptr) {
+        uint64_t batch = 0;
+        int n_active = 0;
+        char eb[1024];
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = ei_fault_from_csr_layer_async(
+                src(), layer_id,
+                gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
+                                   : nullptr,
+                (void *)(intptr_t)offsets_dev_ptr, n_experts, n_tokens,
                 (void *)(intptr_t)stream, (void *)(intptr_t)table_dev_ptr,
                 (void *)(intptr_t)rowmap_dev_ptr, &batch, eb, sizeof(eb));
             if (rc == EI_OK)
@@ -800,6 +879,7 @@ class Engine {
     std::vector<std::unique_ptr<std::string>> names_;
     std::vector<EiKeySpec> geoms_;
     std::unordered_map<std::string, uint32_t> ids_;
+    uint32_t next_layer_id_ = 1;
 };
 
 }  // namespace
@@ -815,6 +895,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("ensure_key", &Engine::ensure_key, py::arg("name"),
              py::arg("base_off"), py::arg("row_bytes"), py::arg("n_rows"))
         .def("register_keys", &Engine::register_keys, py::arg("specs"))
+        .def("register_layers", &Engine::register_layers, py::arg("specs"))
         .def("fault", &Engine::fault, py::arg("key_ids"), py::arg("rows"),
              py::arg("gpu"), py::arg("stream") = 0)
         .def("fault_csr", &Engine::fault_csr, py::arg("key_ids"),
@@ -842,6 +923,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("fault_csr_tables_lease_async",
              &Engine::fault_csr_tables_lease_async,
              py::arg("key_ids"), py::arg("offsets_dev_ptr"),
+             py::arg("n_experts"), py::arg("n_tokens"),
+             py::arg("stream") = 0,
+             py::arg("gather_ids_dev_ptr") = 0, py::arg("table_dev_ptr"),
+             py::arg("rowmap_dev_ptr"))
+        .def("fault_csr_layer_tables_lease_async",
+             &Engine::fault_csr_layer_tables_lease_async,
+             py::arg("layer_id"), py::arg("offsets_dev_ptr"),
              py::arg("n_experts"), py::arg("n_tokens"),
              py::arg("stream") = 0,
              py::arg("gather_ids_dev_ptr") = 0, py::arg("table_dev_ptr"),

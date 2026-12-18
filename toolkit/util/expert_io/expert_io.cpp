@@ -197,6 +197,13 @@ struct Slab {
 
 struct EiSource;
 
+struct LayerDesc {
+    std::string name;
+    std::vector<uint32_t> key_ids;
+    std::vector<uint64_t> field_off;
+    std::vector<uint64_t> field_len;
+};
+
 struct DeferredSlabs {
     cudaEvent_t ev = nullptr;
     std::vector<Slab *> gpu;
@@ -219,6 +226,7 @@ struct AsyncBatch {
     bool is_blob = false;
     uint32_t blob_key_id = 0;
     int n_fields = 0;
+    const LayerDesc *layer = nullptr;
     std::vector<uint32_t> key_ids;
     std::vector<uint64_t> field_off, field_len;
     const void *gather_ids_dev = nullptr;
@@ -312,6 +320,7 @@ struct EiSource {
     std::string label;
     std::vector<EiKeySpec> keys;
     std::map<uint32_t, size_t> key_index;
+    std::map<uint32_t, LayerDesc> layers;
 
     int backend = EI_BACKEND_POOL;
     uint64_t slab_bytes = kDefaultSlabBytes;
@@ -1555,6 +1564,66 @@ int ei_add_keys(EiSource *s, const EiKeySpec *keys, int n_keys, char *eb,
     return EI_OK;
 }
 
+int ei_add_layers(EiSource *s, const EiLayerSpec *layers, int n_layers,
+                  char *eb, size_t ebn) {
+    if (!s || n_layers < 0 || (n_layers > 0 && !layers)) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: ei_add_layers: bad arguments",
+                     s ? s->label.c_str() : "none");
+        return EI_ERR_INVALID;
+    }
+    std::vector<std::pair<uint32_t, LayerDesc>> add;
+    std::lock_guard<std::mutex> lk(s->mu);
+    for (int i = 0; i < n_layers; i++) {
+        const EiLayerSpec &ls = layers[i];
+        if (ls.n_keys <= 0 || !ls.key_ids) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: layer %u has no keys",
+                         s->label.c_str(), ls.layer_id);
+            return EI_ERR_INVALID;
+        }
+        if (ls.n_fields < 0 ||
+            (ls.n_fields > 0 && (!ls.field_off || !ls.field_len || ls.n_keys != 1))) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: layer %u bad field descriptors",
+                         s->label.c_str(), ls.layer_id);
+            return EI_ERR_INVALID;
+        }
+        if (s->layers.count(ls.layer_id)) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: duplicate layer_id %u",
+                         s->label.c_str(), ls.layer_id);
+            return EI_ERR_INVALID;
+        }
+        for (const auto &prev : add)
+            if (prev.first == ls.layer_id) {
+                if (eb && ebn)
+                    snprintf(eb, ebn, "expert_io: %s: duplicate layer_id %u",
+                             s->label.c_str(), ls.layer_id);
+                return EI_ERR_INVALID;
+            }
+        LayerDesc d;
+        d.name = ls.name ? ls.name : "";
+        d.key_ids.assign(ls.key_ids, ls.key_ids + ls.n_keys);
+        for (uint32_t kid : d.key_ids) {
+            if (!s->key_index.count(kid)) {
+                if (eb && ebn)
+                    snprintf(eb, ebn, "expert_io: %s: layer %u unknown key_id %u",
+                             s->label.c_str(), ls.layer_id, kid);
+                return EI_ERR_INVALID;
+            }
+        }
+        if (ls.n_fields > 0) {
+            d.field_off.assign(ls.field_off, ls.field_off + ls.n_fields);
+            d.field_len.assign(ls.field_len, ls.field_len + ls.n_fields);
+        }
+        add.emplace_back(ls.layer_id, std::move(d));
+    }
+    for (auto &kv : add) s->layers.emplace(kv.first, std::move(kv.second));
+    return EI_OK;
+}
+
 void ei_close(EiSource *s) {
     if (!s) return;
     if (s->stats.csr_calls || s->stats.finish_calls) {
@@ -1882,12 +1951,19 @@ static void async_run_batch(EiSource *s, AsyncBatch *b) {
     if (rc == EI_OK) {
         const uint32_t *kids = b->key_ids.data();
         int nk = (int)b->key_ids.size();
-        if (b->is_blob) {
+        int nf = b->n_fields;
+        const uint64_t *foff = nf > 0 ? b->field_off.data() : nullptr;
+        const uint64_t *flen = nf > 0 ? b->field_len.data() : nullptr;
+        if (b->layer) {
+            kids = b->layer->key_ids.data();
+            nk = (int)b->layer->key_ids.size();
+            nf = (int)b->layer->field_off.size();
+            foff = nf > 0 ? b->layer->field_off.data() : nullptr;
+            flen = nf > 0 ? b->layer->field_len.data() : nullptr;
+        } else if (b->is_blob) {
             kids = &b->blob_key_id;
             nk = 1;
         }
-        const uint64_t *foff = b->n_fields > 0 ? b->field_off.data() : nullptr;
-        const uint64_t *flen = b->n_fields > 0 ? b->field_len.data() : nullptr;
         b->handles.resize(1024);
         for (;;) {
             int nh = 0;
@@ -1897,7 +1973,7 @@ static void async_run_batch(EiSource *s, AsyncBatch *b) {
                 s, b->gather_ids_dev, b->expert_offsets_dev, b->n_experts,
                 b->n_tokens, kids, nk, b->cuda_stream, b->handles.data(),
                 (int)b->handles.size(), &nh, b->table_dev, b->rowmap_dev,
-                &b->n_active, eb, sizeof(eb), foff, flen, b->n_fields,
+                &b->n_active, eb, sizeof(eb), foff, flen, nf,
                 (void *)s->copy_stream);
             if (rc == EI_ERR_FULL && nh > (int)b->handles.size()) {
                 b->handles.resize((size_t)nh);
@@ -1948,9 +2024,11 @@ static int async_submit_impl(EiSource *s, bool is_blob, uint32_t blob_key_id,
                              int64_t n_tokens, const uint32_t *key_ids,
                              int n_keys, void *cuda_stream, void *table_dev,
                              void *rowmap_dev, uint64_t *out_batch, char *eb,
-                             size_t ebn) {
+                             size_t ebn, const LayerDesc *layer_desc = nullptr) {
+    const bool has_layer = layer_desc != nullptr;
     if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
-        !key_ids || n_keys <= 0 || !out_batch || !table_dev || !rowmap_dev ||
+        (!has_layer && (!key_ids || n_keys <= 0)) || !out_batch || !table_dev ||
+        !rowmap_dev ||
         (is_blob && n_fields > 0 && (!field_off || !field_len)) ||
         (!is_blob && n_fields != 0)) {
         if (eb && ebn) snprintf(eb, ebn, "expert_io: async submit: bad args");
@@ -2001,10 +2079,13 @@ static int async_submit_impl(EiSource *s, bool is_blob, uint32_t blob_key_id,
     b->is_blob = is_blob;
     b->blob_key_id = blob_key_id;
     b->n_fields = n_fields;
-    b->key_ids.assign(key_ids, key_ids + n_keys);
-    if (n_fields > 0) {
-        b->field_off.assign(field_off, field_off + n_fields);
-        b->field_len.assign(field_len, field_len + n_fields);
+    b->layer = layer_desc;
+    if (!has_layer) {
+        b->key_ids.assign(key_ids, key_ids + n_keys);
+        if (n_fields > 0) {
+            b->field_off.assign(field_off, field_off + n_fields);
+            b->field_len.assign(field_len, field_len + n_fields);
+        }
     }
     b->gather_ids_dev = gather_ids_dev;
     b->expert_offsets_dev = expert_offsets_dev;
@@ -2049,6 +2130,32 @@ int ei_fault_from_csr_blob_tables_async(
                              field_len, gather_ids_dev, expert_offsets_dev,
                              n_experts, n_tokens, &kid, 1, cuda_stream,
                              table_dev, rowmap_dev, out_batch, eb, ebn);
+}
+
+int ei_fault_from_csr_layer_async(EiSource *s, uint32_t layer_id,
+                                  const void *gather_ids_dev,
+                                  const void *expert_offsets_dev,
+                                  int64_t n_experts, int64_t n_tokens,
+                                  void *cuda_stream, void *table_dev,
+                                  void *rowmap_dev, uint64_t *out_batch,
+                                  char *eb, size_t ebn) {
+    if (!s) return EI_ERR_INVALID;
+    const LayerDesc *layer = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        auto it = s->layers.find(layer_id);
+        if (it == s->layers.end()) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: unknown layer %u",
+                         s->label.c_str(), layer_id);
+            return EI_ERR_INVALID;
+        }
+        layer = &it->second;
+    }
+    return async_submit_impl(s, false, 0, 0, nullptr, nullptr, gather_ids_dev,
+                             expert_offsets_dev, n_experts, n_tokens, nullptr,
+                             0, cuda_stream, table_dev, rowmap_dev, out_batch,
+                             eb, ebn, layer);
 }
 
 int ei_async_wait_stream(EiSource *s, uint64_t batch_id, void *cuda_stream,

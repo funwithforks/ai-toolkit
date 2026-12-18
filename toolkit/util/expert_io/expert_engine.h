@@ -132,6 +132,22 @@ void ei_close(EiSource *src);
 int ei_add_keys(EiSource *src, const EiKeySpec *keys, int n_keys,
                 char *errbuf, size_t errbuf_len);
 
+/* Register a layer descriptor: ordered field key ids and, for a blob-style
+ * single-slot layer, the packed field offsets/lengths. Callers submit by
+ * layer_id instead of passing key/field arrays per fault. */
+typedef struct {
+    uint32_t layer_id;
+    const char *name;
+    const uint32_t *key_ids;
+    int n_keys;
+    const uint64_t *field_off;
+    const uint64_t *field_len;
+    int n_fields;
+} EiLayerSpec;
+
+int ei_add_layers(EiSource *src, const EiLayerSpec *layers, int n_layers,
+                  char *errbuf, size_t errbuf_len);
+
 /* Fault rows x keys as one batch into host slabs. No CUDA contact on
  * this path (buffers are page-aligned, not pinned). jobs = every
  * (key_ids[i], rows[j]) pair, keys outer. Returns n_out handles;
@@ -222,6 +238,13 @@ int ei_fault_from_csr_blob_tables_async(
     uint32_t blob_key_id, int n_fields, const uint64_t *field_off,
     const uint64_t *field_len, void *cuda_stream, void *table_dev,
     void *rowmap_dev, uint64_t *out_batch, char *errbuf, size_t errbuf_len);
+int ei_fault_from_csr_layer_async(EiSource *src, uint32_t layer_id,
+                                  const void *gather_ids_dev,
+                                  const void *expert_offsets_dev,
+                                  int64_t n_experts, int64_t n_tokens,
+                                  void *cuda_stream, void *table_dev,
+                                  void *rowmap_dev, uint64_t *out_batch,
+                                  char *errbuf, size_t errbuf_len);
 int ei_async_wait_stream(EiSource *src, uint64_t batch, void *cuda_stream,
                          int *n_active_out, char *errbuf, size_t errbuf_len);
 int ei_async_release(EiSource *src, uint64_t batch, void *cuda_stream,

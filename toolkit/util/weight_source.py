@@ -404,16 +404,9 @@ class WeightSource:
                       .reshape([1] + meta.shape[1:]) for r in resolved]
         return out
 
-    def _csr_validate(self, keys, gather_ids, expert_offsets):
-        """Shared fail-loud validation for the CSR front-ends (engine
-        contract matches flash_mh_moe_global_sort: int32 (T,) gather ids,
-        long (E+1,) CSR offsets, both CUDA); no silent cast. Returns
-        (keys, n_experts)."""
+    def _csr_validate_pair(self, gather_ids, expert_offsets):
         import torch
-        if isinstance(keys, str):
-            keys = [keys]
-        keys = list(keys)
-        if not keys or gather_ids is None or expert_offsets is None:
+        if gather_ids is None or expert_offsets is None:
             raise ValueError("fault_from_csr: keys, gather_ids and "
                              "expert_offsets are required")
         if (not isinstance(gather_ids, torch.Tensor)
@@ -432,7 +425,20 @@ class WeightSource:
         n_experts = expert_offsets.numel() - 1
         if n_experts <= 0:
             raise ValueError("fault_from_csr: expert_offsets too short")
-        return keys, n_experts
+        return n_experts
+
+    def _csr_validate(self, keys, gather_ids, expert_offsets):
+        """Shared fail-loud validation for the CSR front-ends (engine
+        contract matches flash_mh_moe_global_sort: int32 (T,) gather ids,
+        long (E+1,) CSR offsets, both CUDA); no silent cast. Returns
+        (keys, n_experts)."""
+        if isinstance(keys, str):
+            keys = [keys]
+        keys = list(keys)
+        if not keys:
+            raise ValueError("fault_from_csr: keys, gather_ids and "
+                             "expert_offsets are required")
+        return keys, self._csr_validate_pair(gather_ids, expert_offsets)
 
     def fault_from_csr(self, keys, gather_ids, expert_offsets, device):
         """One call per MoE layer from the router's CSR output: faults
@@ -641,6 +647,32 @@ class WeightSource:
             [int(v) for v in field_len], expert_offsets.data_ptr(),
             n_experts, gather_ids.numel(), int(stream),
             gather_ids.data_ptr(), table.data_ptr(), rowmap.data_ptr())
+        return table, rowmap, int(n_active), lease
+
+    def fault_from_csr_layer_tables_lease_async(
+            self, layer_id, gather_ids, expert_offsets, device, n_fields):
+        import torch
+        n_experts = self._csr_validate_pair(gather_ids, expert_offsets)
+        if device is None:
+            raise ValueError(
+                "fault_from_csr_layer_tables_lease_async: a device is required")
+        dev = self._canon(device)
+        if dev.type != "cuda":
+            raise ValueError(
+                "fault_from_csr_layer_tables_lease_async: a cuda device is "
+                "required")
+        n_fields = int(n_fields)
+        if n_fields <= 0:
+            raise ValueError(
+                "fault_from_csr_layer_tables_lease_async: n_fields must be > 0")
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        table = torch.empty((n_experts * n_fields, 2), dtype=torch.int64,
+                            device=dev)
+        rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
+        n_active, lease = self._engine().fault_csr_layer_tables_lease_async(
+            int(layer_id), expert_offsets.data_ptr(), n_experts,
+            gather_ids.numel(), int(stream), gather_ids.data_ptr(),
+            table.data_ptr(), rowmap.data_ptr())
         return table, rowmap, int(n_active), lease
 
     def materialize(self, device, *, allow_cpu: bool = False) -> dict:
