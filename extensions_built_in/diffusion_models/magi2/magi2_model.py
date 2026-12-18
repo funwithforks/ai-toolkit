@@ -1218,11 +1218,11 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
     def _transformer_pre_post_load(self, transformer):
         # placement runs with no quantize request possible: config quantize is
         # refused in _load_transformer, so aitk_post_load reaches plain
-        # device placement with no dtype cast (the shipped bf16/fp32/uint8
-        # mix is untouched). No aitk_is_quantized marker: this model carries
-        # no OstrisLinear modules, and claiming "pre-quantized" with an empty
-        # backend set would print a half-truth.
-        pass
+        # device placement with no dtype cast. Keep the shipped fp32 stats,
+        # scales, routers, norms and adapters fp32 through later module-level
+        # dtype casts.
+        from toolkit.util.mixed_precision import pin_stored_fp32
+        pin_stored_fp32(transformer)
 
     @classmethod
     def get_train_scheduler(cls):

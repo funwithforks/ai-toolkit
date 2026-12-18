@@ -2781,15 +2781,11 @@ class Magi2Transformer(nn.Module, OstrisModelMixin):
 
     @property
     def dtype(self) -> torch.dtype:
-        # working dtype of the block stack (the trunk the trainer casts);
-        # read off the layers so the shipped fp32 adapters cannot report a
-        # stale precision to the predict_noise dtype guard
-        for p in self.block.layers[0].parameters():
-            if p.device.type != "meta" and p.is_floating_point():
-                return p.dtype
-        raise RuntimeError(
-            "magi2: Magi2Transformer block stack has no resident float "
-            "parameters to derive a dtype from")
+        # Working dtype of the block stack (the trunk the trainer casts).
+        # Scanning parameters picks the fp32 norm stats first; report the
+        # configured trunk dtype so the predict_noise dtype guard matches
+        # the trunk weights.
+        return self.config.torch_dtype
 
     def enable_gradient_checkpointing(self):
         self.block.gradient_checkpointing = True
