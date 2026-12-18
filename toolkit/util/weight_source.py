@@ -665,7 +665,8 @@ class WeightSource:
         return table, rowmap, int(n_active), lease
 
     def fault_from_csr_layer_tables_lease_async(
-            self, layer_id, gather_ids, expert_offsets, device, n_fields):
+            self, layer_id, gather_ids, expert_offsets, device, n_fields,
+            streaming=True):
         import torch
         n_experts = self._csr_validate_pair(gather_ids, expert_offsets)
         if device is None:
@@ -684,13 +685,20 @@ class WeightSource:
         table = torch.empty((n_experts * n_fields, 2), dtype=torch.int64,
                             device=dev)
         rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
-        lease = self._engine().fault_csr_layer_tables_stream_async(
-            int(layer_id), expert_offsets.data_ptr(), n_experts,
-            gather_ids.numel(), int(stream), gather_ids.data_ptr(),
-            table.data_ptr(), rowmap.data_ptr())
-        while lease.next_ready() is not None:
-            pass
-        return table, rowmap, int(lease.active_count()), lease
+        if streaming:
+            lease = self._engine().fault_csr_layer_tables_stream_async(
+                int(layer_id), expert_offsets.data_ptr(), n_experts,
+                gather_ids.numel(), int(stream), gather_ids.data_ptr(),
+                table.data_ptr(), rowmap.data_ptr())
+            while lease.next_ready() is not None:
+                pass
+            n_active = lease.active_count()
+        else:
+            n_active, lease = self._engine().fault_csr_layer_tables_lease_async(
+                int(layer_id), expert_offsets.data_ptr(), n_experts,
+                gather_ids.numel(), int(stream), gather_ids.data_ptr(),
+                table.data_ptr(), rowmap.data_ptr())
+        return table, rowmap, int(n_active), lease
 
     def materialize(self, device, *, allow_cpu: bool = False) -> dict:
         """Read the whole file with every tensor on ``device``.

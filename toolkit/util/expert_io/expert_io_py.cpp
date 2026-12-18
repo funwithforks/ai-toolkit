@@ -91,10 +91,18 @@ class Engine {
   public:
     Engine(int fd, const std::string &label, const std::string &backend,
            uint64_t slab_bytes, int ring_depth) {
-        int b = backend == "uring"   ? EI_BACKEND_URING
-                : backend == "pool"  ? EI_BACKEND_POOL
-                : backend == "cufile" ? EI_BACKEND_CUFILE
-                                      : EI_BACKEND_AUTO;
+        int b;
+        if (backend == "" || backend == "auto")
+            b = EI_BACKEND_AUTO;
+        else if (backend == "uring")
+            b = EI_BACKEND_URING;
+        else if (backend == "pool")
+            b = EI_BACKEND_POOL;
+        else if (backend == "cufile")
+            b = EI_BACKEND_CUFILE;
+        else
+            throw std::runtime_error("expert_io: unknown backend '" + backend +
+                                     "' (expected auto/uring/pool/cufile)");
         char eb[512];
         EiSource *raw = ei_open(fd, label.c_str(), nullptr, 0, b, slab_bytes,
                                 ring_depth, eb, sizeof(eb));
@@ -129,6 +137,7 @@ class Engine {
         EiKeySpec ks{id, names_.back()->c_str(), base_off, row_bytes, n_rows};
         char eb[512];
         if (ei_add_keys(src(), &ks, 1, eb, sizeof(eb)) != EI_OK) {
+            names_.pop_back();
             throw std::runtime_error(eb);
         }
         geoms_.push_back(ks);

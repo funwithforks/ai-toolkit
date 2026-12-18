@@ -357,7 +357,8 @@ class Magi2ExpertSource:
                 layer_id, n_fields = lh
                 table, rowmap, n_active, batch_lease = (
                     self._ws.fault_from_csr_layer_tables_lease_async(
-                        layer_id, gather_ids, expert_offsets, device, n_fields))
+                        layer_id, gather_ids, expert_offsets, device, n_fields,
+                        streaming=(self._pools is None)))
                 self._staged.pop(moe_prefix, None)
                 self._staged_tables[moe_prefix] = (table, rowmap, n_active,
                                                    batch_lease)

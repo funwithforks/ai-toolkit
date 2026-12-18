@@ -1517,6 +1517,7 @@ class CoreMultiHeadMoE(nn.Module):
         self.expert_source = None
         # shared per-model int32 device error flag (set by Magi2Model at load)
         self.expert_error = None
+        self.gradient_checkpointing = False
         self._resident_kernel_table_cache = None
         # expert-apply path carrier: the holder reads model_kwargs
         # expert_kernel once (Magi2Model._load_transformer) and assigns this
@@ -2089,9 +2090,12 @@ class CoreMultiHeadMoE(nn.Module):
             # to the engine directly: the active-row set is derived in C++
             # (ei_fault_from_csr) and no host sync precedes the fault here.
             in_backward = torch._C._current_graph_task_id() != -1
+            hold_lease = in_backward or (
+                self.training and torch.is_grad_enabled()
+                and not getattr(self, "gradient_checkpointing", False))
             src.prefetch_layer_csr(self.expert_prefix, gather_ids,
                                    expert_offsets, x_heads.device,
-                                   hold=in_backward,
+                                   hold=hold_lease,
                                    lease=(self.expert_apply_path == "kernel"))
         out = _ExpertLayerFn.apply(self, x_heads, gather_ids, probs,
                                    expert_offsets, topk_indices)
@@ -2789,9 +2793,15 @@ class Magi2Transformer(nn.Module, OstrisModelMixin):
 
     def enable_gradient_checkpointing(self):
         self.block.gradient_checkpointing = True
+        for m in self.modules():
+            if isinstance(m, CoreMultiHeadMoE):
+                m.gradient_checkpointing = True
 
     def disable_gradient_checkpointing(self):
         self.block.gradient_checkpointing = False
+        for m in self.modules():
+            if isinstance(m, CoreMultiHeadMoE):
+                m.gradient_checkpointing = False
 
     def initialize_for_skip_load(self) -> None:
         _initialize_magi2_skip_load_weights(self)
