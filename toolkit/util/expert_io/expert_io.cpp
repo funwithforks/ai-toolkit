@@ -51,6 +51,7 @@ constexpr unsigned kUringEntries = 1024;
 constexpr int kChunkNormal = 0;
 constexpr int kChunkCpuDirect = 1;
 constexpr int kChunkAdmitGpu = 2;
+constexpr int kTableSlots = 8;
 
 /* ------------------------------------------------------------------ */
 /* io_uring minimal wrapper (UAPI only, no liburing).                  */
@@ -279,8 +280,14 @@ struct EiSource {
     size_t req_cap = 0;
     uint64_t req_seq = 0;
 
-    void *tab_pinned = nullptr;  /* kernel table/rowmap H2D staging scratch */
-    size_t tab_cap = 0;
+    struct TableSlot {
+        void *host = nullptr;
+        size_t cap = 0;
+        cudaEvent_t ev = nullptr;
+        bool in_use = false;
+    };
+    TableSlot tab_slots[kTableSlots];
+    int tab_next = 0;
 
     /* Active rows of the most recent CSR fault, per key set (census).
      * Recorded only while ei_set_census is on (tracing). */
@@ -1061,11 +1068,24 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         }
         size_t tbytes = (size_t)n_rows * n_keys * 2 * sizeof(int64_t);
         size_t need = tbytes + (size_t)n_experts * sizeof(int32_t);
-        if (s->tab_cap < need) {
-            if (s->tab_pinned) cudaFreeHost(s->tab_pinned);
-            s->tab_pinned = nullptr;
-            s->tab_cap = 0;
-            if (cudaHostAlloc(&s->tab_pinned, need,
+        EiSource::TableSlot &slot = s->tab_slots[s->tab_next % kTableSlots];
+        s->tab_next++;
+        if (slot.ev && slot.in_use) {
+            cudaError_t ce = cudaEventSynchronize(slot.ev);
+            if (ce != cudaSuccess) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: table slot wait: %s",
+                         s->label.c_str(), cudaGetErrorString(ce));
+                cleanup_published();
+                return EI_ERR_CUDA;
+            }
+            slot.in_use = false;
+        }
+        if (slot.cap < need) {
+            if (slot.host) cudaFreeHost(slot.host);
+            slot.host = nullptr;
+            slot.cap = 0;
+            if (cudaHostAlloc(&slot.host, need,
                               cudaHostAllocDefault) != cudaSuccess) {
                 snprintf(eb, ebn,
                          "expert_io: %s: table scratch alloc failed",
@@ -1073,11 +1093,21 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 cleanup_published();
                 return EI_ERR_CUDA;
             }
-            s->tab_cap = need;
+            slot.cap = need;
         }
-        int64_t *tt = static_cast<int64_t *>(s->tab_pinned);
+        if (!slot.ev) {
+            if (cudaEventCreateWithFlags(&slot.ev, cudaEventDisableTiming) !=
+                cudaSuccess) {
+                snprintf(eb, ebn,
+                         "expert_io: %s: table slot event failed",
+                         s->label.c_str());
+                cleanup_published();
+                return EI_ERR_CUDA;
+            }
+        }
+        int64_t *tt = static_cast<int64_t *>(slot.host);
         int32_t *rm = reinterpret_cast<int32_t *>(
-            static_cast<char *>(s->tab_pinned) + tbytes);
+            static_cast<char *>(slot.host) + tbytes);
         for (int64_t i = 0; i < n_experts; i++) rm[i] = -1;
         for (int i = 0; i < n_rows; i++) {
             const uint64_t r = rows[i];
@@ -1125,7 +1155,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         cudaError_t t2 = cudaMemcpyAsync(rowmap_dev, rm,
                                          (size_t)n_experts * sizeof(int32_t),
                                          cudaMemcpyHostToDevice, stream);
-        cudaError_t t3 = cudaStreamSynchronize(stream);
+        cudaError_t t3 = cudaGetLastError();
         if (t1 != cudaSuccess || t2 != cudaSuccess || t3 != cudaSuccess) {
             snprintf(eb, ebn, "expert_io: %s: kernel table H2D: %s",
                      s->label.c_str(),
@@ -1135,6 +1165,14 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             cleanup_published();
             return EI_ERR_CUDA;
         }
+        if (cudaEventRecord(slot.ev, stream) != cudaSuccess) {
+            snprintf(eb, ebn, "expert_io: %s: table slot event record: %s",
+                     s->label.c_str(),
+                     cudaGetErrorString(cudaGetLastError()));
+            cleanup_published();
+            return EI_ERR_CUDA;
+        }
+        slot.in_use = true;
         if (n_active_out) *n_active_out = n_rows;
     }
 
@@ -1313,7 +1351,10 @@ void ei_close(EiSource *s) {
         delete sl;
     }
     if (s->req_host) cudaFreeHost(s->req_host);
-    if (s->tab_pinned) cudaFreeHost(s->tab_pinned);
+    for (int i = 0; i < kTableSlots; i++) {
+        if (s->tab_slots[i].host) cudaFreeHost(s->tab_slots[i].host);
+        if (s->tab_slots[i].ev) cudaEventDestroy(s->tab_slots[i].ev);
+    }
     s->ring.teardown();
     delete s;
 }
