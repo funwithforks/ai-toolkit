@@ -81,6 +81,40 @@ typedef struct {
 #define EI_ERR_CUDA (-4)    /* CUDA runtime error (staging or CSR readback) */
 #define EI_ERR_FULL (-5)    /* batch needs more slabs than the pool holds */
 
+/* Cumulative loader counters and phase timings for this source. Counters are
+ * updated on the single consumer thread inside the fault/finish calls; no
+ * logging, allocation or synchronization is added to the load path. */
+typedef struct {
+    uint64_t csr_calls;
+    uint64_t finish_calls;
+    uint64_t rows_raw;
+    uint64_t rows;
+    uint64_t fd_bytes;
+    uint64_t entries;
+    uint64_t chunks;
+    uint64_t jobs;
+    uint64_t res_entries;
+    uint64_t cpu_direct_bytes;
+    uint64_t admit_gpu_bytes;
+    double csr_total;
+    double fault_total;
+    double finish_total;
+    double req_setup;
+    double prep_launch;
+    double prep_wait;
+    double csr_host;
+    double validate;
+    double res_split;
+    double plan;
+    double bind;
+    double issue;
+    double read_wait;
+    double complete_dma;
+    double publish;
+    double table;
+    double tab_wait;
+} EiStats;
+
 /* slab_bytes / ring_depth: transfer-staging sizing (chunk bytes per slab,
  * pool depth per class). 0 selects implementation defaults. Slabs are
  * staging, never a cache: bytes are valid only between the fault call
@@ -202,6 +236,10 @@ int ei_handle_info(EiSource *src, uint64_t handle, void **host_ptr,
 
 /* "uring" or "preadv-pool" -- the backend actually selected. */
 const char *ei_backend_name(EiSource *src);
+
+/* Copy the cumulative loader stats, or clear them. */
+int ei_get_stats(EiSource *src, EiStats *out);
+int ei_reset_stats(EiSource *src);
 
 /* Residency: mark a row as held in a GPU or CPU pool so the fault path does
  * not re-read it from the fd. tier 1 = gpu pool, tier 2 = cpu pool. The row

@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,19 @@ constexpr int kChunkNormal = 0;
 constexpr int kChunkCpuDirect = 1;
 constexpr int kChunkAdmitGpu = 2;
 constexpr int kTableSlots = 8;
+
+static double ei_now_s() {
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+struct EiPhaseTimer {
+    double *acc;
+    double t0 = ei_now_s();
+    explicit EiPhaseTimer(double &a) : acc(&a) {}
+    ~EiPhaseTimer() { *acc += ei_now_s() - t0; }
+};
 
 /* ------------------------------------------------------------------ */
 /* io_uring minimal wrapper (UAPI only, no liburing).                  */
@@ -280,6 +294,7 @@ struct EiSource {
     size_t req_cap = 0;
     uint64_t req_seq = 0;
     int debug_max_active = 0;  /* debug probe cap per CSR fault; 0 = off */
+    EiStats stats{};
 
     struct TableSlot {
         void *host = nullptr;
@@ -562,6 +577,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                    const uint64_t *field_len = nullptr, int n_fields = 0) {
     *n_out = 0;
     if (n_keys <= 0 || n_rows == 0) return EI_OK;
+    EiPhaseTimer dbg_total(s->stats.fault_total);
+    double dbg_t = ei_now_s();
     for (int i = 0; i < n_keys; i++) {
         if (!s->key_index.count(key_ids[i])) {
             if (eb && ebn)
@@ -595,6 +612,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             }
         }
     }
+
+    s->stats.validate += ei_now_s() - dbg_t;
+    dbg_t = ei_now_s();
 
     /* ---- residency split: the single lookup, once per (key,row) at the
      * fault. gpu-tier rows ship as descriptor-only entries (no slab, no
@@ -646,6 +666,10 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             misses[i].push_back({row, nullptr});
         }
     }
+
+    s->stats.res_split += ei_now_s() - dbg_t;
+    s->stats.res_entries += res_entries.size();
+    dbg_t = ei_now_s();
 
     /* ---- plan entries by destination class. Resident tier-1 rows are
      * descriptor-only; tier-2 hits copy pinned arena rows directly to VRAM;
@@ -746,6 +770,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         std::vector<void *> admit_dst;
     };
     std::vector<ChunkPlan> chunk_plans;
+    uint64_t plan_cpu_bytes = 0, plan_admit_bytes = 0;
     auto pack_plans = [&](const std::vector<PlanEntry> &plans, int mode) {
         size_t idx = 0;
         while (idx < plans.size()) {
@@ -756,8 +781,14 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                    (off == 0 || off + plans[idx].len <= s->slab_bytes)) {
                 const PlanEntry &p = plans[idx];
                 cp.entries.push_back(EiEntry{p.key_id, p.row, off, p.len});
-                if (mode == kChunkCpuDirect) cp.cpu_src.push_back(p.src_mem);
-                if (mode == kChunkAdmitGpu) cp.entry_addrs.push_back(p.dst_addr);
+                if (mode == kChunkCpuDirect) {
+                    cp.cpu_src.push_back(p.src_mem);
+                    plan_cpu_bytes += p.len;
+                }
+                if (mode == kChunkAdmitGpu) {
+                    cp.entry_addrs.push_back(p.dst_addr);
+                    plan_admit_bytes += p.len;
+                }
                 if (mode == kChunkNormal) cp.admit_dst.push_back(p.admit_dst);
                 off += p.len;
                 idx++;
@@ -780,11 +811,15 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         return EI_ERR_FULL;
     }
 
+    s->stats.plan += ei_now_s() - dbg_t;
+    dbg_t = ei_now_s();
+
     /* ---- bind slabs + chunks + jobs ---- */
     std::vector<Chunk *> batch;
     std::vector<JobCtx> jobs;
     int rc = EI_OK;
     std::string first_err;
+    uint64_t dbg_fd_bytes = 0, dbg_entries = 0;
     for (size_t ci = 0; ci < chunk_plans.size(); ci++) {
         ChunkPlan &cp = chunk_plans[ci];
         Slab *sl = slab_take(s, is_gpu);
@@ -805,6 +840,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         c->cpu_src = std::move(cp.cpu_src);
         c->entry_addrs = std::move(cp.entry_addrs);
         c->admit_dst = std::move(cp.admit_dst);
+        dbg_entries += c->entries.size();
         size_t base = jobs.size();
         c->job0 = base;
         if (c->mode != kChunkCpuDirect) {
@@ -814,6 +850,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 void *dst = (char *)sl->host + e.offset_in_slab;
                 const long long off =
                     (long long)(ks.base_off + e.row * ks.row_bytes);
+                dbg_fd_bytes += e.length;
                 if (jobs.size() > base) {
                     JobCtx &prev = jobs.back();
                     if (prev.chunk == c &&
@@ -836,6 +873,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         batch.push_back(c);
     }
 
+    s->stats.bind += ei_now_s() - dbg_t;
+
     auto unwind = [&](bool leak_buffers) {
         for (Chunk *c : batch) {
             if (!leak_buffers) slab_give(s, c->slab, c->is_gpu);
@@ -850,6 +889,14 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         return rc;
     }
 
+    s->stats.chunks += (uint64_t)batch.size();
+    s->stats.jobs += (uint64_t)jobs.size();
+    s->stats.entries += dbg_entries;
+    s->stats.fd_bytes += dbg_fd_bytes;
+    s->stats.cpu_direct_bytes += plan_cpu_bytes;
+    s->stats.admit_gpu_bytes += plan_admit_bytes;
+
+    dbg_t = ei_now_s();
     /* ---- issue all reads ---- */
     bool poisoned = false;  /* kernel may still write our buffers */
     if (s->backend == EI_BACKEND_URING) {
@@ -906,10 +953,14 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         s->cv.notify_all();
     }
 
+    s->stats.issue += ei_now_s() - dbg_t;
+    dbg_t = ei_now_s();
+
     /* ---- complete chunk by chunk; DMA as each chunk's reads land ---- */
     bool abort = false;
     for (size_t ci = 0; ci < batch.size() && !abort; ci++) {
         Chunk *c = batch[ci];
+        double dbg_wait_t = ei_now_s();
         if (s->backend == EI_BACKEND_URING) {
             while (c->pending.load() > 0 && !c->failed) {
                 bool got = s->ring.reap_one_blocking(
@@ -947,6 +998,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                        (c->failed && c->pending.load() == 0);
             });
         }
+        s->stats.read_wait += ei_now_s() - dbg_wait_t;
         if (c->failed) {
             if (c->pending.load() > 0) {
                 if (s->backend == EI_BACKEND_URING) {
@@ -1025,6 +1077,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         return rc;
     }
 
+    s->stats.complete_dma += ei_now_s() - dbg_t;
+    dbg_t = ei_now_s();
+
     /* ---- publish handles ---- */
     for (size_t ci = 0; ci < batch.size(); ci++) {
         uint64_t h = s->next_handle++;
@@ -1040,6 +1095,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         rollback_admissions();
         *n_out = 0;
     };
+    s->stats.publish += ei_now_s() - dbg_t;
+    dbg_t = ei_now_s();
 
     /* ---- kernel table emission (router hand-off contract; CSR callers
      * only): row-major (addr, len) per staged row x key_ids field order,
@@ -1085,7 +1142,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         EiSource::TableSlot &slot = s->tab_slots[s->tab_next % kTableSlots];
         s->tab_next++;
         if (slot.ev && slot.in_use) {
+            double dbg_tw = ei_now_s();
             cudaError_t ce = cudaEventSynchronize(slot.ev);
+            s->stats.tab_wait += ei_now_s() - dbg_tw;
             if (ce != cudaSuccess) {
                 snprintf(eb, ebn,
                          "expert_io: %s: table slot wait: %s",
@@ -1219,6 +1278,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         slot.in_use = true;
         if (n_active_out) *n_active_out = n_rows;
     }
+
+    if (table_dev) s->stats.table += ei_now_s() - dbg_t;
 
     /* ---- resident handle: descriptor-only, no slab, no fd read, no DMA ---- */
     if (!res_entries.empty()) {
@@ -1362,6 +1423,37 @@ int ei_add_keys(EiSource *s, const EiKeySpec *keys, int n_keys, char *eb,
 
 void ei_close(EiSource *s) {
     if (!s) return;
+    if (s->stats.csr_calls || s->stats.finish_calls) {
+        const EiStats &st = s->stats;
+        const double total = st.csr_total + st.finish_total;
+        const double gib = (double)st.fd_bytes / (1024.0 * 1024.0 * 1024.0);
+        const double rate = total > 0 ? gib / total : 0.0;
+        printf("[expert_io] %s: stats csr=%llu finish=%llu rows=%llu/%llu "
+               "fd=%llu fd_GiB=%.3f entries=%llu chunks=%llu jobs=%llu "
+               "res=%llu cpu_direct_bytes=%llu admit_gpu_bytes=%llu "
+               "total_s=%.3f csr_s=%.3f finish_s=%.3f rate_GiBps=%.3f "
+               "req_setup_s=%.3f prep_launch_s=%.3f prep_wait_s=%.3f "
+               "csr_host_s=%.3f fault_s=%.3f validate_s=%.3f res_split_s=%.3f "
+               "plan_s=%.3f bind_s=%.3f issue_s=%.3f read_wait_s=%.3f "
+               "complete_dma_s=%.3f publish_s=%.3f table_s=%.3f "
+               "tab_wait_s=%.3f\n",
+               s->label.c_str(), (unsigned long long)st.csr_calls,
+               (unsigned long long)st.finish_calls,
+               (unsigned long long)st.rows,
+               (unsigned long long)st.rows_raw,
+               (unsigned long long)st.fd_bytes, gib,
+               (unsigned long long)st.entries,
+               (unsigned long long)st.chunks,
+               (unsigned long long)st.jobs,
+               (unsigned long long)st.res_entries,
+               (unsigned long long)st.cpu_direct_bytes,
+               (unsigned long long)st.admit_gpu_bytes, total, st.csr_total,
+               st.finish_total, rate, st.req_setup, st.prep_launch,
+               st.prep_wait, st.csr_host, st.fault_total, st.validate,
+               st.res_split, st.plan, st.bind, st.issue, st.read_wait,
+               st.complete_dma, st.publish, st.table, st.tab_wait);
+        fflush(stdout);
+    }
     if (!s->workers.empty()) {
         {
             std::lock_guard<std::mutex> lk(s->mu);
@@ -1439,6 +1531,9 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
         (n_fields > 0 && (n_keys != 1 || !field_off || !field_len)))
         return EI_ERR_INVALID;
     (void)gather_ids_dev;  /* accepted, not dereferenced */
+    EiPhaseTimer dbg_total(s->stats.csr_total);
+    s->stats.csr_calls++;
+    double dbg_t = ei_now_s();
     cudaStream_t stream = (cudaStream_t)cuda_stream;
     const size_t need = sizeof(EiCsrRequest) +
                         (size_t)n_experts * sizeof(uint64_t);
@@ -1468,9 +1563,11 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
         s->req_dev = dev;
         s->req_cap = need;
     }
+    s->stats.req_setup += ei_now_s() - dbg_t;
     EiCsrRequest *rhost = static_cast<EiCsrRequest *>(s->req_host);
     memset(rhost, 0, sizeof(EiCsrRequest));
     const uint64_t seq = ++s->req_seq;
+    dbg_t = ei_now_s();
     {
         char peb[256];
         if (ei_prep_csr_request(s->req_dev, expert_offsets_dev, n_experts,
@@ -1480,6 +1577,8 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
             return EI_ERR_CUDA;
         }
     }
+    s->stats.prep_launch += ei_now_s() - dbg_t;
+    dbg_t = ei_now_s();
     for (;;) {
         uint64_t got = __atomic_load_n(&rhost->ready_seq, __ATOMIC_ACQUIRE);
         if (got == seq) break;
@@ -1492,6 +1591,8 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
         }
         std::this_thread::yield();
     }
+    s->stats.prep_wait += ei_now_s() - dbg_t;
+    dbg_t = ei_now_s();
     if (rhost->error == 1) {
         if (eb && ebn)
             snprintf(eb, ebn,
@@ -1518,6 +1619,7 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
                      (unsigned long long)rhost->bad_b);
         return EI_ERR_INVALID;
     }
+    s->stats.rows_raw += rhost->n_rows;
     std::vector<uint64_t> rows;
     rows.reserve((size_t)rhost->n_rows);
     for (uint64_t i = 0; i < rhost->n_rows; i++)
@@ -1530,6 +1632,8 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     if (s->census_on)
         s->csr_census[std::vector<uint32_t>(key_ids, key_ids + n_keys)] =
             rows;
+    s->stats.rows += rows.size();
+    s->stats.csr_host += ei_now_s() - dbg_t;
     if (rows.empty()) {
         *n_out = 0;
         if (n_active_out) *n_active_out = 0;
@@ -1639,6 +1743,8 @@ int ei_wait(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
 int ei_finish(EiSource *s, const uint64_t *handles, int n_handles, char *eb,
               size_t ebn) {
     if (!s || (n_handles > 0 && !handles)) return EI_ERR_INVALID;
+    s->stats.finish_calls++;
+    EiPhaseTimer dbg_total(s->stats.finish_total);
     std::vector<Chunk *> cs;
     cs.reserve((size_t)(n_handles > 0 ? n_handles : 0));
     {
@@ -1750,6 +1856,18 @@ int ei_handle_info(EiSource *s, uint64_t handle, void **host_ptr,
 const char *ei_backend_name(EiSource *s) {
     if (!s) return "none";
     return s->backend == EI_BACKEND_URING ? "uring" : "preadv-pool";
+}
+
+int ei_get_stats(EiSource *s, EiStats *out) {
+    if (!s || !out) return EI_ERR_INVALID;
+    *out = s->stats;
+    return EI_OK;
+}
+
+int ei_reset_stats(EiSource *s) {
+    if (!s) return EI_ERR_INVALID;
+    s->stats = EiStats{};
+    return EI_OK;
 }
 
 int ei_residency_set(EiSource *s, uint32_t key_id, uint64_t row, int tier,

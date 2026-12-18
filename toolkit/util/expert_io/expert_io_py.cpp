@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-14"
+#define EI_ABI_VERSION "ei-abi-15"
 
 namespace {
 
@@ -594,6 +594,47 @@ class Engine {
 
     std::string backend_name() { return ei_backend_name(src()); }
 
+    py::dict stats() {
+        EiStats st{};
+        if (ei_get_stats(src(), &st) != EI_OK)
+            throw std::runtime_error("expert_io: ei_get_stats failed");
+        py::dict d;
+        d["csr_calls"] = st.csr_calls;
+        d["finish_calls"] = st.finish_calls;
+        d["rows_raw"] = st.rows_raw;
+        d["rows"] = st.rows;
+        d["fd_bytes"] = st.fd_bytes;
+        d["entries"] = st.entries;
+        d["chunks"] = st.chunks;
+        d["jobs"] = st.jobs;
+        d["res_entries"] = st.res_entries;
+        d["cpu_direct_bytes"] = st.cpu_direct_bytes;
+        d["admit_gpu_bytes"] = st.admit_gpu_bytes;
+        d["csr_total"] = st.csr_total;
+        d["fault_total"] = st.fault_total;
+        d["finish_total"] = st.finish_total;
+        d["req_setup"] = st.req_setup;
+        d["prep_launch"] = st.prep_launch;
+        d["prep_wait"] = st.prep_wait;
+        d["csr_host"] = st.csr_host;
+        d["validate"] = st.validate;
+        d["res_split"] = st.res_split;
+        d["plan"] = st.plan;
+        d["bind"] = st.bind;
+        d["issue"] = st.issue;
+        d["read_wait"] = st.read_wait;
+        d["complete_dma"] = st.complete_dma;
+        d["publish"] = st.publish;
+        d["table"] = st.table;
+        d["tab_wait"] = st.tab_wait;
+        return d;
+    }
+
+    void reset_stats() {
+        if (ei_reset_stats(src()) != EI_OK)
+            throw std::runtime_error("expert_io: ei_reset_stats failed");
+    }
+
   private:
     py::list deliver(uint64_t *handles, int nh, char *eb,
                      py::list *entries_out = nullptr) {
@@ -737,5 +778,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("drain_census", &Engine::drain_census)
         .def("set_debug_max_active", &Engine::set_debug_max_active,
              py::arg("max_active"))
+        .def("stats", &Engine::stats)
+        .def("reset_stats", &Engine::reset_stats)
         .def("backend_name", &Engine::backend_name);
 }
