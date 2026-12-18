@@ -1284,27 +1284,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 break;
             }
             if (s->backend == EI_BACKEND_CUFILE && is_gpu) {
-                for (size_t k = 0; k < c->entries.size(); k++) {
-                    auto &e = c->entries[k];
-                    const long long off = c->file_off[k];
-                    if ((off & 4095) || (e.length & 4095) ||
-                        (e.offset_in_slab & 4095) ||
-                        ((uintptr_t)sl->dev & 4095)) {
-                        if (eb && ebn)
-                            snprintf(eb, ebn,
-                                     "expert_io: %s: cufile unaligned read "
-                                     "row %llu file_off=%lld len=%llu "
-                                     "slab_off=%llu",
-                                     s->label.c_str(),
-                                     (unsigned long long)e.row, off,
-                                     (unsigned long long)e.length,
-                                     (unsigned long long)e.offset_in_slab);
-                        rc = EI_ERR_INVALID;
-                        break;
-                    }
-                    dbg_fd_bytes += e.length;
-                }
-                if (rc != EI_OK) break;
+                for (const auto &e : c->entries) dbg_fd_bytes += e.length;
                 c->cufile_direct = true;
                 c->njobs = 0;
                 c->pending.store(0);
@@ -1876,6 +1856,29 @@ EiSource *ei_open(int fd, const char *file_label, const EiKeySpec *keys,
 
     std::string reason;
     if (backend == EI_BACKEND_CUFILE) {
+        if (s->slab_bytes & 4095) {
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len,
+                         "expert_io: %s: cufile requires slab_bytes multiple "
+                         "of 4096 (got %llu)",
+                         s->label.c_str(),
+                         (unsigned long long)s->slab_bytes);
+            delete s;
+            return nullptr;
+        }
+        for (const EiKeySpec &ks : s->keys) {
+            if ((ks.base_off & 4095) || (ks.row_bytes & 4095)) {
+                if (errbuf && errbuf_len)
+                    snprintf(errbuf, errbuf_len,
+                             "expert_io: %s: cufile key %s requires 4 KiB "
+                             "aligned base_off/row_bytes (base %llu, row %llu)",
+                             s->label.c_str(), ks.name ? ks.name : "?",
+                             (unsigned long long)ks.base_off,
+                             (unsigned long long)ks.row_bytes);
+                delete s;
+                return nullptr;
+            }
+        }
         char ceb[512];
         if (!cufile_open_source(s, fd, ceb, sizeof(ceb))) {
             if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "%s", ceb);
@@ -1948,6 +1951,18 @@ int ei_add_keys(EiSource *s, const EiKeySpec *keys, int n_keys, char *eb,
             if (eb && ebn)
                 snprintf(eb, ebn, "expert_io: %s: duplicate key_id %u",
                          s->label.c_str(), keys[i].key_id);
+            return EI_ERR_INVALID;
+        }
+        if (s->backend == EI_BACKEND_CUFILE &&
+            ((keys[i].base_off & 4095) || (keys[i].row_bytes & 4095))) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: cufile key %s requires 4 KiB aligned "
+                         "base_off/row_bytes (base %llu, row %llu)",
+                         s->label.c_str(),
+                         keys[i].name ? keys[i].name : "?",
+                         (unsigned long long)keys[i].base_off,
+                         (unsigned long long)keys[i].row_bytes);
             return EI_ERR_INVALID;
         }
         max_row = std::max(max_row, keys[i].row_bytes);
