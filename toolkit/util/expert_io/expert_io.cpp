@@ -267,6 +267,7 @@ struct EiSource {
     std::deque<JobCtx *> jobq;  /* POOL backend work queue */
     bool quit = false;
     std::vector<std::thread> workers;
+    std::vector<cudaEvent_t> ev_free;
 
     uint64_t next_handle = 1;
     uint64_t next_dma_seq = 1;
@@ -353,17 +354,28 @@ static void mark_resident(EiSource *s, uint32_t key_id, uint64_t row,
 }
 
 /* Complete one read outcome on its chunk (shared by both backends).
- * `ok` false with a prepared error string. Locks per mutation. */
+ * `ok` false with a prepared error string. Only the last completion takes
+ * the lock and wakes the consumer. */
 static void job_done(EiSource *s, JobCtx *j, bool ok, const std::string &err) {
-    std::lock_guard<std::mutex> lk(s->mu);
     Chunk *c = j->chunk;
-    if (!ok && !c->failed) {
-        c->failed = true;
-        c->err_code = EI_ERR_IO;
-        c->err = err;
+    if (!ok) {
+        std::lock_guard<std::mutex> lk(s->mu);
+        if (!c->failed) {
+            c->failed = true;
+            c->err_code = EI_ERR_IO;
+            c->err = err;
+        }
+        int prev = c->pending.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 1) c->reads_done = true;
+        s->cv.notify_all();
+        return;
     }
-    if (--c->pending == 0) c->reads_done = true;
-    s->cv.notify_all();
+    int prev = c->pending.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) {
+        std::lock_guard<std::mutex> lk(s->mu);
+        c->reads_done = true;
+        s->cv.notify_all();
+    }
 }
 
 /* ---- slab pool ---- */
@@ -512,12 +524,21 @@ static bool chunk_dma(EiSource *s, Chunk *c, cudaStream_t stream, char *eb,
         }
     }
     if (!c->ev) {
-        if (cudaEventCreateWithFlags(&c->ev, cudaEventDisableTiming) !=
-            cudaSuccess) {
-            if (eb && ebn)
-                snprintf(eb, ebn, "expert_io: %s: cudaEventCreate failed",
-                         s->label.c_str());
-            return false;
+        {
+            std::lock_guard<std::mutex> lk(s->mu);
+            if (!s->ev_free.empty()) {
+                c->ev = s->ev_free.back();
+                s->ev_free.pop_back();
+            }
+        }
+        if (!c->ev) {
+            if (cudaEventCreateWithFlags(&c->ev, cudaEventDisableTiming) !=
+                cudaSuccess) {
+                if (eb && ebn)
+                    snprintf(eb, ebn, "expert_io: %s: cudaEventCreate failed",
+                             s->label.c_str());
+                return false;
+            }
         }
     }
     c->stream = stream;
@@ -890,9 +911,31 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             }
         } else {
             std::unique_lock<std::mutex> lk(s->mu);
-            s->cv.wait(lk, [&] { return c->reads_done || c->failed; });
+            s->cv.wait(lk, [&] {
+                return c->reads_done ||
+                       (c->failed && c->pending.load() == 0);
+            });
         }
         if (c->failed) {
+            if (c->pending.load() > 0) {
+                if (s->backend == EI_BACKEND_URING) {
+                    while (c->pending.load() > 0) {
+                        bool got = s->ring.reap_one_blocking(
+                            [&](struct io_uring_cqe &cqe) {
+                                JobCtx &cj = jobs[cqe.user_data];
+                                bool ok = cqe.res >= 0 &&
+                                          (uint64_t)cqe.res == cj.len;
+                                std::string err = "expert_io: " + s->label +
+                                                  ": uring read failed";
+                                job_done(s, &cj, ok, err);
+                            });
+                        if (!got) break;
+                    }
+                } else {
+                    std::unique_lock<std::mutex> lk(s->mu);
+                    s->cv.wait(lk, [&] { return c->pending.load() == 0; });
+                }
+            }
             abort = true;
             rc = c->err_code;
             if (first_err.empty()) first_err = c->err;
@@ -924,7 +967,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
      * references freed jobs, then unwind everything */
     if (abort) {
         for (Chunk *c : batch) {
-            if (c->reads_done) continue;
+            if (c->pending.load() == 0) continue;
             if (s->backend == EI_BACKEND_URING) {
                 while (c->pending.load() > 0) {
                     bool got = s->ring.reap_one_blocking(
@@ -938,7 +981,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 }
             } else {
                 std::unique_lock<std::mutex> lk(s->mu);
-                s->cv.wait(lk, [&] { return c->reads_done || c->failed; });
+                s->cv.wait(lk, [&] { return c->pending.load() == 0; });
             }
         }
         if (is_gpu)
@@ -1227,6 +1270,8 @@ void ei_close(EiSource *s) {
         delete c;
     }
     s->chunks.clear();
+    for (cudaEvent_t ev : s->ev_free) cudaEventDestroy(ev);
+    s->ev_free.clear();
     for (auto &pl : s->pool_list) free_pool_arenas(pl);
     s->pool_list.clear();
     s->pool_index.clear();
@@ -1509,7 +1554,10 @@ int ei_release(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
         }
     }
     if (c->slab) slab_give(s, c->slab, c->is_gpu);  /* resident chunks own no slab */
-    if (c->ev) cudaEventDestroy(c->ev);
+    if (c->ev) {
+        s->ev_free.push_back(c->ev);
+        c->ev = nullptr;
+    }
     delete c;
     s->chunks.erase(it);
     return EI_OK;
