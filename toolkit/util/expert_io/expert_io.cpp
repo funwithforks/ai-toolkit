@@ -227,6 +227,7 @@ struct AsyncBatch {
     uint32_t blob_key_id = 0;
     int n_fields = 0;
     const LayerDesc *layer = nullptr;
+    bool complete_rows = false;
     std::vector<uint32_t> key_ids;
     std::vector<uint64_t> field_off, field_len;
     const void *gather_ids_dev = nullptr;
@@ -260,6 +261,8 @@ struct Chunk {
     bool is_gpu = false;
     bool reads_done = false;
     bool ev_done = false;   /* cpu chunks start done; gpu after event sync */
+    int stage0 = 0;
+    int n_stages = 0;
     bool resident = false;  /* descriptor-only: slot dev_bufs, no slab, no fd read */
     bool failed = false;
     int err_code = EI_OK;
@@ -666,7 +669,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                    void *table_dev = nullptr, void *rowmap_dev = nullptr,
                    int64_t n_experts = 0, int *n_active_out = nullptr,
                    const uint64_t *field_off = nullptr,
-                   const uint64_t *field_len = nullptr, int n_fields = 0) {
+                   const uint64_t *field_len = nullptr, int n_fields = 0,
+                   bool complete_rows_allowed = false) {
     *n_out = 0;
     if (n_keys <= 0 || n_rows == 0) return EI_OK;
     EiPhaseTimer dbg_total(s->stats.fault_total);
@@ -858,6 +862,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     }
     struct ChunkPlan {
         int mode = kChunkNormal;
+        int stage0 = 0;
+        int n_stages = 0;
         std::vector<EiEntry> entries;
         std::vector<long long> file_off;
         std::vector<void *> cpu_src;
@@ -893,9 +899,77 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             chunk_plans.push_back(std::move(cp));
         }
     };
-    pack_plans(normal_plans, kChunkNormal);
-    pack_plans(cpu_plans, kChunkCpuDirect);
-    pack_plans(admit_gpu_plans, kChunkAdmitGpu);
+    bool complete_rows = complete_rows_allowed && is_gpu && table_dev &&
+                         pool == nullptr && res_entries.empty() && n_rows > 0 &&
+                         (size_t)n_keys * (size_t)n_rows ==
+                             normal_plans.size();
+    if (complete_rows) {
+        for (int i = 0; i < n_keys && complete_rows; i++)
+            for (int r = 0; r < n_rows; r++)
+                if (normal_plans[(size_t)i * (size_t)n_rows + (size_t)r]
+                        .src_mem != nullptr ||
+                    normal_plans[(size_t)i * (size_t)n_rows + (size_t)r]
+                        .admit_dst != nullptr) {
+                    complete_rows = false;
+                    break;
+                }
+    }
+    bool pack_error = false;
+    if (complete_rows) {
+        std::vector<uint64_t> row_bytes((size_t)n_rows, 0);
+        for (int i = 0; i < n_keys; i++)
+            for (int r = 0; r < n_rows; r++)
+                row_bytes[(size_t)r] +=
+                    normal_plans[(size_t)i * (size_t)n_rows + (size_t)r].len;
+        size_t r = 0;
+        while (r < (size_t)n_rows) {
+            ChunkPlan cp;
+            cp.mode = kChunkNormal;
+            const size_t s0 = r;
+            uint64_t off = 0;
+            while (r < (size_t)n_rows) {
+                const uint64_t rb = row_bytes[r];
+                if (rb > s->slab_bytes) {
+                    pack_error = true;
+                    break;
+                }
+                if (off != 0 && off + rb > s->slab_bytes) break;
+                off += rb;
+                r++;
+            }
+            if (pack_error) break;
+            cp.stage0 = (int)s0;
+            cp.n_stages = (int)(r - s0);
+            uint64_t coff = 0;
+            for (int i = 0; i < n_keys; i++) {
+                for (size_t rr = s0; rr < r; rr++) {
+                    const PlanEntry &p = normal_plans[
+                        (size_t)i * (size_t)n_rows + rr];
+                    cp.entries.push_back(
+                        EiEntry{p.key_id, p.row, coff, p.len});
+                    cp.file_off.push_back((long long)p.file_off);
+                    cp.admit_dst.push_back(p.admit_dst);
+                    coff += p.len;
+                }
+            }
+            chunk_plans.push_back(std::move(cp));
+        }
+        if (pack_error) {
+            rollback_admissions();
+            *n_out = 0;
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: row fields exceed slab_bytes %llu "
+                         "for complete-row packing",
+                         s->label.c_str(),
+                         (unsigned long long)s->slab_bytes);
+            return EI_ERR_INVALID;
+        }
+    } else {
+        pack_plans(normal_plans, kChunkNormal);
+        pack_plans(cpu_plans, kChunkCpuDirect);
+        pack_plans(admit_gpu_plans, kChunkAdmitGpu);
+    }
     int res_handles = res_entries.empty() ? 0 : 1;
     if ((int)chunk_plans.size() + res_handles > max_handles) {
         rollback_admissions();
@@ -932,6 +1006,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         c->slab = sl;
         c->is_gpu = is_gpu;
         c->mode = cp.mode;
+        c->stage0 = cp.stage0;
+        c->n_stages = cp.n_stages;
         c->ev_done = !is_gpu;
         c->entries = std::move(cp.entries);
         c->cpu_src = std::move(cp.cpu_src);
@@ -1760,7 +1836,8 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
                           const uint64_t *field_off = nullptr,
                           const uint64_t *field_len = nullptr,
                           int n_fields = 0,
-                          void *dma_stream_arg = nullptr) {
+                          void *dma_stream_arg = nullptr,
+                          bool complete_rows_allowed = false) {
     if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
         !key_ids || !out_handles || !n_out ||
         (n_fields > 0 && (n_keys != 1 || !field_off || !field_len)))
@@ -1893,7 +1970,8 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     return fault_expanded(s, key_ids, n_keys, rows.data(), (int)rows.size(),
                           true, data_stream, out_handles, max_handles, n_out,
                           eb, ebn, table_dev, rowmap_dev, n_experts,
-                          n_active_out, field_off, field_len, n_fields);
+                          n_active_out, field_off, field_len, n_fields,
+                          complete_rows_allowed);
 }
 
 int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
@@ -1974,7 +2052,7 @@ static void async_run_batch(EiSource *s, AsyncBatch *b) {
                 b->n_tokens, kids, nk, b->cuda_stream, b->handles.data(),
                 (int)b->handles.size(), &nh, b->table_dev, b->rowmap_dev,
                 &b->n_active, eb, sizeof(eb), foff, flen, nf,
-                (void *)s->copy_stream);
+                (void *)s->copy_stream, b->complete_rows);
             if (rc == EI_ERR_FULL && nh > (int)b->handles.size()) {
                 b->handles.resize((size_t)nh);
                 continue;
@@ -2024,7 +2102,8 @@ static int async_submit_impl(EiSource *s, bool is_blob, uint32_t blob_key_id,
                              int64_t n_tokens, const uint32_t *key_ids,
                              int n_keys, void *cuda_stream, void *table_dev,
                              void *rowmap_dev, uint64_t *out_batch, char *eb,
-                             size_t ebn, const LayerDesc *layer_desc = nullptr) {
+                             size_t ebn, const LayerDesc *layer_desc = nullptr,
+                             bool complete_rows_allowed = false) {
     const bool has_layer = layer_desc != nullptr;
     if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
         (!has_layer && (!key_ids || n_keys <= 0)) || !out_batch || !table_dev ||
@@ -2080,6 +2159,7 @@ static int async_submit_impl(EiSource *s, bool is_blob, uint32_t blob_key_id,
     b->blob_key_id = blob_key_id;
     b->n_fields = n_fields;
     b->layer = layer_desc;
+    b->complete_rows = complete_rows_allowed;
     if (!has_layer) {
         b->key_ids.assign(key_ids, key_ids + n_keys);
         if (n_fields > 0) {
