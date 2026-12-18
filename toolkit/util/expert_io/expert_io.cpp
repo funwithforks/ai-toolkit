@@ -411,20 +411,7 @@ static Slab *slab_take(EiSource *s, bool is_gpu) {
 
 static void slab_give(EiSource *s, Slab *slab, bool is_gpu) {
     std::vector<Slab *> &fl = is_gpu ? s->gpu_free : s->cpu_free;
-    if ((int)fl.size() >= s->ring_depth) {
-        if (is_gpu) {
-            cudaDeviceSynchronize();  /* may be freed from an arbitrary
-                                         thread (front-end GC); no DMA may
-                                         be in flight against these pages */
-            cudaFree(slab->dev);
-            cudaFreeHost(slab->host);
-        } else {
-            free(slab->host);
-        }
-        delete slab;
-    } else {
-        fl.push_back(slab);
-    }
+    fl.push_back(slab);
 }
 
 /* ---- reads ---- */
