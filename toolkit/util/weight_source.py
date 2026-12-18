@@ -604,7 +604,7 @@ class WeightSource:
         table = torch.empty((n_experts * len(keys), 2), dtype=torch.int64,
                             device=dev)
         rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
-        n_active, lease = self._engine().fault_csr_tables_lease(
+        n_active, lease = self._engine().fault_csr_tables_lease_async(
             [r[0] for r in regs], expert_offsets.data_ptr(), n_experts,
             gather_ids.numel(), int(stream), gather_ids.data_ptr(),
             table.data_ptr(), rowmap.data_ptr())
@@ -636,7 +636,7 @@ class WeightSource:
         table = torch.empty((n_experts * len(field_off), 2),
                             dtype=torch.int64, device=dev)
         rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
-        n_active, lease = self._engine().fault_csr_blob_tables_lease(
+        n_active, lease = self._engine().fault_csr_blob_tables_lease_async(
             int(kid), [int(v) for v in field_off],
             [int(v) for v in field_len], expert_offsets.data_ptr(),
             n_experts, gather_ids.numel(), int(stream),

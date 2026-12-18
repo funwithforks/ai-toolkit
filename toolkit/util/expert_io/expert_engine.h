@@ -202,6 +202,31 @@ int ei_fault_from_csr_blob_tables(EiSource *src, const void *gather_ids_dev,
                                   void *rowmap_dev, int *n_active_out,
                                   char *errbuf, size_t errbuf_len);
 
+/* Async submit variants: queue the CSR table pass on the engine completion
+ * worker, using an engine copy stream for table/data transfers. Wait until
+ * the batch ready event is recorded, enqueue a compute-stream wait on that
+ * event, and return the active count. Release the batch only after compute
+ * kernels using the tables/slabs have been enqueued on that stream. Callers
+ * serialize source access: wait for the queued batch before issuing another
+ * source call; the worker mutates source state during the batch. */
+int ei_fault_from_csr_tables_async(EiSource *src, const void *gather_ids_dev,
+                                   const void *expert_offsets_dev,
+                                   int64_t n_experts, int64_t n_tokens,
+                                   const uint32_t *key_ids, int n_keys,
+                                   void *cuda_stream, void *table_dev,
+                                   void *rowmap_dev, uint64_t *out_batch,
+                                   char *errbuf, size_t errbuf_len);
+int ei_fault_from_csr_blob_tables_async(
+    EiSource *src, const void *gather_ids_dev,
+    const void *expert_offsets_dev, int64_t n_experts, int64_t n_tokens,
+    uint32_t blob_key_id, int n_fields, const uint64_t *field_off,
+    const uint64_t *field_len, void *cuda_stream, void *table_dev,
+    void *rowmap_dev, uint64_t *out_batch, char *errbuf, size_t errbuf_len);
+int ei_async_wait_stream(EiSource *src, uint64_t batch, void *cuda_stream,
+                         int *n_active_out, char *errbuf, size_t errbuf_len);
+int ei_async_release(EiSource *src, uint64_t batch, void *cuda_stream,
+                     char *errbuf, size_t errbuf_len);
+
 /* Active rows of the most recent ei_fault_from_csr* for this key set
  * (router census source): copies up to cap rows into rows_out, returns
  * the count, or -1 when no CSR fault has been recorded for these keys. */

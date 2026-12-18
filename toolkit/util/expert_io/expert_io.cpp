@@ -195,6 +195,41 @@ struct Slab {
     bool pinned = false;
 };
 
+struct EiSource;
+
+struct DeferredSlabs {
+    cudaEvent_t ev = nullptr;
+    std::vector<Slab *> gpu;
+    std::vector<Slab *> cpu;
+    std::vector<cudaEvent_t> chunk_ev;
+};
+
+struct AsyncBatch {
+    EiSource *src = nullptr;
+    uint64_t id = 0;
+    int device = -1;
+    bool is_blob = false;
+    uint32_t blob_key_id = 0;
+    int n_fields = 0;
+    std::vector<uint32_t> key_ids;
+    std::vector<uint64_t> field_off, field_len;
+    const void *gather_ids_dev = nullptr;
+    const void *expert_offsets_dev = nullptr;
+    int64_t n_experts = 0, n_tokens = 0;
+    void *cuda_stream = nullptr;
+    void *table_dev = nullptr;
+    void *rowmap_dev = nullptr;
+    std::vector<uint64_t> handles;
+    int n_active = 0;
+    cudaEvent_t ready = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool ready_flag = false;
+    bool failed = false;
+    int err_code = EI_OK;
+    std::string err;
+};
+
 struct Chunk {
     Slab *slab = nullptr;
     std::vector<EiEntry> entries;
@@ -320,6 +355,20 @@ struct EiSource {
      * consulted once per (key,row) before issuing reads so resident rows are
      * not re-read from the fd. */
     std::map<uint32_t, EiKeyResidency> residency;
+
+    std::deque<DeferredSlabs *> deferred;
+    std::mutex defer_mu;
+
+    std::map<uint64_t, AsyncBatch *> async_batches;
+    std::deque<AsyncBatch *> async_q;
+    std::mutex async_mu;
+    std::condition_variable async_cv;
+    std::thread async_thread;
+    bool async_quit = false;
+    bool async_started = false;
+    cudaStream_t copy_stream = nullptr;
+    int copy_device = -1;
+    uint64_t next_batch = 1;
 };
 
 static std::string ename(EiSource *s, uint32_t key_id) {
@@ -405,7 +454,28 @@ static void job_done(EiSource *s, JobCtx *j, bool ok, const std::string &err) {
 }
 
 /* ---- slab pool ---- */
+static void reap_deferred_slabs(EiSource *s) {
+    std::lock_guard<std::mutex> lk(s->defer_mu);
+    for (auto it = s->deferred.begin(); it != s->deferred.end();) {
+        DeferredSlabs *g = *it;
+        cudaError_t q = cudaEventQuery(g->ev);
+        if (q == cudaSuccess) {
+            for (Slab *sl : g->gpu) s->gpu_free.push_back(sl);
+            for (Slab *sl : g->cpu) s->cpu_free.push_back(sl);
+            for (cudaEvent_t ev : g->chunk_ev)
+                if (ev) s->ev_free.push_back(ev);
+            cudaEventDestroy(g->ev);
+            delete g;
+            it = s->deferred.erase(it);
+        } else {
+            if (q != cudaErrorNotReady) (void)cudaGetLastError();
+            ++it;
+        }
+    }
+}
+
 static Slab *slab_take(EiSource *s, bool is_gpu) {
+    reap_deferred_slabs(s);
     std::vector<Slab *> &fl = is_gpu ? s->gpu_free : s->cpu_free;
     if (!fl.empty()) {
         Slab *sl = fl.back();
@@ -1505,6 +1575,37 @@ void ei_close(EiSource *s) {
                st.complete_dma, st.publish, st.table, st.tab_wait);
         fflush(stdout);
     }
+    if (s->async_started) {
+        {
+            std::lock_guard<std::mutex> lk(s->async_mu);
+            s->async_quit = true;
+        }
+        s->async_cv.notify_all();
+        if (s->async_thread.joinable()) s->async_thread.join();
+        for (auto &kv : s->async_batches) {
+            AsyncBatch *b = kv.second;
+            if (b->ready) cudaEventDestroy(b->ready);
+            delete b;
+        }
+        s->async_batches.clear();
+        if (s->copy_stream) {
+            cudaStreamDestroy(s->copy_stream);
+            s->copy_stream = nullptr;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(s->defer_mu);
+        for (DeferredSlabs *g : s->deferred) {
+            cudaEventSynchronize(g->ev);
+            for (Slab *sl : g->gpu) s->gpu_free.push_back(sl);
+            for (Slab *sl : g->cpu) s->cpu_free.push_back(sl);
+            for (cudaEvent_t ev : g->chunk_ev)
+                if (ev) s->ev_free.push_back(ev);
+            cudaEventDestroy(g->ev);
+            delete g;
+        }
+        s->deferred.clear();
+    }
     if (!s->workers.empty()) {
         {
             std::lock_guard<std::mutex> lk(s->mu);
@@ -1576,7 +1677,8 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
                           int *n_active_out, char *eb, size_t ebn,
                           const uint64_t *field_off = nullptr,
                           const uint64_t *field_len = nullptr,
-                          int n_fields = 0) {
+                          int n_fields = 0,
+                          void *dma_stream_arg = nullptr) {
     if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
         !key_ids || !out_handles || !n_out ||
         (n_fields > 0 && (n_keys != 1 || !field_off || !field_len)))
@@ -1585,7 +1687,9 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     EiPhaseTimer dbg_total(s->stats.csr_total);
     s->stats.csr_calls++;
     double dbg_t = ei_now_s();
-    cudaStream_t stream = (cudaStream_t)cuda_stream;
+    cudaStream_t prep_stream = (cudaStream_t)cuda_stream;
+    cudaStream_t data_stream = dma_stream_arg ? (cudaStream_t)dma_stream_arg
+                                              : prep_stream;
     const size_t need = sizeof(EiCsrRequest) +
                         (size_t)n_experts * sizeof(uint64_t);
     if (s->req_cap < need) {
@@ -1622,7 +1726,7 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     {
         char peb[256];
         if (ei_prep_csr_request(s->req_dev, expert_offsets_dev, n_experts,
-                                n_tokens, stream, seq, peb, sizeof(peb)) !=
+                                n_tokens, prep_stream, seq, peb, sizeof(peb)) !=
             0) {
             if (eb && ebn) snprintf(eb, ebn, "%s", peb);
             return EI_ERR_CUDA;
@@ -1633,7 +1737,7 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     for (;;) {
         uint64_t got = __atomic_load_n(&rhost->ready_seq, __ATOMIC_ACQUIRE);
         if (got == seq) break;
-        cudaError_t q = cudaStreamQuery(stream);
+        cudaError_t q = cudaStreamQuery(prep_stream);
         if (q != cudaErrorNotReady && q != cudaSuccess) {
             if (eb && ebn)
                 snprintf(eb, ebn, "expert_io: %s: CSR prep stream: %s",
@@ -1691,9 +1795,9 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
         return EI_OK;
     }
     return fault_expanded(s, key_ids, n_keys, rows.data(), (int)rows.size(),
-                          true, stream, out_handles, max_handles, n_out, eb,
-                          ebn, table_dev, rowmap_dev, n_experts, n_active_out,
-                          field_off, field_len, n_fields);
+                          true, data_stream, out_handles, max_handles, n_out,
+                          eb, ebn, table_dev, rowmap_dev, n_experts,
+                          n_active_out, field_off, field_len, n_fields);
 }
 
 int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
@@ -1738,6 +1842,286 @@ int ei_fault_from_csr_blob_tables(EiSource *s, const void *gather_ids_dev,
                           out_handles, max_handles, n_out, table_dev,
                           rowmap_dev, n_active_out, eb, ebn, field_off,
                           field_len, n_fields);
+}
+
+static void async_run_batch(EiSource *s, AsyncBatch *b) {
+    int rc = EI_OK;
+    std::string err;
+    if (cudaSetDevice(b->device) != cudaSuccess) {
+        rc = EI_ERR_CUDA;
+        err = std::string("expert_io: async set device: ") +
+              cudaGetErrorString(cudaGetLastError());
+    }
+    if (rc == EI_OK) {
+        const uint32_t *kids = b->key_ids.data();
+        int nk = (int)b->key_ids.size();
+        if (b->is_blob) {
+            kids = &b->blob_key_id;
+            nk = 1;
+        }
+        const uint64_t *foff = b->n_fields > 0 ? b->field_off.data() : nullptr;
+        const uint64_t *flen = b->n_fields > 0 ? b->field_len.data() : nullptr;
+        b->handles.resize(1024);
+        for (;;) {
+            int nh = 0;
+            char eb[1024];
+            eb[0] = '\0';
+            rc = fault_csr_impl(
+                s, b->gather_ids_dev, b->expert_offsets_dev, b->n_experts,
+                b->n_tokens, kids, nk, b->cuda_stream, b->handles.data(),
+                (int)b->handles.size(), &nh, b->table_dev, b->rowmap_dev,
+                &b->n_active, eb, sizeof(eb), foff, flen, b->n_fields,
+                (void *)s->copy_stream);
+            if (rc == EI_ERR_FULL && nh > (int)b->handles.size()) {
+                b->handles.resize((size_t)nh);
+                continue;
+            }
+            b->handles.resize((size_t)(nh > 0 ? nh : 0));
+            if (rc != EI_OK) err = eb;
+            break;
+        }
+    }
+    if (rc == EI_OK &&
+        cudaEventRecord(b->ready, s->copy_stream) != cudaSuccess) {
+        rc = EI_ERR_CUDA;
+        err = std::string("expert_io: async ready event: ") +
+              cudaGetErrorString(cudaGetLastError());
+    }
+    {
+        std::lock_guard<std::mutex> lk(b->mu);
+        b->failed = rc != EI_OK;
+        b->err_code = rc;
+        b->err = err;
+        b->ready_flag = true;
+    }
+    b->cv.notify_all();
+}
+
+static void async_worker_loop(EiSource *s) {
+    for (;;) {
+        AsyncBatch *b = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(s->async_mu);
+            s->async_cv.wait(lk, [&] {
+                return s->async_quit || !s->async_q.empty();
+            });
+            if (s->async_quit && s->async_q.empty()) return;
+            b = s->async_q.front();
+            s->async_q.pop_front();
+        }
+        async_run_batch(s, b);
+    }
+}
+
+static int async_submit_impl(EiSource *s, bool is_blob, uint32_t blob_key_id,
+                             int n_fields, const uint64_t *field_off,
+                             const uint64_t *field_len,
+                             const void *gather_ids_dev,
+                             const void *expert_offsets_dev, int64_t n_experts,
+                             int64_t n_tokens, const uint32_t *key_ids,
+                             int n_keys, void *cuda_stream, void *table_dev,
+                             void *rowmap_dev, uint64_t *out_batch, char *eb,
+                             size_t ebn) {
+    if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
+        !key_ids || n_keys <= 0 || !out_batch || !table_dev || !rowmap_dev ||
+        (is_blob && n_fields > 0 && (!field_off || !field_len)) ||
+        (!is_blob && n_fields != 0)) {
+        if (eb && ebn) snprintf(eb, ebn, "expert_io: async submit: bad args");
+        return EI_ERR_INVALID;
+    }
+    int dev = 0;
+    cudaError_t cd = cudaGetDevice(&dev);
+    cudaStream_t cs = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->async_mu);
+        if (s->async_quit) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: source closing", s->label.c_str());
+            return EI_ERR_INVALID;
+        }
+        if (!s->async_started) {
+            if (cd != cudaSuccess || cudaStreamCreateWithFlags(
+                                             &s->copy_stream,
+                                             cudaStreamNonBlocking) != cudaSuccess) {
+                if (eb && ebn)
+                    snprintf(eb, ebn, "expert_io: %s: async stream: %s",
+                             s->label.c_str(),
+                             cudaGetErrorString(cd != cudaSuccess ? cd
+                                                                  : cudaGetLastError()));
+                return EI_ERR_CUDA;
+            }
+            s->copy_device = dev;
+            s->async_started = true;
+            s->async_thread = std::thread(async_worker_loop, s);
+        } else if (cd != cudaSuccess || s->copy_device != dev) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: async device mismatch",
+                         s->label.c_str());
+            return EI_ERR_INVALID;
+        }
+        cs = s->copy_stream;
+    }
+    cudaEvent_t ready = nullptr;
+    if (cudaEventCreateWithFlags(&ready, cudaEventDisableTiming) != cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: async ready event: %s",
+                     s->label.c_str(), cudaGetErrorString(cudaGetLastError()));
+        return EI_ERR_CUDA;
+    }
+    AsyncBatch *b = new AsyncBatch();
+    b->src = s;
+    b->device = dev;
+    b->is_blob = is_blob;
+    b->blob_key_id = blob_key_id;
+    b->n_fields = n_fields;
+    b->key_ids.assign(key_ids, key_ids + n_keys);
+    if (n_fields > 0) {
+        b->field_off.assign(field_off, field_off + n_fields);
+        b->field_len.assign(field_len, field_len + n_fields);
+    }
+    b->gather_ids_dev = gather_ids_dev;
+    b->expert_offsets_dev = expert_offsets_dev;
+    b->n_experts = n_experts;
+    b->n_tokens = n_tokens;
+    b->cuda_stream = cuda_stream;
+    b->table_dev = table_dev;
+    b->rowmap_dev = rowmap_dev;
+    b->ready = ready;
+    {
+        std::lock_guard<std::mutex> lk(s->async_mu);
+        b->id = s->next_batch++;
+        s->async_batches[b->id] = b;
+        s->async_q.push_back(b);
+    }
+    s->async_cv.notify_one();
+    *out_batch = b->id;
+    return EI_OK;
+}
+
+int ei_fault_from_csr_tables_async(EiSource *s, const void *gather_ids_dev,
+                                   const void *expert_offsets_dev,
+                                   int64_t n_experts, int64_t n_tokens,
+                                   const uint32_t *key_ids, int n_keys,
+                                   void *cuda_stream, void *table_dev,
+                                   void *rowmap_dev, uint64_t *out_batch,
+                                   char *eb, size_t ebn) {
+    return async_submit_impl(s, false, 0, 0, nullptr, nullptr, gather_ids_dev,
+                             expert_offsets_dev, n_experts, n_tokens, key_ids,
+                             n_keys, cuda_stream, table_dev, rowmap_dev,
+                             out_batch, eb, ebn);
+}
+
+int ei_fault_from_csr_blob_tables_async(
+    EiSource *s, const void *gather_ids_dev, const void *expert_offsets_dev,
+    int64_t n_experts, int64_t n_tokens, uint32_t blob_key_id, int n_fields,
+    const uint64_t *field_off, const uint64_t *field_len, void *cuda_stream,
+    void *table_dev, void *rowmap_dev, uint64_t *out_batch, char *eb,
+    size_t ebn) {
+    uint32_t kid = blob_key_id;
+    return async_submit_impl(s, true, blob_key_id, n_fields, field_off,
+                             field_len, gather_ids_dev, expert_offsets_dev,
+                             n_experts, n_tokens, &kid, 1, cuda_stream,
+                             table_dev, rowmap_dev, out_batch, eb, ebn);
+}
+
+int ei_async_wait_stream(EiSource *s, uint64_t batch_id, void *cuda_stream,
+                         int *n_active_out, char *eb, size_t ebn) {
+    if (!s || batch_id == 0) return EI_ERR_INVALID;
+    AsyncBatch *b = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->async_mu);
+        auto it = s->async_batches.find(batch_id);
+        if (it == s->async_batches.end()) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: unknown async batch %llu",
+                         s->label.c_str(), (unsigned long long)batch_id);
+            return EI_ERR_INVALID;
+        }
+        b = it->second;
+    }
+    {
+        std::unique_lock<std::mutex> lk(b->mu);
+        b->cv.wait(lk, [&] { return b->ready_flag; });
+        if (b->failed) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", b->err.c_str());
+            return b->err_code;
+        }
+    }
+    if (cudaStreamWaitEvent((cudaStream_t)cuda_stream, b->ready, 0) !=
+        cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: async stream wait: %s",
+                     s->label.c_str(), cudaGetErrorString(cudaGetLastError()));
+        return EI_ERR_CUDA;
+    }
+    if (n_active_out) *n_active_out = b->n_active;
+    return EI_OK;
+}
+
+int ei_async_release(EiSource *s, uint64_t batch_id, void *cuda_stream,
+                     char *eb, size_t ebn) {
+    if (!s || batch_id == 0) return EI_ERR_INVALID;
+    AsyncBatch *b = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->async_mu);
+        auto it = s->async_batches.find(batch_id);
+        if (it == s->async_batches.end()) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: unknown async batch %llu",
+                         s->label.c_str(), (unsigned long long)batch_id);
+            return EI_ERR_INVALID;
+        }
+        b = it->second;
+    }
+    {
+        std::unique_lock<std::mutex> lk(b->mu);
+        b->cv.wait(lk, [&] { return b->ready_flag; });
+    }
+    DeferredSlabs *g = new DeferredSlabs();
+    if (cudaEventCreateWithFlags(&g->ev, cudaEventDisableTiming) != cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: deferred event: %s",
+                     s->label.c_str(), cudaGetErrorString(cudaGetLastError()));
+        delete g;
+        return EI_ERR_CUDA;
+    }
+    if (cudaEventRecord(g->ev, (cudaStream_t)cuda_stream) != cudaSuccess) {
+        if (eb && ebn)
+            snprintf(eb, ebn, "expert_io: %s: deferred event record: %s",
+                     s->label.c_str(), cudaGetErrorString(cudaGetLastError()));
+        cudaEventDestroy(g->ev);
+        delete g;
+        return EI_ERR_CUDA;
+    }
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (uint64_t h : b->handles) {
+            auto it = s->chunks.find(h);
+            if (it == s->chunks.end()) continue;
+            Chunk *c = it->second;
+            if (c->slab) (c->is_gpu ? g->gpu : g->cpu).push_back(c->slab);
+            if (c->ev) g->chunk_ev.push_back(c->ev);
+            delete c;
+            s->chunks.erase(it);
+        }
+    }
+    if (!g->gpu.empty() || !g->cpu.empty() || !g->chunk_ev.empty()) {
+        std::lock_guard<std::mutex> lk(s->defer_mu);
+        s->deferred.push_back(g);
+    } else {
+        cudaEventDestroy(g->ev);
+        delete g;
+    }
+    if (b->ready) {
+        cudaEventDestroy(b->ready);
+        b->ready = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(s->async_mu);
+        s->async_batches.erase(batch_id);
+    }
+    delete b;
+    return EI_OK;
 }
 
 int ei_csr_census(EiSource *s, const uint32_t *key_ids, int n_keys,
