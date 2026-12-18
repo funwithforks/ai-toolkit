@@ -237,6 +237,10 @@ int ei_census_get(EiSource *src, int idx, uint32_t *keys, int max_keys,
                   int *n_keys, uint64_t *rows, int max_rows, int *n_rows,
                   char *errbuf, size_t errbuf_len);
 
+/* Debug: cap the number of active rows derived from each CSR request; 0
+ * disables the cap. Intended for low-overhead loader probes. */
+int ei_set_debug_max_active(EiSource *src, int max_active);
+
 /* Attach the pool for one layer: the field keys (registered with
  * ei_add_keys), their byte offsets inside a packed slot, the slot size, and
  * per-tier row budgets. The engine allocates and owns both tier arenas;

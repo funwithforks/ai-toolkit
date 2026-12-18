@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-13"
+#define EI_ABI_VERSION "ei-abi-14"
 
 namespace {
 
@@ -560,6 +560,13 @@ class Engine {
             throw std::runtime_error("expert_io: ei_set_census: no source");
     }
 
+    int set_debug_max_active(int n) {
+        if (ei_set_debug_max_active(src(), n) != EI_OK)
+            throw std::runtime_error(
+                "expert_io: ei_set_debug_max_active: invalid limit");
+        return n;
+    }
+
     py::list drain_census() {
         py::list out;
         int n = ei_census_count(src());
@@ -728,5 +735,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("tier"))
         .def("set_census", &Engine::set_census, py::arg("on"))
         .def("drain_census", &Engine::drain_census)
+        .def("set_debug_max_active", &Engine::set_debug_max_active,
+             py::arg("max_active"))
         .def("backend_name", &Engine::backend_name);
 }

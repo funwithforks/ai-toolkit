@@ -147,6 +147,9 @@ class Magi2ExpertSource:
         keys = self.expert_keys()
         if keys:
             self._ws._engine_register_many(keys)
+        n = int(getattr(self, "debug_max_active", 0) or 0)
+        if n:
+            self._ws._engine().set_debug_max_active(n)
 
     # -- layout detection (frag9 = nine tensors per layer; blob = one
     # expert-major tensor per layer) --

@@ -927,6 +927,26 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 "address table can address: engine-staged (expert_engine) "
                 "or attached resident tensors (expert_offload=false) -- "
                 "refusing to silently run the loop")
+        debug_max_active_raw = self.model_config.model_kwargs.get(
+            "expert_debug_max_active", 0)
+        debug_max_active = int(debug_max_active_raw or 0)
+        if debug_max_active < 0:
+            raise ValueError(
+                "magi2: expert_debug_max_active must be >= 0 "
+                f"(got {debug_max_active_raw!r})")
+        if debug_max_active and not (expert_offload
+                                     and expert_kernel == "kernel"
+                                     and source.engine_enabled):
+            raise ValueError(
+                "magi2: expert_debug_max_active requires the offload engine "
+                "kernel path (expert_offload=true, expert_engine=true, "
+                "expert_kernel='kernel')")
+        source.debug_max_active = debug_max_active
+        if debug_max_active:
+            self.print_and_status_update(
+                f" - expert debug probe: capping active experts to "
+                f"{debug_max_active}/layer (model_kwargs "
+                "expert_debug_max_active)")
         if expert_offload and expert_kernel == "kernel" \
                 and source.engine_enabled:
             source.register_engine_keys()

@@ -279,6 +279,7 @@ struct EiSource {
     void *req_dev = nullptr;
     size_t req_cap = 0;
     uint64_t req_seq = 0;
+    int debug_max_active = 0;  /* debug probe cap per CSR fault; 0 = off */
 
     struct TableSlot {
         void *host = nullptr;
@@ -1521,6 +1522,9 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
     rows.reserve((size_t)rhost->n_rows);
     for (uint64_t i = 0; i < rhost->n_rows; i++)
         rows.push_back(rhost->rows[i]);
+    if (s->debug_max_active > 0 &&
+        rows.size() > (size_t)s->debug_max_active)
+        rows.resize((size_t)s->debug_max_active);
     /* census: last active-row set for this key set (single consumer, like
      * the residency table itself); recorded only while ei_set_census is on */
     if (s->census_on)
@@ -1827,6 +1831,12 @@ int ei_set_census(EiSource *s, int on) {
 int ei_census_count(EiSource *s) {
     if (!s) return 0;
     return (int)s->csr_census.size();
+}
+
+int ei_set_debug_max_active(EiSource *s, int max_active) {
+    if (!s || max_active < 0) return EI_ERR_INVALID;
+    s->debug_max_active = max_active;
+    return EI_OK;
 }
 
 int ei_census_get(EiSource *s, int idx, uint32_t *keys, int max_keys,
