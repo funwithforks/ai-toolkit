@@ -47,6 +47,9 @@ constexpr uint64_t kDefaultSlabBytes = 32ull << 20;
 constexpr int kDefaultRingDepth = 3;
 constexpr int kPoolWorkers = 8;
 constexpr unsigned kUringEntries = 1024;
+constexpr int kChunkNormal = 0;
+constexpr int kChunkCpuDirect = 1;
+constexpr int kChunkAdmitGpu = 2;
 
 /* ------------------------------------------------------------------ */
 /* io_uring minimal wrapper (UAPI only, no liburing).                  */
@@ -179,7 +182,10 @@ struct Slab {
 struct Chunk {
     Slab *slab = nullptr;
     std::vector<EiEntry> entries;
-    std::vector<uint64_t> entry_addrs; /* resident chunks: absolute device addr per entry */
+    std::vector<uint64_t> entry_addrs; /* per-entry absolute device addr when destination-addressed */
+    std::vector<void *> cpu_src;       /* per-entry pinned source for kChunkCpuDirect */
+    std::vector<void *> admit_dst;     /* per-entry CPU-arena slot for tier-2 admission */
+    int mode = kChunkNormal;
     size_t job0 = 0, njobs = 0;        /* index into the batch jobs table */
     std::atomic<int> pending{0};
     bool is_gpu = false;
@@ -456,20 +462,51 @@ static bool chunk_dma(EiSource *s, Chunk *c, cudaStream_t stream, char *eb,
         c->ev_done = true;
         return true;
     }
-    uint64_t used = 0;
-    for (auto &e : c->entries)
-        used = std::max(used, e.offset_in_slab + e.length);
-    if (used == 0) {
-        c->ev_done = true;
-        return true;
-    }
-    cudaError_t e1 = cudaMemcpyAsync(c->slab->dev, c->slab->host, used,
-                                     cudaMemcpyHostToDevice, stream);
-    if (e1 != cudaSuccess) {
-        if (eb && ebn)
-            snprintf(eb, ebn, "expert_io: %s: cudaMemcpyAsync: %s",
-                     s->label.c_str(), cudaGetErrorString(e1));
-        return false;
+    if (c->mode == kChunkCpuDirect) {
+        for (size_t k = 0; k < c->entries.size(); k++) {
+            const EiEntry &e = c->entries[k];
+            cudaError_t ce = cudaMemcpyAsync(
+                (char *)c->slab->dev + e.offset_in_slab, c->cpu_src[k],
+                (size_t)e.length, cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                if (eb && ebn)
+                    snprintf(eb, ebn,
+                             "expert_io: %s: cpu-direct H2D: %s",
+                             s->label.c_str(), cudaGetErrorString(ce));
+                return false;
+            }
+        }
+    } else if (c->mode == kChunkAdmitGpu) {
+        for (size_t k = 0; k < c->entries.size(); k++) {
+            const EiEntry &e = c->entries[k];
+            cudaError_t ce = cudaMemcpyAsync(
+                (void *)(uintptr_t)c->entry_addrs[k],
+                (char *)c->slab->host + e.offset_in_slab,
+                (size_t)e.length, cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                if (eb && ebn)
+                    snprintf(eb, ebn,
+                             "expert_io: %s: admit-direct H2D: %s",
+                             s->label.c_str(), cudaGetErrorString(ce));
+                return false;
+            }
+        }
+    } else {
+        uint64_t used = 0;
+        for (auto &e : c->entries)
+            used = std::max(used, e.offset_in_slab + e.length);
+        if (used == 0) {
+            c->ev_done = true;
+            return true;
+        }
+        cudaError_t e1 = cudaMemcpyAsync(c->slab->dev, c->slab->host, used,
+                                         cudaMemcpyHostToDevice, stream);
+        if (e1 != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: cudaMemcpyAsync: %s",
+                         s->label.c_str(), cudaGetErrorString(e1));
+            return false;
+        }
     }
     if (!c->ev) {
         if (cudaEventCreateWithFlags(&c->ev, cudaEventDisableTiming) !=
@@ -584,81 +621,114 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         }
     }
 
-    /* ---- plan chunks (keys outer, miss rows inner; packing order == entry
-     * order == job order, so dst derivation is exact). Pool admission
-     * (sticky-on-use) lives here: each fd-miss row of this fault is handed
-     * the pool's next slot by cursor -- gpu tier until full, then cpu
-     * overflow, then nothing. Its bytes reach the arena in the completion
-     * loop, once the row's read has landed, and the residency mark is set
-     * in the same step: one membership record, one lookup per (key,row). ---- */
+    /* ---- plan entries by destination class. Resident tier-1 rows are
+     * descriptor-only; tier-2 hits copy pinned arena rows directly to VRAM;
+     * tier-1 admissions copy directly from the host read buffer into the
+     * preassigned pool slot; tier-2 admissions read through the slab and
+     * copy into the pinned arena; transient rows use the slab as before. ---- */
     EiPool *pool = is_gpu ? pool_for(s, key_ids, n_keys) : nullptr;
-    struct Admit {
-        int tier = 0;       /* 0 = not admitted */
-        uint64_t slot = 0;  /* pool cursor slot */
+    struct PlanEntry {
+        uint32_t key_id;
+        uint64_t row;
+        uint64_t len;
+        void *src_mem = nullptr;
+        void *admit_dst = nullptr;
+        uint64_t dst_addr = 0;
     };
-    std::vector<Admit> plan_admit;                        /* parallel to plan_src */
+    std::vector<PlanEntry> normal_plans, cpu_plans, admit_gpu_plans;
     std::map<uint64_t, std::pair<int, uint64_t>> row_admit;  /* row -> (tier, slot) */
-    std::vector<std::vector<EiEntry>> entries;
-    std::vector<uint64_t> used;
-    std::vector<void *> plan_src;   /* src_mem per planned entry, same order */
-    std::vector<size_t> chunk_src0; /* plan_src index where each chunk starts */
-    entries.emplace_back();
-    used.push_back(0);
-    chunk_src0.push_back(0);
     for (int i = 0; i < n_keys; i++) {
         const EiKeySpec &ks = s->keys[s->key_index[key_ids[i]]];
+        const uint32_t kid = key_ids[i];
         for (auto &mr : misses[i]) {
-            if (used.back() + ks.row_bytes > s->slab_bytes &&
-                used.back() > 0) {
-                entries.emplace_back();
-                used.push_back(0);
-                chunk_src0.push_back(plan_src.size());
+            const uint64_t row = mr.first;
+            PlanEntry pe{kid, row, ks.row_bytes, nullptr, nullptr, 0};
+            if (mr.second) {
+                pe.src_mem = mr.second;
+                cpu_plans.push_back(pe);
+                continue;
             }
-            entries.back().push_back(
-                EiEntry{key_ids[i], mr.first, used.back(), ks.row_bytes});
-            plan_src.push_back(mr.second);
-            Admit ad;
-            if (pool && !mr.second) {  /* fd miss only; cpu-tier rows are
-                                        * already resident by definition */
-                auto ra = row_admit.find(mr.first);
+            if (pool) {
+                auto ra = row_admit.find(row);
                 if (ra == row_admit.end()) {
                     int tier = 0;
                     uint64_t idx = 0;
                     if (pool->gpu_used < pool->gpu_budget) {
                         tier = 1;
                         idx = pool->gpu_used++;
-                        pool->gpu_rows.push_back(mr.first);
+                        pool->gpu_rows.push_back(row);
                     } else if (pool->cpu_used < pool->cpu_budget) {
                         tier = 2;
                         idx = pool->cpu_used++;
-                        pool->cpu_rows.push_back(mr.first);
+                        pool->cpu_rows.push_back(row);
                     }
-                    ra = row_admit.emplace(mr.first,
+                    ra = row_admit.emplace(row,
                                            std::make_pair(tier, idx)).first;
                 }
-                ad.tier = ra->second.first;
-                ad.slot = ra->second.second;
+                int tier = ra->second.first;
+                uint64_t slot = ra->second.second;
+                if (tier) {
+                    int fpos = pool_field(*pool, kid);
+                    if (fpos < 0) {
+                        if (eb && ebn)
+                            snprintf(eb, ebn,
+                                     "expert_io: %s: admit key %u not a pool "
+                                     "member",
+                                     s->label.c_str(), kid);
+                        return EI_ERR_INVALID;
+                    }
+                    char *dst = (char *)(tier == 1 ? pool->gpu : pool->cpu) +
+                                slot * pool->slot_bytes +
+                                pool->field_off[fpos];
+                    if (tier == 1) {
+                        pe.dst_addr = (uint64_t)(uintptr_t)dst;
+                        admit_gpu_plans.push_back(pe);
+                    } else {
+                        pe.admit_dst = dst;
+                        normal_plans.push_back(pe);
+                    }
+                    continue;
+                }
             }
-            plan_admit.push_back(ad);
-            used.back() += ks.row_bytes;
+            normal_plans.push_back(pe);
         }
     }
-    bool any_miss = false;
-    for (auto &v : entries)
-        if (!v.empty()) any_miss = true;
-    if (!any_miss) {  /* nothing to stage: no slabs, no zero-job chunks */
-        entries.clear();
-        used.clear();
-        plan_src.clear();
-        plan_admit.clear();
-        chunk_src0.clear();
-    }
+    struct ChunkPlan {
+        int mode = kChunkNormal;
+        std::vector<EiEntry> entries;
+        std::vector<void *> cpu_src;
+        std::vector<uint64_t> entry_addrs;
+        std::vector<void *> admit_dst;
+    };
+    std::vector<ChunkPlan> chunk_plans;
+    auto pack_plans = [&](const std::vector<PlanEntry> &plans, int mode) {
+        size_t idx = 0;
+        while (idx < plans.size()) {
+            ChunkPlan cp;
+            cp.mode = mode;
+            uint64_t off = 0;
+            while (idx < plans.size() &&
+                   (off == 0 || off + plans[idx].len <= s->slab_bytes)) {
+                const PlanEntry &p = plans[idx];
+                cp.entries.push_back(EiEntry{p.key_id, p.row, off, p.len});
+                if (mode == kChunkCpuDirect) cp.cpu_src.push_back(p.src_mem);
+                if (mode == kChunkAdmitGpu) cp.entry_addrs.push_back(p.dst_addr);
+                if (mode == kChunkNormal) cp.admit_dst.push_back(p.admit_dst);
+                off += p.len;
+                idx++;
+            }
+            chunk_plans.push_back(std::move(cp));
+        }
+    };
+    pack_plans(normal_plans, kChunkNormal);
+    pack_plans(cpu_plans, kChunkCpuDirect);
+    pack_plans(admit_gpu_plans, kChunkAdmitGpu);
     int res_handles = res_entries.empty() ? 0 : 1;
-    if ((int)entries.size() + res_handles > max_handles) {
+    if ((int)chunk_plans.size() + res_handles > max_handles) {
         if (eb && ebn)
             snprintf(eb, ebn,
                      "expert_io: %s: batch needs %zu slabs > max_handles %d",
-                     s->label.c_str(), entries.size() + res_handles,
+                     s->label.c_str(), chunk_plans.size() + res_handles,
                      max_handles);
         return EI_ERR_FULL;
     }
@@ -668,7 +738,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     std::vector<JobCtx> jobs;
     int rc = EI_OK;
     std::string first_err;
-    for (size_t ci = 0; ci < entries.size(); ci++) {
+    for (size_t ci = 0; ci < chunk_plans.size(); ci++) {
+        ChunkPlan &cp = chunk_plans[ci];
         Slab *sl = slab_take(s, is_gpu);
         if (!sl) {
             if (eb && ebn)
@@ -681,21 +752,32 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         Chunk *c = new Chunk();
         c->slab = sl;
         c->is_gpu = is_gpu;
+        c->mode = cp.mode;
         c->ev_done = !is_gpu;
-        c->entries = std::move(entries[ci]);
+        c->entries = std::move(cp.entries);
+        c->cpu_src = std::move(cp.cpu_src);
+        c->entry_addrs = std::move(cp.entry_addrs);
+        c->admit_dst = std::move(cp.admit_dst);
         size_t base = jobs.size();
         c->job0 = base;
-        c->njobs = c->entries.size();
-        for (size_t k = 0; k < c->entries.size(); k++) {
-            auto &e = c->entries[k];
-            const EiKeySpec &ks = s->keys[s->key_index[e.key_id]];
-            jobs.push_back(JobCtx{c, (char *)sl->host + e.offset_in_slab,
-                                  e.length,
-                                  (long long)(ks.base_off +
-                                              e.row * ks.row_bytes),
-                                  plan_src[chunk_src0[ci] + k]});
+        if (c->mode != kChunkCpuDirect) {
+            for (size_t k = 0; k < c->entries.size(); k++) {
+                auto &e = c->entries[k];
+                const EiKeySpec &ks = s->keys[s->key_index[e.key_id]];
+                jobs.push_back(JobCtx{c, (char *)sl->host + e.offset_in_slab,
+                                      e.length,
+                                      (long long)(ks.base_off +
+                                                  e.row * ks.row_bytes),
+                                      nullptr});
+            }
+            c->njobs = c->entries.size();
+            c->pending.store((int)(jobs.size() - base));
+            c->reads_done = c->pending.load() == 0;
+        } else {
+            c->njobs = 0;
+            c->pending.store(0);
+            c->reads_done = true;
         }
-        c->pending.store((int)(jobs.size() - base));
         batch.push_back(c);
     }
 
@@ -816,50 +898,20 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             rc = EI_ERR_CUDA;
             continue;
         }
-        /* admitted rows: land the bytes in the arena now that this chunk's
-         * reads are done. gpu tier: one D2D per field on the fault's stream
-         * (stream FIFO orders it after the chunk's just-issued H2D); cpu
-         * tier: plain memcpy into pinned RAM. Mark after the copy: a marked
-         * slot always holds the row's bytes. */
-        if (pool) {
-            bool admit_bad = false;
-            for (size_t k = 0; k < c->njobs; k++) {
-                const Admit &ad = plan_admit[chunk_src0[ci] + k];
-                if (!ad.tier) continue;
+        if (c->mode == kChunkAdmitGpu) {
+            for (size_t k = 0; k < c->entries.size(); k++) {
                 const EiEntry &e = c->entries[k];
-                int fpos = pool_field(*pool, e.key_id);
-                if (fpos < 0) {
-                    if (eb && ebn)
-                        snprintf(eb, ebn,
-                                 "expert_io: %s: admit key %u not a pool "
-                                 "member",
-                                 s->label.c_str(), e.key_id);
-                    admit_bad = true;
-                    break;
-                }
-                char *dst = (char *)(ad.tier == 1 ? pool->gpu : pool->cpu) +
-                            ad.slot * pool->slot_bytes + pool->field_off[fpos];
-                if (ad.tier == 2) {
-                    memcpy(dst, (char *)c->slab->host + e.offset_in_slab,
-                           e.length);
-                } else {
-                    cudaError_t ce = cudaMemcpyAsync(
-                        dst, (char *)c->slab->dev + e.offset_in_slab, e.length,
-                        cudaMemcpyDeviceToDevice, stream);
-                    if (ce != cudaSuccess) {
-                        if (eb && ebn)
-                            snprintf(eb, ebn,
-                                     "expert_io: %s: pool admit D2D: %s",
-                                     s->label.c_str(), cudaGetErrorString(ce));
-                        admit_bad = true;
-                        break;
-                    }
-                }
-                mark_resident(s, e.key_id, e.row, ad.tier, dst, e.length);
+                mark_resident(s, e.key_id, e.row, 1,
+                              (void *)(uintptr_t)c->entry_addrs[k], e.length);
             }
-            if (admit_bad) {
-                abort = true;
-                rc = EI_ERR_CUDA;
+        } else if (c->mode == kChunkNormal && pool) {
+            for (size_t k = 0; k < c->entries.size(); k++) {
+                void *dst = c->admit_dst[k];
+                if (!dst) continue;
+                const EiEntry &e = c->entries[k];
+                memcpy(dst, (char *)c->slab->host + e.offset_in_slab,
+                       (size_t)e.length);
+                mark_resident(s, e.key_id, e.row, 2, dst, e.length);
             }
         }
     }
@@ -918,14 +970,18 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         std::map<uint32_t, int> pos;
         for (int i = 0; i < n_keys; i++) pos[key_ids[i]] = i;
         std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> byrow;
-        for (Chunk *c : batch)
-            for (auto &e : c->entries) {
+        for (Chunk *c : batch) {
+            for (size_t k = 0; k < c->entries.size(); k++) {
+                auto &e = c->entries[k];
                 auto &v = byrow[e.row];
                 if ((int)v.size() != n_keys) v.assign(n_keys, {0, 0});
-                v[pos[e.key_id]] = {(uint64_t)(uintptr_t)c->slab->dev +
-                                        e.offset_in_slab,
-                                    e.length};
+                const uint64_t addr = !c->entry_addrs.empty()
+                                          ? c->entry_addrs[k]
+                                          : (uint64_t)(uintptr_t)c->slab->dev +
+                                                e.offset_in_slab;
+                v[pos[e.key_id]] = {addr, e.length};
             }
+        }
         for (size_t i = 0; i < res_entries.size(); i++) {
             auto &e = res_entries[i];
             auto &v = byrow[e.row];
@@ -1769,7 +1825,7 @@ int ei_handle_entry_addrs(EiSource *s, uint64_t handle,
         return EI_ERR_INVALID;
     }
     Chunk *c = it->second;
-    if (!c->resident || c->entry_addrs.empty()) {
+    if (c->entry_addrs.empty()) {
         *addrs = nullptr;
         *n = 0;
         return EI_OK;  /* pool chunk: address via ei_handle_info base + offset */
