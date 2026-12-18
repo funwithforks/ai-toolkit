@@ -650,6 +650,24 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     };
     std::vector<PlanEntry> normal_plans, cpu_plans, admit_gpu_plans;
     std::map<uint64_t, std::pair<int, uint64_t>> row_admit;  /* row -> (tier, slot) */
+    const uint64_t gpu_used0 = pool ? pool->gpu_used : 0;
+    const uint64_t cpu_used0 = pool ? pool->cpu_used : 0;
+    const size_t gpu_rows0 = pool ? pool->gpu_rows.size() : 0;
+    const size_t cpu_rows0 = pool ? pool->cpu_rows.size() : 0;
+    auto rollback_admissions = [&]() {
+        if (!pool) return;
+        for (int i = 0; i < n_keys; i++) {
+            auto kit = s->residency.find(key_ids[i]);
+            if (kit == s->residency.end()) continue;
+            for (const auto &ra : row_admit) {
+                if (ra.second.first > 0) kit->second.slots.erase(ra.first);
+            }
+        }
+        pool->gpu_used = gpu_used0;
+        pool->cpu_used = cpu_used0;
+        pool->gpu_rows.resize(gpu_rows0);
+        pool->cpu_rows.resize(cpu_rows0);
+    };
     for (int i = 0; i < n_keys; i++) {
         const EiKeySpec &ks = s->keys[s->key_index[key_ids[i]]];
         const uint32_t kid = key_ids[i];
@@ -683,6 +701,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 if (tier) {
                     int fpos = pool_field(*pool, kid);
                     if (fpos < 0) {
+                        rollback_admissions();
                         if (eb && ebn)
                             snprintf(eb, ebn,
                                      "expert_io: %s: admit key %u not a pool "
@@ -738,6 +757,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     pack_plans(admit_gpu_plans, kChunkAdmitGpu);
     int res_handles = res_entries.empty() ? 0 : 1;
     if ((int)chunk_plans.size() + res_handles > max_handles) {
+        rollback_admissions();
+        *n_out = (int)chunk_plans.size() + res_handles;
         if (eb && ebn)
             snprintf(eb, ebn,
                      "expert_io: %s: batch needs %zu slabs > max_handles %d",
@@ -803,6 +824,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     };
     if (rc != EI_OK) {
         unwind(false);
+        rollback_admissions();
+        *n_out = 0;
         return rc;
     }
 
@@ -974,6 +997,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         if (is_gpu)
             cudaStreamSynchronize(stream);  /* no DMA may touch freed slabs */
         unwind(poisoned);
+        rollback_admissions();
+        *n_out = 0;
         if (eb && ebn && !first_err.empty())
             snprintf(eb, ebn, "%s", first_err.c_str());
         return rc;
@@ -987,6 +1012,13 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         out_handles[ci] = h;
     }
     *n_out = (int)batch.size();
+    auto cleanup_published = [&]() {
+        char e2[256];
+        for (size_t ci = 0; ci < batch.size(); ci++)
+            ei_release(s, out_handles[ci], e2, sizeof(e2));
+        rollback_admissions();
+        *n_out = 0;
+    };
 
     /* ---- kernel table emission (router hand-off contract; CSR callers
      * only): row-major (addr, len) per staged row x key_ids field order,
@@ -1000,6 +1032,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                      "expert_io: %s: csr tables need gpu target, keys, "
                      "rowmap_dev, n_experts > 0",
                      s->label.c_str());
+            cleanup_published();
             return EI_ERR_INVALID;
         }
         std::map<uint32_t, int> pos;
@@ -1034,6 +1067,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                 snprintf(eb, ebn,
                          "expert_io: %s: table scratch alloc failed",
                          s->label.c_str());
+                cleanup_published();
                 return EI_ERR_CUDA;
             }
             s->tab_cap = need;
@@ -1050,6 +1084,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                          "expert_io: %s: csr tables rows must ascend "
                          "uniquely within [0,%lld)",
                          s->label.c_str(), (long long)n_experts);
+                cleanup_published();
                 return EI_ERR_INVALID;
             }
             auto it = byrow.find(r);
@@ -1059,6 +1094,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                          "staged (%zu/%d fields)",
                          s->label.c_str(), (unsigned long long)r,
                          it == byrow.end() ? 0 : it->second.size(), n_keys);
+                cleanup_published();
                 return EI_ERR_INVALID;
             }
             for (int f = 0; f < n_keys; f++) {
@@ -1073,6 +1109,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                              ename(s, key_ids[f]).c_str(),
                              (unsigned long long)al.second,
                              (unsigned long long)ksf.row_bytes);
+                    cleanup_published();
                     return EI_ERR_INVALID;
                 }
                 tt[((size_t)i * n_keys + f) * 2] = (int64_t)al.first;
@@ -1092,6 +1129,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
                      cudaGetErrorString(t1 != cudaSuccess
                                             ? t1
                                             : (t2 != cudaSuccess ? t2 : t3)));
+            cleanup_published();
             return EI_ERR_CUDA;
         }
         if (n_active_out) *n_active_out = n_rows;

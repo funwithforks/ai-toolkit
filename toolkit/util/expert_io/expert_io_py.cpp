@@ -165,31 +165,51 @@ class Engine {
         return out;
     }
 
+    template <typename F>
+    static int run_fault(F &&fn, std::vector<uint64_t> &handles, int &nh) {
+        if (handles.size() < 1024) handles.resize(1024);
+        for (;;) {
+            nh = 0;
+            int rc = fn(handles.data(), (int)handles.size(), &nh);
+            if (rc == EI_ERR_FULL && nh > (int)handles.size()) {
+                handles.resize((size_t)nh);
+                continue;
+            }
+            return rc;
+        }
+    }
+
     /* returns [(key_id, row, uint8 1-D tensor)] */
     py::list fault(const std::vector<uint32_t> &key_ids,
                    const std::vector<uint64_t> &rows, bool gpu,
                    int64_t stream) {
-        uint64_t handles[1024];
+        std::vector<uint64_t> handles;
         int nh = 0;
         char eb[1024];
         int rc;
         {
             py::gil_scoped_release rel;
-            rc = gpu
-                     ? ei_fault_to_gpu(src(), key_ids.data(), (int)key_ids.size(),
-                                       rows.data(), (int)rows.size(),
-                                       (void *)(intptr_t)stream, handles, 1024,
-                                       &nh, eb, sizeof(eb))
-                     : ei_fault_to_cpu(src(), key_ids.data(), (int)key_ids.size(),
-                                       rows.data(), (int)rows.size(), handles,
-                                       1024, &nh, eb, sizeof(eb));
+            rc = run_fault(
+                [&](uint64_t *h, int cap, int *nout) {
+                    return gpu ? ei_fault_to_gpu(
+                                     src(), key_ids.data(),
+                                     (int)key_ids.size(), rows.data(),
+                                     (int)rows.size(), (void *)(intptr_t)stream,
+                                     h, cap, nout, eb, sizeof(eb))
+                               : ei_fault_to_cpu(
+                                     src(), key_ids.data(),
+                                     (int)key_ids.size(), rows.data(),
+                                     (int)rows.size(), h, cap, nout, eb,
+                                     sizeof(eb));
+                },
+                handles, nh);
             if (rc == EI_OK)
-                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
+                rc = finish_release(src(), handles.data(), nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
         }
-        return deliver(handles, nh, eb);
+        return deliver(handles.data(), nh, eb);
     }
 
     /* CSR form: offsets device pointer, engine derives active rows.
@@ -203,27 +223,32 @@ class Engine {
                        int64_t offsets_dev_ptr, int64_t n_experts,
                        int64_t n_tokens, int64_t stream,
                        int64_t gather_ids_dev_ptr = 0) {
-        uint64_t handles[1024];
+        std::vector<uint64_t> handles;
         int nh = 0;
         char eb[1024];
         int rc;
         {
             py::gil_scoped_release rel;
-            rc = ei_fault_from_csr(
-                src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
-                                          : nullptr,
-                (void *)(intptr_t)offsets_dev_ptr,
-                n_experts, n_tokens, key_ids.data(),
-                (int)key_ids.size(),
-                (void *)(intptr_t)stream, handles, 1024, &nh,
-                eb, sizeof(eb));
+            rc = run_fault(
+                [&](uint64_t *h, int cap, int *nout) {
+                    return ei_fault_from_csr(
+                        src(),
+                        gather_ids_dev_ptr
+                            ? (void *)(intptr_t)gather_ids_dev_ptr
+                            : nullptr,
+                        (void *)(intptr_t)offsets_dev_ptr, n_experts,
+                        n_tokens, key_ids.data(), (int)key_ids.size(),
+                        (void *)(intptr_t)stream, h, cap, nout, eb,
+                        sizeof(eb));
+                },
+                handles, nh);
             if (rc == EI_OK)
-                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
+                rc = finish_release(src(), handles.data(), nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
         }
-        return deliver(handles, nh, eb);
+        return deliver(handles.data(), nh, eb);
     }
 
     /* Lease form of the CSR table pass: same fault and table output, but
@@ -234,24 +259,29 @@ class Engine {
         int64_t offsets_dev_ptr, int64_t n_experts, int64_t n_tokens,
         int64_t stream, int64_t gather_ids_dev_ptr,
         int64_t table_dev_ptr, int64_t rowmap_dev_ptr) {
-        uint64_t handles[1024];
+        std::vector<uint64_t> handles;
         int nh = 0, n_active = 0;
         char eb[1024];
         int rc;
         {
             py::gil_scoped_release rel;
-            rc = ei_fault_from_csr_tables(
-                src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
-                                          : nullptr,
-                (void *)(intptr_t)offsets_dev_ptr,
-                n_experts, n_tokens, key_ids.data(),
-                (int)key_ids.size(),
-                (void *)(intptr_t)stream, handles, 1024, &nh,
-                (void *)(intptr_t)table_dev_ptr,
-                (void *)(intptr_t)rowmap_dev_ptr, &n_active,
-                eb, sizeof(eb));
+            rc = run_fault(
+                [&](uint64_t *h, int cap, int *nout) {
+                    return ei_fault_from_csr_tables(
+                        src(),
+                        gather_ids_dev_ptr
+                            ? (void *)(intptr_t)gather_ids_dev_ptr
+                            : nullptr,
+                        (void *)(intptr_t)offsets_dev_ptr, n_experts,
+                        n_tokens, key_ids.data(), (int)key_ids.size(),
+                        (void *)(intptr_t)stream, h, cap, nout,
+                        (void *)(intptr_t)table_dev_ptr,
+                        (void *)(intptr_t)rowmap_dev_ptr, &n_active, eb,
+                        sizeof(eb));
+                },
+                handles, nh);
             if (rc == EI_OK)
-                rc = ei_finish(src(), handles, nh, eb, sizeof(eb));
+                rc = ei_finish(src(), handles.data(), nh, eb, sizeof(eb));
             if (rc != EI_OK) {
                 char e2[256];
                 for (int i = 0; i < nh; i++)
@@ -264,7 +294,7 @@ class Engine {
         auto lease = std::make_shared<BatchLease>();
         lease->owner = src_;
         lease->src = src();
-        lease->handles.assign(handles, handles + nh);
+        lease->handles.assign(handles.begin(), handles.begin() + nh);
         return py::make_tuple(n_active, lease);
     }
 
@@ -276,28 +306,34 @@ class Engine {
     py::tuple fault_table(const std::vector<uint32_t> &key_ids,
                           const std::vector<uint64_t> &rows, bool gpu,
                           int64_t stream) {
-        uint64_t handles[1024];
+        std::vector<uint64_t> handles;
         int nh = 0;
         char eb[1024];
         int rc;
         {
             py::gil_scoped_release rel;
-            rc = gpu
-                     ? ei_fault_to_gpu(src(), key_ids.data(), (int)key_ids.size(),
-                                       rows.data(), (int)rows.size(),
-                                       (void *)(intptr_t)stream, handles, 1024,
-                                       &nh, eb, sizeof(eb))
-                     : ei_fault_to_cpu(src(), key_ids.data(), (int)key_ids.size(),
-                                       rows.data(), (int)rows.size(), handles,
-                                       1024, &nh, eb, sizeof(eb));
+            rc = run_fault(
+                [&](uint64_t *h, int cap, int *nout) {
+                    return gpu ? ei_fault_to_gpu(
+                                     src(), key_ids.data(),
+                                     (int)key_ids.size(), rows.data(),
+                                     (int)rows.size(), (void *)(intptr_t)stream,
+                                     h, cap, nout, eb, sizeof(eb))
+                               : ei_fault_to_cpu(
+                                     src(), key_ids.data(),
+                                     (int)key_ids.size(), rows.data(),
+                                     (int)rows.size(), h, cap, nout, eb,
+                                     sizeof(eb));
+                },
+                handles, nh);
             if (rc == EI_OK)
-                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
+                rc = finish_release(src(), handles.data(), nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
         }
         py::list entries;
-        py::list out = deliver(handles, nh, eb, &entries);
+        py::list out = deliver(handles.data(), nh, eb, &entries);
         return py::make_tuple(entries, out);
     }
 
@@ -305,28 +341,33 @@ class Engine {
                               int64_t offsets_dev_ptr, int64_t n_experts,
                               int64_t n_tokens, int64_t stream,
                               int64_t gather_ids_dev_ptr) {
-        uint64_t handles[1024];
+        std::vector<uint64_t> handles;
         int nh = 0;
         char eb[1024];
         int rc;
         {
             py::gil_scoped_release rel;
-            rc = ei_fault_from_csr(
-                src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
-                                          : nullptr,
-                (void *)(intptr_t)offsets_dev_ptr,
-                n_experts, n_tokens, key_ids.data(),
-                (int)key_ids.size(),
-                (void *)(intptr_t)stream, handles, 1024, &nh,
-                eb, sizeof(eb));
+            rc = run_fault(
+                [&](uint64_t *h, int cap, int *nout) {
+                    return ei_fault_from_csr(
+                        src(),
+                        gather_ids_dev_ptr
+                            ? (void *)(intptr_t)gather_ids_dev_ptr
+                            : nullptr,
+                        (void *)(intptr_t)offsets_dev_ptr, n_experts,
+                        n_tokens, key_ids.data(), (int)key_ids.size(),
+                        (void *)(intptr_t)stream, h, cap, nout, eb,
+                        sizeof(eb));
+                },
+                handles, nh);
             if (rc == EI_OK)
-                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
+                rc = finish_release(src(), handles.data(), nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
         }
         py::list entries;
-        py::list out = deliver(handles, nh, eb, &entries);
+        py::list out = deliver(handles.data(), nh, eb, &entries);
         return py::make_tuple(entries, out);
     }
 
@@ -341,29 +382,34 @@ class Engine {
                                int64_t n_tokens, int64_t stream,
                                int64_t gather_ids_dev_ptr,
                                int64_t table_dev_ptr, int64_t rowmap_dev_ptr) {
-        uint64_t handles[1024];
+        std::vector<uint64_t> handles;
         int nh = 0, n_active = 0;
         char eb[1024];
         int rc;
         {
             py::gil_scoped_release rel;
-            rc = ei_fault_from_csr_tables(
-                src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
-                                          : nullptr,
-                (void *)(intptr_t)offsets_dev_ptr,
-                n_experts, n_tokens, key_ids.data(),
-                (int)key_ids.size(),
-                (void *)(intptr_t)stream, handles, 1024, &nh,
-                (void *)(intptr_t)table_dev_ptr,
-                (void *)(intptr_t)rowmap_dev_ptr, &n_active,
-                eb, sizeof(eb));
+            rc = run_fault(
+                [&](uint64_t *h, int cap, int *nout) {
+                    return ei_fault_from_csr_tables(
+                        src(),
+                        gather_ids_dev_ptr
+                            ? (void *)(intptr_t)gather_ids_dev_ptr
+                            : nullptr,
+                        (void *)(intptr_t)offsets_dev_ptr, n_experts,
+                        n_tokens, key_ids.data(), (int)key_ids.size(),
+                        (void *)(intptr_t)stream, h, cap, nout,
+                        (void *)(intptr_t)table_dev_ptr,
+                        (void *)(intptr_t)rowmap_dev_ptr, &n_active, eb,
+                        sizeof(eb));
+                },
+                handles, nh);
             if (rc == EI_OK)
-                rc = finish_release(src(), handles, nh, eb, sizeof(eb));
+                rc = finish_release(src(), handles.data(), nh, eb, sizeof(eb));
         }
         if (rc != EI_OK) {
             throw std::runtime_error(eb);
         }
-        return py::make_tuple(n_active, deliver(handles, nh, eb));
+        return py::make_tuple(n_active, deliver(handles.data(), nh, eb));
     }
 
     /* Census: active rows of the most recent CSR fault for this key set.
