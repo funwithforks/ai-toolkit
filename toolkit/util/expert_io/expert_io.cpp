@@ -188,6 +188,8 @@ struct Chunk {
     int mode = kChunkNormal;
     size_t job0 = 0, njobs = 0;        /* index into the batch jobs table */
     std::atomic<int> pending{0};
+    cudaStream_t stream = nullptr;
+    uint64_t dma_seq = 0;
     bool is_gpu = false;
     bool reads_done = false;
     bool ev_done = false;   /* cpu chunks start done; gpu after event sync */
@@ -267,6 +269,7 @@ struct EiSource {
     std::vector<std::thread> workers;
 
     uint64_t next_handle = 1;
+    uint64_t next_dma_seq = 1;
     std::map<uint64_t, Chunk *> chunks;
 
     int64_t *offs_pinned = nullptr;  /* CSR offsets D2H scratch */
@@ -517,6 +520,8 @@ static bool chunk_dma(EiSource *s, Chunk *c, cudaStream_t stream, char *eb,
             return false;
         }
     }
+    c->stream = stream;
+    c->dma_seq = s->next_dma_seq++;
     cudaError_t e2 = cudaEventRecord(c->ev, stream);
     if (e2 != cudaSuccess) {
         if (eb && ebn)
@@ -1426,12 +1431,56 @@ int ei_wait(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
 int ei_finish(EiSource *s, const uint64_t *handles, int n_handles, char *eb,
               size_t ebn) {
     if (!s || (n_handles > 0 && !handles)) return EI_ERR_INVALID;
-    int rc = EI_OK;
-    for (int i = 0; i < n_handles; i++) {
-        int r = ei_wait(s, handles[i], eb, ebn);
-        if (r != EI_OK && rc == EI_OK) rc = r;
+    std::vector<Chunk *> cs;
+    cs.reserve((size_t)(n_handles > 0 ? n_handles : 0));
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (int i = 0; i < n_handles; i++) {
+            auto it = s->chunks.find(handles[i]);
+            if (it == s->chunks.end()) {
+                if (eb && ebn)
+                    snprintf(eb, ebn, "expert_io: %s: unknown handle %llu",
+                             s->label.c_str(),
+                             (unsigned long long)handles[i]);
+                return EI_ERR_INVALID;
+            }
+            Chunk *c = it->second;
+            if (c->failed) {
+                if (eb && ebn) snprintf(eb, ebn, "%s", c->err.c_str());
+                return c->err_code;
+            }
+            cs.push_back(c);
+        }
     }
-    return rc;
+    std::map<cudaStream_t, Chunk *> latest;
+    for (Chunk *c : cs) {
+        if (!c->is_gpu || c->ev_done) continue;
+        if (!c->ev) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: handle has no DMA event",
+                         s->label.c_str());
+            return EI_ERR_CUDA;
+        }
+        auto it = latest.find(c->stream);
+        if (it == latest.end() || c->dma_seq > it->second->dma_seq) {
+            latest[c->stream] = c;
+        }
+    }
+    for (auto &kv : latest) {
+        cudaError_t e = cudaEventSynchronize(kv.second->ev);
+        if (e != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: cudaEventSynchronize: %s",
+                         s->label.c_str(), cudaGetErrorString(e));
+            return EI_ERR_CUDA;
+        }
+    }
+    if (!latest.empty()) {
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (Chunk *c : cs)
+            if (c->is_gpu && c->ev && !c->ev_done) c->ev_done = true;
+    }
+    return EI_OK;
 }
 
 int ei_release(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
