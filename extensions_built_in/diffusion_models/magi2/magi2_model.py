@@ -26,8 +26,13 @@ fails loud with the regeneration command, never a silent hub download of
 something else.
 """
 
+import atexit
+import base64
 import json
 import os
+import queue
+import sys
+import threading
 import time
 from functools import partial
 from typing import TYPE_CHECKING
@@ -47,6 +52,65 @@ from .src.magi2_sampler import Magi2PreviewSampler
 
 if TYPE_CHECKING:
     from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
+
+_ROUTE_QUEUE = None
+_ROUTE_THREAD = None
+_ROUTE_LOCK = threading.Lock()
+
+
+def _route_writer_loop(q):
+    while True:
+        item = q.get()
+        if item is None:
+            return
+        call, items, layers = item
+        encoded = {}
+        for k, v in layers.items():
+            if not isinstance(v, (bytes, bytearray)):
+                if torch.cuda.is_available() and v.is_cuda:
+                    torch.cuda.synchronize(v.device)
+                offs = v.tolist()
+                bm = bytearray((len(offs) - 1 + 7) // 8)
+                for e in range(len(offs) - 1):
+                    if offs[e + 1] > offs[e]:
+                        bm[e >> 3] |= 1 << (e & 7)
+                v = bytes(bm)
+            encoded[k] = base64.b64encode(v).decode()
+        payload = json.dumps({
+            "call": call,
+            "items": items,
+            "layers": encoded,
+        }, separators=(",", ":"))
+        sys.stdout.write("magi2 route " + payload + "\n")
+        sys.stdout.flush()
+
+
+def _enqueue_route_record(call, items, layers):
+    global _ROUTE_QUEUE, _ROUTE_THREAD
+    with _ROUTE_LOCK:
+        if _ROUTE_QUEUE is None:
+            _ROUTE_QUEUE = queue.SimpleQueue()
+        if _ROUTE_THREAD is None:
+            _ROUTE_THREAD = threading.Thread(
+                target=_route_writer_loop, args=(_ROUTE_QUEUE,),
+                name="magi2-route-writer", daemon=True)
+            _ROUTE_THREAD.start()
+        q = _ROUTE_QUEUE
+    q.put((call, items, layers))
+
+
+def _drain_route_writer():
+    global _ROUTE_THREAD
+    with _ROUTE_LOCK:
+        q = _ROUTE_QUEUE
+        t = _ROUTE_THREAD
+        _ROUTE_THREAD = None
+    if q is not None and t is not None and t.is_alive():
+        q.put(None)
+        t.join(timeout=5.0)
+
+
+atexit.register(_drain_route_writer)
 
 # CJK isolation pre-tokenizer, the release trainer's exact ranges
 # (vendor qwen35.py:237-246): these codepoints split as single characters
@@ -704,18 +768,18 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
                 src.set_census(False)
             layers = _ROUTE_COLLECTOR["data"]
             _ROUTE_COLLECTOR["data"] = None
+        err = getattr(self, "_expert_error", None)
+        if err is not None:
+            from .src.magi2_moe_kernels import _check_err
+            _check_err(err)
+            err.zero_()
         if trace and layers is not None:
-            import base64
-            import json
             self._route_call = getattr(self, "_route_call", 0) + 1
-            print("magi2 route " + json.dumps({
-                "call": self._route_call,
-                "items": [getattr(fi, "path", None)
-                          for fi in (batch.file_items if batch is not None
-                                     else [])],
-                "layers": {k: base64.b64encode(v).decode()
-                           for k, v in layers.items()},
-            }, separators=(",", ":")))
+            _enqueue_route_record(
+                self._route_call,
+                [getattr(fi, "path", None)
+                 for fi in (batch.file_items if batch is not None else [])],
+                layers)
 
 
         video_pred = (
@@ -1005,12 +1069,14 @@ class Magi2Model(PhasedLoadMixin, BaseModel):
         # the module-level default 'loop' is only a pre-load placeholder --
         # a module that reaches forward without this assignment is a wiring
         # bug, so the loop arms are the only states that exist at all
+        self._expert_error = torch.zeros(1, dtype=torch.int32, device=dev)
         for _name, _moe in transformer.named_modules():
             if isinstance(_moe, CoreMultiHeadMoE):
                 _moe.expert_apply_path = expert_kernel
                 _moe.expert_kernel_variant = expert_variant
                 _moe.expert_kernel_variant_gu = expert_variant_gu
                 _moe.expert_kernel_variant_down = expert_variant_down
+                _moe.expert_error = self._expert_error
 
         # strict-load stand-in: nothing of the file left unassigned and
         # nothing of the arch left on meta

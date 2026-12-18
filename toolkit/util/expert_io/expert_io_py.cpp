@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-7"
+#define EI_ABI_VERSION "ei-abi-8"
 
 namespace {
 
@@ -128,12 +128,12 @@ class Engine {
      * forwarded to the reserved ei_fault_from_csr argument: the engine
      * accepts it and does not dereference it yet (see expert_engine.h);
      * the front-end carries the real pointer so the kernel-side
-     * row-supply seam is live and the front-end validation is
-     * load-bearing. 0 passes NULL (legal until the engine
-     * dereferences). */
+     * row-supply seam is live. n_tokens is gather_ids.numel(); the engine
+     * validates the CSR tail against it while copying the offsets. */
     py::list fault_csr(const std::vector<uint32_t> &key_ids,
                        int64_t offsets_dev_ptr, int64_t n_experts,
-                       int64_t stream, int64_t gather_ids_dev_ptr = 0) {
+                       int64_t n_tokens, int64_t stream,
+                       int64_t gather_ids_dev_ptr = 0) {
         uint64_t handles[1024];
         int nh = 0;
         char eb[1024];
@@ -144,7 +144,7 @@ class Engine {
                 src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
                                           : nullptr,
                 (void *)(intptr_t)offsets_dev_ptr,
-                n_experts, key_ids.data(),
+                n_experts, n_tokens, key_ids.data(),
                 (int)key_ids.size(),
                 (void *)(intptr_t)stream, handles, 1024, &nh,
                 eb, sizeof(eb));
@@ -192,7 +192,8 @@ class Engine {
 
     py::tuple fault_csr_table(const std::vector<uint32_t> &key_ids,
                               int64_t offsets_dev_ptr, int64_t n_experts,
-                              int64_t stream, int64_t gather_ids_dev_ptr) {
+                              int64_t n_tokens, int64_t stream,
+                              int64_t gather_ids_dev_ptr) {
         uint64_t handles[1024];
         int nh = 0;
         char eb[1024];
@@ -203,7 +204,7 @@ class Engine {
                 src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
                                           : nullptr,
                 (void *)(intptr_t)offsets_dev_ptr,
-                n_experts, key_ids.data(),
+                n_experts, n_tokens, key_ids.data(),
                 (int)key_ids.size(),
                 (void *)(intptr_t)stream, handles, 1024, &nh,
                 eb, sizeof(eb));
@@ -226,7 +227,8 @@ class Engine {
      * the device buffers; contents are filled by the engine. */
     py::tuple fault_csr_tables(const std::vector<uint32_t> &key_ids,
                                int64_t offsets_dev_ptr, int64_t n_experts,
-                               int64_t stream, int64_t gather_ids_dev_ptr,
+                               int64_t n_tokens, int64_t stream,
+                               int64_t gather_ids_dev_ptr,
                                int64_t table_dev_ptr, int64_t rowmap_dev_ptr) {
         uint64_t handles[1024];
         int nh = 0, n_active = 0;
@@ -238,7 +240,7 @@ class Engine {
                 src(), gather_ids_dev_ptr ? (void *)(intptr_t)gather_ids_dev_ptr
                                           : nullptr,
                 (void *)(intptr_t)offsets_dev_ptr,
-                n_experts, key_ids.data(),
+                n_experts, n_tokens, key_ids.data(),
                 (int)key_ids.size(),
                 (void *)(intptr_t)stream, handles, 1024, &nh,
                 (void *)(intptr_t)table_dev_ptr,
@@ -455,15 +457,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              py::arg("gpu"), py::arg("stream") = 0)
         .def("fault_csr", &Engine::fault_csr, py::arg("key_ids"),
              py::arg("offsets_dev_ptr"), py::arg("n_experts"),
-             py::arg("stream") = 0, py::arg("gather_ids_dev_ptr") = 0)
+             py::arg("n_tokens"), py::arg("stream") = 0,
+             py::arg("gather_ids_dev_ptr") = 0)
         .def("fault_table", &Engine::fault_table, py::arg("key_ids"),
              py::arg("rows"), py::arg("gpu"), py::arg("stream") = 0)
         .def("fault_csr_table", &Engine::fault_csr_table, py::arg("key_ids"),
              py::arg("offsets_dev_ptr"), py::arg("n_experts"),
-             py::arg("stream") = 0, py::arg("gather_ids_dev_ptr"))
+             py::arg("n_tokens"), py::arg("stream") = 0,
+             py::arg("gather_ids_dev_ptr"))
         .def("fault_csr_tables", &Engine::fault_csr_tables,
              py::arg("key_ids"), py::arg("offsets_dev_ptr"),
-             py::arg("n_experts"), py::arg("stream") = 0,
+             py::arg("n_experts"), py::arg("n_tokens"),
+             py::arg("stream") = 0,
              py::arg("gather_ids_dev_ptr") = 0, py::arg("table_dev_ptr"),
              py::arg("rowmap_dev_ptr"))
         .def("csr_census", &Engine::csr_census, py::arg("key_ids"))

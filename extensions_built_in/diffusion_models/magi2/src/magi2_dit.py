@@ -1515,6 +1515,9 @@ class CoreMultiHeadMoE(nn.Module):
         # set by the holder when the tier is active; None in resident mode
         # (consumers must fail loud on None, never assume disk access)
         self.expert_source = None
+        # shared per-model int32 device error flag (set by Magi2Model at load)
+        self.expert_error = None
+        self._resident_kernel_table_cache = None
         # expert-apply path carrier: the holder reads model_kwargs
         # expert_kernel once (Magi2Model._load_transformer) and assigns this
         # on every module -- single source of truth for BOTH the forward
@@ -1549,6 +1552,7 @@ class CoreMultiHeadMoE(nn.Module):
     def release_expert_storage_(self) -> int:
         """Free the GPU memory behind the expert weights, keeping the tensors."""
         self._require_attached("release_expert_storage_")
+        self._resident_kernel_table_cache = None
         freed = 0
         for tensor in self._expert_storage_tensors():
             storage = tensor.untyped_storage()
@@ -1558,6 +1562,7 @@ class CoreMultiHeadMoE(nn.Module):
 
     @torch.no_grad()
     def restore_expert_storage_(self) -> None:
+        self._resident_kernel_table_cache = None
         for param in self._expert_storage_tensors():
             param.untyped_storage().resize_(param.numel() * param.element_size())
         if self.nvfp4_experts:
@@ -1576,6 +1581,7 @@ class CoreMultiHeadMoE(nn.Module):
         The offload tier (via the expert source) or the grouped kernels
         re-supply rows. Returns bytes freed. ``gate`` and the router biases stay:
         predicting a hit needs them resident."""
+        self._resident_kernel_table_cache = None
         freed = 0
         for base in ("W_gate", "W_up", "W_down"):
             for suf in ("", "_bscale", "_scale"):
@@ -1724,6 +1730,16 @@ class CoreMultiHeadMoE(nn.Module):
         # nothing on the node
         return y.to(x_heads.dtype), (None, None, None)
 
+    def _route_key(self):
+        key = getattr(self, "expert_prefix", None)
+        if not key:
+            order = _ROUTE_COLLECTOR.setdefault("order", {})
+            key = order.get(id(self))
+            if key is None:
+                key = f"moe_layer{len(order)}"
+                order[id(self)] = key
+        return key
+
     def _record_route_bitmap(self, offs, active):
         """Per-step routing census bitmap (one per layer per traced call);
         shared by both expert-apply arms so the census never diverges by
@@ -1735,14 +1751,15 @@ class CoreMultiHeadMoE(nn.Module):
         bm = bytearray((len(offs) - 1 + 7) // 8)
         for e in active:
             bm[e >> 3] |= 1 << (e & 7)
-        key = getattr(self, "expert_prefix", None)
-        if not key:
-            order = _ROUTE_COLLECTOR.setdefault("order", {})
-            key = order.get(id(self))
-            if key is None:
-                key = f"moe_layer{len(order)}"
-                order[id(self)] = key
-        data[key] = bytes(bm)
+        data[self._route_key()] = bytes(bm)
+
+    def _record_route_offsets(self, expert_offsets):
+        """Resident arm census: hand the CSR tensor to the off-thread
+        writer so the training thread never reads offsets back to host."""
+        data = _ROUTE_COLLECTOR["data"]
+        if data is None:
+            return
+        data[self._route_key()] = expert_offsets
 
     def _expert_apply_kernel(self, x_heads, gather_ids, probs,
                              expert_offsets, topk_indices,
@@ -1757,7 +1774,6 @@ class CoreMultiHeadMoE(nn.Module):
         and the un-weighted down rows). The autograd node passes False
         when no input needs a grad, skipping the expert-width allocations
         and the kernel write branches entirely."""
-        from .magi2_moe_kernels import _check_err
         DH = self.d_head
         HE = self.flatten_num_experts
         NE = self.d_expert
@@ -1789,7 +1805,9 @@ class CoreMultiHeadMoE(nn.Module):
             out_rows = torch.empty(T, DH, dtype=torch.float32, device=device)
         else:
             gate_pre = up_pre = out_rows = None
-        err = torch.zeros(1, dtype=torch.int32, device=device)
+        err = self.expert_error
+        if err is None or err.device != device:
+            err = torch.zeros(1, dtype=torch.int32, device=device)
         variant_gu = getattr(self, "expert_kernel_variant_gu",
                              getattr(self, "expert_kernel_variant",
                                      "default"))
@@ -1816,7 +1834,6 @@ class CoreMultiHeadMoE(nn.Module):
         y = torch.empty(S, self.num_heads, DH, dtype=torch.float32,
                         device=device)
         torch.ops.magi2.moe_down_reduce(slot_out, y)
-        _check_err(err)
         return y.to(x_heads.dtype), (gate_pre, up_pre, out_rows)
 
     def _expert_backward_kernel(self, x_heads, gather_ids, probs,
@@ -1833,7 +1850,6 @@ class CoreMultiHeadMoE(nn.Module):
         layer's bytes, so the forward is not run a second time here. No
         weight grad exists by construction: the tier bytes are never touched
         by autograd. Any kernel failure raises; there is no fallback."""
-        from .magi2_moe_kernels import _check_err
         NH, DH = self.num_heads, self.d_head
         HE = self.flatten_num_experts
         NE = self.d_expert
@@ -1861,7 +1877,9 @@ class CoreMultiHeadMoE(nn.Module):
         variant_down = getattr(self, "expert_kernel_variant_down",
                                getattr(self, "expert_kernel_variant",
                                        "default"))
-        err = torch.zeros(1, dtype=torch.int32, device=device)
+        err = self.expert_error
+        if err is None or err.device != device:
+            err = torch.zeros(1, dtype=torch.int32, device=device)
         gy = gy.float()
 
         def _quant(dense):
@@ -1902,7 +1920,6 @@ class CoreMultiHeadMoE(nn.Module):
                                      slot_gx, err, variant_gu, n_staged)
         grad_x = torch.empty(S, NH, DH, dtype=torch.float32, device=device)
         torch.ops.magi2.moe_down_reduce(slot_gx, grad_x)
-        _check_err(err)
         return grad_x.to(x_heads.dtype), grad_p.to(probs.dtype)
 
     def _engine_kernel_supply(self, expert_offsets, device):
@@ -1939,11 +1956,48 @@ class CoreMultiHeadMoE(nn.Module):
             bm[e >> 3] |= 1 << (e & 7)
         data[self.expert_prefix] = bytes(bm)
 
+    def _resident_kernel_supply(self, device, expert_offsets=None):
+        """Resident/attached arm: full-expert placement table built once
+        from the attached tensors; the kernel skips zero-token experts from
+        the CSR offsets, so no per-layer active-row host read is needed."""
+        if expert_offsets is not None:
+            self._record_route_offsets(expert_offsets)
+        E = self.flatten_num_experts
+        cached = self._resident_kernel_table_cache
+        if cached is not None and cached[0].device == device:
+            table, rowmap, keep = cached
+            return table, rowmap, E, keep
+        bases = ("W_gate", "W_up", "W_down")
+        suffixes = ("", "_bscale", "_scale")
+        fields = []
+        for b in bases:
+            for x in suffixes:
+                name = f"{b}{x}"
+                t = getattr(self, name)
+                if t is None or not t.is_cuda:
+                    raise RuntimeError(
+                        "magi2: resident kernel arm needs attached "
+                        f"device tensor {name}; it is absent")
+                fields.append((name, t, (t.numel() // t.shape[0])
+                               * t.element_size()))
+        ent = []
+        for r in range(E):
+            for _name, t, row_bytes in fields:
+                ent += [t.data_ptr() + r * row_bytes, row_bytes]
+        table = torch.tensor(ent, dtype=torch.int64,
+                             device=device).reshape(E * len(fields), 2)
+        rowmap = torch.arange(E, dtype=torch.int32, device=device)
+        keep = [t for _name, t, _rb in fields]
+        self._resident_kernel_table_cache = (table, rowmap, keep)
+        return table, rowmap, E, keep
+
     def _host_kernel_supply(self, expert_offsets, device):
-        """Resident/attached arm: no engine exists on this path, so the
-        active rows, rowmap, and placement table are still derived
-        host-side from the CSR. Returns
-        ``(table, rowmap, n_staged, keep)``."""
+        """Kernel addressing for the non-engine arms. Resident/attached
+        tensors use the cached full-expert table; the detached blob arm
+        still derives its host table from the CSR until the descriptor
+        table path replaces it. Returns ``(table, rowmap, n_staged, keep)``."""
+        if not getattr(self, "experts_detached", False):
+            return self._resident_kernel_supply(device, expert_offsets)
         HE = self.flatten_num_experts
         offs = expert_offsets.tolist()
         active = [e for e in range(len(offs) - 1) if offs[e + 1] > offs[e]]

@@ -402,10 +402,6 @@ class WeightSource:
         n_experts = expert_offsets.numel() - 1
         if n_experts <= 0:
             raise ValueError("fault_from_csr: expert_offsets too short")
-        if int(expert_offsets[-1]) != gather_ids.numel():
-            raise ValueError(
-                f"fault_from_csr: CSR tail {int(expert_offsets[-1])} != "
-                f"gather_ids length {gather_ids.numel()}")
         return keys, n_experts
 
     def fault_from_csr(self, keys, gather_ids, expert_offsets, device):
@@ -428,7 +424,8 @@ class WeightSource:
         stream = torch.cuda.current_stream(dev).cuda_stream
         triples = self._engine().fault_csr([r[0] for r in regs],
                                            expert_offsets.data_ptr(),
-                                           n_experts, int(stream))
+                                           n_experts, gather_ids.numel(),
+                                           int(stream))
         by_key: dict = {}
         for kid, row, t in triples:
             by_key.setdefault(kid, {})[row] = t
@@ -462,7 +459,7 @@ class WeightSource:
         stream = torch.cuda.current_stream(dev).cuda_stream
         entries, triples = self._engine().fault_csr_table(
             [r[0] for r in regs], expert_offsets.data_ptr(), n_experts,
-            int(stream), gather_ids.data_ptr())
+            gather_ids.numel(), int(stream), gather_ids.data_ptr())
         by_key: dict = {}
         for kid, row, t in triples:
             by_key.setdefault(kid, {})[row] = t
@@ -544,8 +541,8 @@ class WeightSource:
         rowmap = torch.full((n_experts,), -1, dtype=torch.int32, device=dev)
         n_active, triples = self._engine().fault_csr_tables(
             [r[0] for r in regs], expert_offsets.data_ptr(), n_experts,
-            int(stream), gather_ids.data_ptr(), table.data_ptr(),
-            rowmap.data_ptr())
+            gather_ids.numel(), int(stream), gather_ids.data_ptr(),
+            table.data_ptr(), rowmap.data_ptr())
         by_key: dict = {}
         for kid, row, t in triples:
             by_key.setdefault(kid, {})[row] = t

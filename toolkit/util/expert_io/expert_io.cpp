@@ -1185,13 +1185,14 @@ int ei_fault_to_gpu(EiSource *s, const uint32_t *key_ids, int n_keys,
 
 static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
                           const void *expert_offsets_dev, int64_t n_experts,
+                          int64_t n_tokens,
                           const uint32_t *key_ids, int n_keys,
                           void *cuda_stream,
                           uint64_t *out_handles, int max_handles, int *n_out,
                           void *table_dev, void *rowmap_dev,
                           int *n_active_out, char *eb, size_t ebn) {
-    if (!s || !expert_offsets_dev || n_experts <= 0 || !key_ids ||
-        !out_handles || !n_out)
+    if (!s || !expert_offsets_dev || n_experts <= 0 || n_tokens < 0 ||
+        !key_ids || !out_handles || !n_out)
         return EI_ERR_INVALID;
     (void)gather_ids_dev;  /* accepted, not dereferenced */
     cudaStream_t stream = (cudaStream_t)cuda_stream;
@@ -1220,6 +1221,35 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
                      cudaGetErrorString(e1 != cudaSuccess ? e1 : e2));
         return EI_ERR_CUDA;
     }
+    if (s->offs_pinned[0] != 0) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: CSR offsets start %lld != 0",
+                     s->label.c_str(),
+                     (long long)s->offs_pinned[0]);
+        return EI_ERR_INVALID;
+    }
+    for (int64_t i = 0; i < n_experts; i++) {
+        if (s->offs_pinned[i + 1] < s->offs_pinned[i]) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: CSR offsets not monotonic at %lld "
+                         "(%lld -> %lld)",
+                         s->label.c_str(), (long long)i,
+                         (long long)s->offs_pinned[i],
+                         (long long)s->offs_pinned[i + 1]);
+            return EI_ERR_INVALID;
+        }
+    }
+    if (s->offs_pinned[n_experts] != n_tokens) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: CSR tail %lld != gather_ids length %lld",
+                     s->label.c_str(),
+                     (long long)s->offs_pinned[n_experts],
+                     (long long)n_tokens);
+        return EI_ERR_INVALID;
+    }
     std::vector<uint64_t> rows;
     for (int64_t i = 0; i < n_experts; i++)
         if (s->offs_pinned[i + 1] > s->offs_pinned[i])
@@ -1241,24 +1271,26 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
 
 int ei_fault_from_csr(EiSource *s, const void *gather_ids_dev,
                       const void *expert_offsets_dev, int64_t n_experts,
+                      int64_t n_tokens,
                       const uint32_t *key_ids, int n_keys, void *cuda_stream,
                       uint64_t *out_handles, int max_handles, int *n_out,
                       char *eb, size_t ebn) {
     return fault_csr_impl(s, gather_ids_dev, expert_offsets_dev, n_experts,
-                          key_ids, n_keys, cuda_stream, out_handles,
+                          n_tokens, key_ids, n_keys, cuda_stream, out_handles,
                           max_handles, n_out, nullptr, nullptr, nullptr, eb,
                           ebn);
 }
 
 int ei_fault_from_csr_tables(EiSource *s, const void *gather_ids_dev,
                              const void *expert_offsets_dev, int64_t n_experts,
+                             int64_t n_tokens,
                              const uint32_t *key_ids, int n_keys,
                              void *cuda_stream,
                              uint64_t *out_handles, int max_handles, int *n_out,
                              void *table_dev, void *rowmap_dev,
                              int *n_active_out, char *eb, size_t ebn) {
     return fault_csr_impl(s, gather_ids_dev, expert_offsets_dev, n_experts,
-                          key_ids, n_keys, cuda_stream, out_handles,
+                          n_tokens, key_ids, n_keys, cuda_stream, out_handles,
                           max_handles, n_out, table_dev, rowmap_dev,
                           n_active_out, eb, ebn);
 }

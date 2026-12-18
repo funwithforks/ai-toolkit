@@ -119,11 +119,13 @@ int ei_fault_to_gpu(EiSource *src, const uint32_t *key_ids, int n_keys,
 
 /* CSR form of a router release: reads expert_offsets_dev
  * (n_experts + 1 int64 device pointers, flash_mh_moe_global_sort
- * contract) on cuda_stream, and faults every expert id with nonzero
- * count across key_ids onto the GPU. gather_ids_dev is accepted and not
- * dereferenced; NULL is valid. */
+ * contract) on cuda_stream, validates offsets[0] == 0, monotonic
+ * offsets, and offsets[n_experts] == n_tokens, and faults every expert
+ * id with nonzero count across key_ids onto the GPU. gather_ids_dev is
+ * accepted and not dereferenced; NULL is valid. */
 int ei_fault_from_csr(EiSource *src, const void *gather_ids_dev,
                       const void *expert_offsets_dev, int64_t n_experts,
+                      int64_t n_tokens,
                       const uint32_t *key_ids, int n_keys,
                       void *cuda_stream,
                       uint64_t *out_handles, int max_handles, int *n_out,
@@ -143,6 +145,7 @@ int ei_fault_from_csr(EiSource *src, const void *gather_ids_dev,
  * EI_ERR_INVALID, never a silent gap. */
 int ei_fault_from_csr_tables(EiSource *src, const void *gather_ids_dev,
                              const void *expert_offsets_dev, int64_t n_experts,
+                             int64_t n_tokens,
                              const uint32_t *key_ids, int n_keys,
                              void *cuda_stream,
                              uint64_t *out_handles, int max_handles, int *n_out,
