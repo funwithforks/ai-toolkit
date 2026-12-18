@@ -25,7 +25,7 @@
 
 namespace py = pybind11;
 
-#define EI_ABI_VERSION "ei-abi-19"
+#define EI_ABI_VERSION "ei-abi-20"
 
 namespace {
 
