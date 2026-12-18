@@ -21,7 +21,7 @@ build; the loaded module's abi_version() is verified against it.
 import threading
 from pathlib import Path
 
-ABI_VERSION = "ei-abi-11"
+ABI_VERSION = "ei-abi-12"
 
 _SRC_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -44,6 +44,7 @@ def _load():
                     sources=[
                         str(_SRC_DIR / "expert_io_py.cpp"),
                         str(_SRC_DIR / "expert_io.cpp"),
+                        str(_SRC_DIR / "expert_prep.cu"),
                     ],
                     extra_include_paths=[str(_SRC_DIR)],
                     build_directory=str(_BUILD_DIR),

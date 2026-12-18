@@ -18,6 +18,7 @@
  * checkpoint headers and knows nothing about any particular model.
  */
 #include "expert_engine.h"
+#include "expert_prep.h"
 
 #include <cuda_runtime.h>
 
@@ -273,8 +274,10 @@ struct EiSource {
     uint64_t next_dma_seq = 1;
     std::map<uint64_t, Chunk *> chunks;
 
-    int64_t *offs_pinned = nullptr;  /* CSR offsets D2H scratch */
-    size_t offs_cap = 0;
+    void *req_host = nullptr;  /* pinned-mapped CSR request buffer */
+    void *req_dev = nullptr;
+    size_t req_cap = 0;
+    uint64_t req_seq = 0;
 
     void *tab_pinned = nullptr;  /* kernel table/rowmap H2D staging scratch */
     size_t tab_cap = 0;
@@ -1309,7 +1312,7 @@ void ei_close(EiSource *s) {
         cudaFreeHost(sl->host);
         delete sl;
     }
-    if (s->offs_pinned) cudaFreeHost(s->offs_pinned);
+    if (s->req_host) cudaFreeHost(s->req_host);
     if (s->tab_pinned) cudaFreeHost(s->tab_pinned);
     s->ring.teardown();
     delete s;
@@ -1348,64 +1351,88 @@ static int fault_csr_impl(EiSource *s, const void *gather_ids_dev,
         return EI_ERR_INVALID;
     (void)gather_ids_dev;  /* accepted, not dereferenced */
     cudaStream_t stream = (cudaStream_t)cuda_stream;
-    size_t need = (size_t)(n_experts + 1);
-    if (s->offs_cap < need) {
-        if (s->offs_pinned) cudaFreeHost(s->offs_pinned);
-        s->offs_pinned = nullptr;
-        s->offs_cap = 0;
-        if (cudaHostAlloc((void **)&s->offs_pinned, need * sizeof(int64_t),
-                          cudaHostAllocDefault) != cudaSuccess) {
+    const size_t need = sizeof(EiCsrRequest) +
+                        (size_t)n_experts * sizeof(uint64_t);
+    if (s->req_cap < need) {
+        if (s->req_host) cudaFreeHost(s->req_host);
+        s->req_host = nullptr;
+        s->req_dev = nullptr;
+        s->req_cap = 0;
+        void *host = nullptr;
+        void *dev = nullptr;
+        if (cudaHostAlloc(&host, need, cudaHostAllocMapped) != cudaSuccess) {
             if (eb && ebn)
-                snprintf(eb, ebn, "expert_io: %s: CSR scratch alloc failed",
+                snprintf(eb, ebn,
+                         "expert_io: %s: CSR request alloc failed",
                          s->label.c_str());
             return EI_ERR_CUDA;
         }
-        s->offs_cap = need;
-    }
-    cudaError_t e1 = cudaMemcpyAsync(
-        s->offs_pinned, expert_offsets_dev, need * sizeof(int64_t),
-        cudaMemcpyDeviceToHost, stream);
-    cudaError_t e2 = cudaStreamSynchronize(stream);
-    if (e1 != cudaSuccess || e2 != cudaSuccess) {
-        if (eb && ebn)
-            snprintf(eb, ebn, "expert_io: %s: CSR offsets D2H: %s",
-                     s->label.c_str(),
-                     cudaGetErrorString(e1 != cudaSuccess ? e1 : e2));
-        return EI_ERR_CUDA;
-    }
-    if (s->offs_pinned[0] != 0) {
-        if (eb && ebn)
-            snprintf(eb, ebn,
-                     "expert_io: %s: CSR offsets start %lld != 0",
-                     s->label.c_str(),
-                     (long long)s->offs_pinned[0]);
-        return EI_ERR_INVALID;
-    }
-    for (int64_t i = 0; i < n_experts; i++) {
-        if (s->offs_pinned[i + 1] < s->offs_pinned[i]) {
+        if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess) {
+            cudaFreeHost(host);
             if (eb && ebn)
                 snprintf(eb, ebn,
-                         "expert_io: %s: CSR offsets not monotonic at %lld "
-                         "(%lld -> %lld)",
-                         s->label.c_str(), (long long)i,
-                         (long long)s->offs_pinned[i],
-                         (long long)s->offs_pinned[i + 1]);
-            return EI_ERR_INVALID;
+                         "expert_io: %s: CSR request device ptr failed",
+                         s->label.c_str());
+            return EI_ERR_CUDA;
+        }
+        s->req_host = host;
+        s->req_dev = dev;
+        s->req_cap = need;
+    }
+    EiCsrRequest *rhost = static_cast<EiCsrRequest *>(s->req_host);
+    memset(rhost, 0, sizeof(EiCsrRequest));
+    const uint64_t seq = ++s->req_seq;
+    {
+        char peb[256];
+        if (ei_prep_csr_request(s->req_dev, expert_offsets_dev, n_experts,
+                                n_tokens, stream, seq, peb, sizeof(peb)) !=
+            0) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", peb);
+            return EI_ERR_CUDA;
         }
     }
-    if (s->offs_pinned[n_experts] != n_tokens) {
+    for (;;) {
+        uint64_t got = __atomic_load_n(&rhost->ready_seq, __ATOMIC_ACQUIRE);
+        if (got == seq) break;
+        cudaError_t q = cudaStreamQuery(stream);
+        if (q != cudaErrorNotReady && q != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: CSR prep stream: %s",
+                         s->label.c_str(), cudaGetErrorString(q));
+            return EI_ERR_CUDA;
+        }
+        std::this_thread::yield();
+    }
+    if (rhost->error == 1) {
         if (eb && ebn)
             snprintf(eb, ebn,
-                     "expert_io: %s: CSR tail %lld != gather_ids length %lld",
+                     "expert_io: %s: CSR offsets start %llu != 0",
+                     s->label.c_str(), (unsigned long long)rhost->bad_a);
+        return EI_ERR_INVALID;
+    }
+    if (rhost->error == 2) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: CSR offsets not monotonic at %llu "
+                     "(%llu -> %llu)",
                      s->label.c_str(),
-                     (long long)s->offs_pinned[n_experts],
-                     (long long)n_tokens);
+                     (unsigned long long)rhost->bad_index,
+                     (unsigned long long)rhost->bad_a,
+                     (unsigned long long)rhost->bad_b);
+        return EI_ERR_INVALID;
+    }
+    if (rhost->error == 3) {
+        if (eb && ebn)
+            snprintf(eb, ebn,
+                     "expert_io: %s: CSR tail %llu != gather_ids length %llu",
+                     s->label.c_str(), (unsigned long long)rhost->bad_a,
+                     (unsigned long long)rhost->bad_b);
         return EI_ERR_INVALID;
     }
     std::vector<uint64_t> rows;
-    for (int64_t i = 0; i < n_experts; i++)
-        if (s->offs_pinned[i + 1] > s->offs_pinned[i])
-            rows.push_back((uint64_t)i);
+    rows.reserve((size_t)rhost->n_rows);
+    for (uint64_t i = 0; i < rhost->n_rows; i++)
+        rows.push_back(rhost->rows[i]);
     /* census: last active-row set for this key set (single consumer, like
      * the residency table itself); recorded only while ei_set_census is on */
     if (s->census_on)
