@@ -287,6 +287,7 @@ struct Chunk {
     bool is_gpu = false;
     bool reads_done = false;
     bool ev_done = false;   /* cpu chunks start done; gpu after event sync */
+    int cf_pending = 0;
     int stage0 = 0;
     int n_stages = 0;
     bool resident = false;  /* descriptor-only: slot dev_bufs, no slab, no fd read */
@@ -387,6 +388,14 @@ struct EiSource {
     CUfileError_t (*cf_buf_register)(const void *, size_t, int) = nullptr;
     CUfileError_t (*cf_buf_deregister)(const void *) = nullptr;
     ssize_t (*cf_read)(CUfileHandle_t, void *, size_t, off_t, off_t) = nullptr;
+    CUfileError_t (*cf_batch_setup)(CUfileBatchHandle_t *, unsigned) = nullptr;
+    CUfileError_t (*cf_batch_submit)(CUfileBatchHandle_t, unsigned,
+                                     CUfileIOParams_t *, unsigned) = nullptr;
+    CUfileError_t (*cf_batch_get_status)(CUfileBatchHandle_t, unsigned,
+                                         unsigned *, CUfileIOEvents_t *,
+                                         struct timespec *) = nullptr;
+    CUfileError_t (*cf_batch_cancel)(CUfileBatchHandle_t) = nullptr;
+    void (*cf_batch_destroy)(CUfileBatchHandle_t) = nullptr;
 #endif
     int debug_max_active = 0;  /* debug probe cap per CSR fault; 0 = off */
     EiStats stats{};
@@ -464,6 +473,11 @@ static bool cufile_load_api(EiSource *s, char *eb, size_t ebn) {
     CF_LOAD(cf_buf_register, "cuFileBufRegister");
     CF_LOAD(cf_buf_deregister, "cuFileBufDeregister");
     CF_LOAD(cf_read, "cuFileRead");
+    CF_LOAD(cf_batch_setup, "cuFileBatchIOSetUp");
+    CF_LOAD(cf_batch_submit, "cuFileBatchIOSubmit");
+    CF_LOAD(cf_batch_get_status, "cuFileBatchIOGetStatus");
+    CF_LOAD(cf_batch_cancel, "cuFileBatchIOCancel");
+    CF_LOAD(cf_batch_destroy, "cuFileBatchIODestroy");
 #undef CF_LOAD
     return true;
 }
@@ -497,6 +511,11 @@ static void cufile_close_source(EiSource *s) {
     s->cf_buf_register = nullptr;
     s->cf_buf_deregister = nullptr;
     s->cf_read = nullptr;
+    s->cf_batch_setup = nullptr;
+    s->cf_batch_submit = nullptr;
+    s->cf_batch_get_status = nullptr;
+    s->cf_batch_cancel = nullptr;
+    s->cf_batch_destroy = nullptr;
 }
 
 static bool cufile_open_source(EiSource *s, int fd, char *eb, size_t ebn) {
@@ -565,31 +584,133 @@ static void cufile_deregister_buffer(EiSource *s, void *dev) {
     if (s->cf_buf_deregister && dev) (void)s->cf_buf_deregister(dev);
 }
 
-static bool cufile_read_chunk(EiSource *s, Chunk *c, std::string &err) {
-    for (size_t k = 0; k < c->entries.size(); k++) {
-        const EiEntry &e = c->entries[k];
-        const long long off = c->file_off[k];
-        ssize_t got = s->cf_read(s->cf_fh, c->slab->dev, (size_t)e.length,
-                                 (off_t)off, (off_t)e.offset_in_slab);
-        if (got != (ssize_t)e.length) {
-            if (got < 0 && -got >= CUFILEOP_BASE_ERR)
-                err = "expert_io: " + s->label + ": cuFileRead offset " +
-                      std::to_string(off) + " len " + std::to_string(e.length) +
-                      ": " +
-                      std::string(cufileop_status_error((CUfileOpError)(-got)));
-            else if (got < 0)
-                err = "expert_io: " + s->label + ": cuFileRead offset " +
-                      std::to_string(off) + " len " + std::to_string(e.length) +
-                      ": " + strerror(errno);
-            else
-                err = "expert_io: " + s->label + ": cuFileRead short at offset " +
-                      std::to_string(off) + ": " + std::to_string(got) + "/" +
-                      std::to_string(e.length);
+struct CufileBatchCtx {
+    struct Cookie {
+        Chunk *chunk = nullptr;
+        uint64_t len = 0;
+        long long off = 0;
+    };
+    CUfileBatchHandle_t handle = nullptr;
+    unsigned total = 0;
+    unsigned completed = 0;
+    std::vector<CUfileIOParams_t> params;
+    std::vector<Cookie> cookies;
+
+    bool submit(EiSource *s, const std::vector<Chunk *> &batch, char *eb,
+                size_t ebn) {
+        for (Chunk *c : batch) {
+            if (!c->cufile_direct) continue;
+            c->cf_pending = (int)c->entries.size();
+            total += (unsigned)c->entries.size();
+        }
+        if (total == 0) return true;
+        params.resize(total);
+        cookies.resize(total);
+        size_t idx = 0;
+        for (Chunk *c : batch) {
+            if (!c->cufile_direct) continue;
+            for (size_t k = 0; k < c->entries.size(); k++) {
+                const EiEntry &e = c->entries[k];
+                cookies[idx] = Cookie{c, e.length, c->file_off[k]};
+                CUfileIOParams_t p{};
+                p.mode = CUFILE_BATCH;
+                p.u.batch.devPtr_base = c->slab->dev;
+                p.u.batch.file_offset = (off_t)c->file_off[k];
+                p.u.batch.devPtr_offset = (off_t)e.offset_in_slab;
+                p.u.batch.size = (size_t)e.length;
+                p.fh = s->cf_fh;
+                p.opcode = CUFILE_READ;
+                p.cookie = &cookies[idx];
+                params[idx++] = p;
+            }
+        }
+        CUfileError_t ce = s->cf_batch_setup(&handle, total);
+        if (ce.err != CU_FILE_SUCCESS) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: cuFileBatchIOSetUp: %s",
+                         s->label.c_str(),
+                         cufileop_status_error(ce.err));
+            handle = nullptr;
             return false;
         }
+        ce = s->cf_batch_submit(handle, total, params.data(), 0);
+        if (ce.err != CU_FILE_SUCCESS) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: cuFileBatchIOSubmit: %s",
+                         s->label.c_str(),
+                         cufileop_status_error(ce.err));
+            s->cf_batch_destroy(handle);
+            handle = nullptr;
+            return false;
+        }
+        return true;
     }
-    return true;
-}
+
+    bool poll(EiSource *s, std::string *err) {
+        if (completed >= total) return true;
+        unsigned cap = std::min<unsigned>(64, total - completed);
+        unsigned nr = cap;
+        CUfileIOEvents_t events[64];
+        CUfileError_t ce =
+            s->cf_batch_get_status(handle, 1, &nr, events, nullptr);
+        if (ce.err != CU_FILE_SUCCESS) {
+            if (err)
+                *err = "expert_io: " + s->label + ": cuFileBatchIOGetStatus: " +
+                       cufileop_status_error(ce.err);
+            return false;
+        }
+        for (unsigned i = 0; i < nr; i++) {
+            Cookie *ck = static_cast<Cookie *>(events[i].cookie);
+            if (!ck || !ck->chunk) continue;
+            Chunk *c = ck->chunk;
+            const bool ok = events[i].status == CUFILE_COMPLETE &&
+                            events[i].ret == (size_t)ck->len;
+            if (!ok && !c->failed) {
+                c->failed = true;
+                c->err_code = EI_ERR_IO;
+                if (events[i].status != CUFILE_COMPLETE)
+                    c->err = "expert_io: " + s->label +
+                             ": cuFile batch status " +
+                             std::to_string((int)events[i].status) +
+                             " offset " + std::to_string(ck->off);
+                else
+                    c->err = "expert_io: " + s->label +
+                             ": cuFile batch short read at offset " +
+                             std::to_string(ck->off) + ": " +
+                             std::to_string(events[i].ret) + "/" +
+                             std::to_string(ck->len);
+                if (err) *err = c->err;
+            }
+            if (c->cf_pending > 0) c->cf_pending--;
+            completed++;
+        }
+        return true;
+    }
+
+    bool wait_chunk(EiSource *s, Chunk *c, std::string &err) {
+        while (c->cf_pending > 0 && !c->failed) {
+            if (!poll(s, &err)) return false;
+        }
+        if (c->failed) {
+            err = c->err;
+            return false;
+        }
+        return true;
+    }
+
+    void finish(EiSource *s) {
+        if (!handle) return;
+        while (completed < total) {
+            std::string err;
+            if (!poll(s, &err)) {
+                if (s->cf_batch_cancel) (void)s->cf_batch_cancel(handle);
+                break;
+            }
+        }
+        s->cf_batch_destroy(handle);
+        handle = nullptr;
+    }
+};
 #else
 static void cufile_close_source(EiSource *) {}
 static bool cufile_open_source(EiSource *, int, char *eb, size_t ebn) {
@@ -601,9 +722,13 @@ static bool cufile_register_buffer(EiSource *, void *, size_t, char *, size_t) {
     return false;
 }
 static void cufile_deregister_buffer(EiSource *, void *) {}
-static bool cufile_read_chunk(EiSource *, Chunk *, std::string &) {
-    return false;
-}
+struct CufileBatchCtx {
+    bool submit(EiSource *, const std::vector<Chunk *> &, char *, size_t) {
+        return false;
+    }
+    bool wait_chunk(EiSource *, Chunk *, std::string &) { return false; }
+    void finish(EiSource *) {}
+};
 #endif
 
 static std::string ename(EiSource *s, uint32_t key_id) {
@@ -1552,6 +1677,18 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         table_emitted = true;
     }
 
+    CufileBatchCtx cf_ctx;
+    if (s->backend == EI_BACKEND_CUFILE) {
+        char ceb[512];
+        if (!cf_ctx.submit(s, batch, ceb, sizeof(ceb))) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", ceb);
+            unwind(false);
+            rollback_admissions();
+            *n_out = 0;
+            return EI_ERR_CUDA;
+        }
+    }
+
     s->stats.chunks += (uint64_t)batch.size();
     s->stats.jobs += (uint64_t)jobs.size();
     s->stats.entries += dbg_entries;
@@ -1689,7 +1826,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         }
         if (c->cufile_direct) {
             std::string cf_err;
-            if (!cufile_read_chunk(s, c, cf_err)) {
+            if (!cf_ctx.wait_chunk(s, c, cf_err)) {
                 c->failed = true;
                 c->err_code = EI_ERR_IO;
                 c->err = cf_err;
@@ -1734,6 +1871,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             async_sink->cv.notify_all();
         }
     }
+    cf_ctx.finish(s);
     /* if we aborted, drain every remaining chunk so no worker/ring entry
      * references freed jobs, then unwind everything */
     if (abort) {
