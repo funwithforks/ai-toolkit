@@ -212,6 +212,7 @@ struct DeferredSlabs {
     std::vector<Slab *> gpu;
     std::vector<Slab *> cpu;
     std::vector<cudaEvent_t> chunk_ev;
+    std::vector<EiCufileChunk *> cufile_states;
 };
 
 struct CensusRecord {
@@ -226,6 +227,7 @@ struct ReadyBatch {
     int stage0 = 0;
     int n_stages = 0;
     cudaEvent_t ev = nullptr;
+    EiCufileChunk *cufile_state = nullptr;
 };
 
 struct AsyncBatch {
@@ -271,6 +273,7 @@ struct Chunk {
     size_t job0 = 0, njobs = 0;        /* index into the batch jobs table */
     std::atomic<int> pending{0};
     cudaStream_t stream = nullptr;
+    cudaStream_t consumer_stream = nullptr;
     uint64_t dma_seq = 0;
     bool is_gpu = false;
     bool reads_done = false;
@@ -282,6 +285,7 @@ struct Chunk {
     int err_code = EI_OK;
     std::string err;
     cudaEvent_t ev = nullptr;
+    EiCufileChunk *cufile_state = nullptr;
 };
 
 /* One submitted read. Shared by both backends: uring completes via its
@@ -495,6 +499,14 @@ static void job_done(EiSource *s, JobCtx *j, bool ok, const std::string &err) {
 }
 
 /* ---- slab pool ---- */
+static void cufile_state_free_checked(EiSource *s, EiCufileChunk *state) {
+    if (!state) return;
+    char eb[512];
+    if (!ei_cufile_chunk_check(state, eb, sizeof(eb)))
+        fprintf(stderr, "expert_io: %s: %s\n", s->label.c_str(), eb);
+    ei_cufile_chunk_free(state);
+}
+
 static void reap_deferred_slabs(EiSource *s) {
     std::lock_guard<std::mutex> lk(s->defer_mu);
     for (auto it = s->deferred.begin(); it != s->deferred.end();) {
@@ -505,6 +517,8 @@ static void reap_deferred_slabs(EiSource *s) {
             for (Slab *sl : g->cpu) s->cpu_free.push_back(sl);
             for (cudaEvent_t ev : g->chunk_ev)
                 if (ev) s->ev_free.push_back(ev);
+            for (EiCufileChunk *cs : g->cufile_states)
+                cufile_state_free_checked(s, cs);
             cudaEventDestroy(g->ev);
             delete g;
             it = s->deferred.erase(it);
@@ -594,6 +608,10 @@ static void slab_free(EiSource *s, Slab *slab) {
 static void deferred_collect_chunk(DeferredSlabs *g, Chunk *c) {
     if (c->slab) (c->is_gpu ? g->gpu : g->cpu).push_back(c->slab);
     if (c->ev) g->chunk_ev.push_back(c->ev);
+    if (c->cufile_state) {
+        g->cufile_states.push_back(c->cufile_state);
+        c->cufile_state = nullptr;
+    }
 }
 
 static void push_deferred(EiSource *s, DeferredSlabs *g) {
@@ -606,6 +624,10 @@ static void recycle_chunk_now(EiSource *s, Chunk *c) {
     if (c->ev) {
         s->ev_free.push_back(c->ev);
         c->ev = nullptr;
+    }
+    if (c->cufile_state) {
+        cufile_state_free_checked(s, c->cufile_state);
+        c->cufile_state = nullptr;
     }
     delete c;
 }
@@ -1120,6 +1142,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         Chunk *c = new Chunk();
         c->slab = sl;
         c->is_gpu = is_gpu;
+        c->consumer_stream = stream;
         c->mode = cp.mode;
         c->stage0 = cp.stage0;
         c->n_stages = cp.n_stages;
@@ -1182,6 +1205,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         for (Chunk *c : batch) {
             if (!leak_buffers) slab_give(s, c->slab, c->is_gpu);
             if (c->ev) cudaEventDestroy(c->ev);
+            if (c->cufile_state) ei_cufile_chunk_free(c->cufile_state);
             delete c;
         }
     };
@@ -1410,32 +1434,6 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         table_emitted = true;
     }
 
-    EiCufileBatch *cf_batch = nullptr;
-    if (s->backend == EI_BACKEND_CUFILE) {
-        std::vector<EiCufileRange> cf_ranges;
-        for (Chunk *c : batch) {
-            if (!c->direct_device) continue;
-            for (size_t k = 0; k < c->entries.size(); k++) {
-                const EiEntry &e = c->entries[k];
-                cf_ranges.push_back(EiCufileRange{
-                    c, c->slab->dev, (uint64_t)c->file_off[k],
-                    (uint64_t)e.offset_in_slab, (uint64_t)e.length});
-            }
-        }
-        if (!cf_ranges.empty()) {
-            char ceb[512];
-            if (!ei_cufile_batch_submit(s->cufile, cf_ranges.data(),
-                                        cf_ranges.size(), &cf_batch, ceb,
-                                        sizeof(ceb))) {
-                if (eb && ebn) snprintf(eb, ebn, "%s", ceb);
-                unwind(false);
-                rollback_admissions();
-                *n_out = 0;
-                return EI_ERR_CUDA;
-            }
-        }
-    }
-
     s->stats.chunks += (uint64_t)batch.size();
     s->stats.jobs += (uint64_t)jobs.size();
     s->stats.entries += dbg_entries;
@@ -1446,6 +1444,7 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
     dbg_t = ei_now_s();
     /* ---- issue all reads ---- */
     bool poisoned = false;  /* kernel may still write our buffers */
+    bool abort = false;
     if (s->backend == EI_BACKEND_URING) {
         for (size_t ji = 0; ji < jobs.size() && !poisoned; ji++) {
             JobCtx &j = jobs[ji];
@@ -1498,6 +1497,48 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         std::lock_guard<std::mutex> lk(s->mu);
         for (auto &j : jobs) s->jobq.push_back(&j);
         s->cv.notify_all();
+    } else if (s->backend == EI_BACKEND_CUFILE) {
+        for (Chunk *c : batch) {
+            if (!c->direct_device) continue;
+            std::vector<EiCufileRange> ranges;
+            ranges.reserve(c->entries.size());
+            for (size_t k = 0; k < c->entries.size(); k++) {
+                const EiEntry &e = c->entries[k];
+                ranges.push_back(EiCufileRange{
+                    c->slab->dev, (uint64_t)c->file_off[k],
+                    (uint64_t)e.offset_in_slab, (uint64_t)e.length});
+            }
+            char ceb[512];
+            EiCufileChunk *state = nullptr;
+            void *cufile_stream = nullptr;
+            if (!ei_cufile_chunk_submit(s->cufile, ranges.data(),
+                                        ranges.size(), &state, &cufile_stream,
+                                        ceb, sizeof(ceb))) {
+                abort = true;
+                rc = EI_ERR_IO;
+                first_err = ceb;
+                break;
+            }
+            c->cufile_state = state;
+            if (!chunk_record_event(s, c, (cudaStream_t)cufile_stream, eb,
+                                    ebn)) {
+                abort = true;
+                rc = EI_ERR_CUDA;
+                first_err = (eb && ebn && eb[0]) ? eb : "expert_io: chunk event";
+                break;
+            }
+            if (cudaStreamWaitEvent(stream, c->ev, 0) != cudaSuccess) {
+                abort = true;
+                rc = EI_ERR_CUDA;
+                if (eb && ebn)
+                    snprintf(eb, ebn,
+                             "expert_io: %s: cuFile stream wait: %s",
+                             s->label.c_str(),
+                             cudaGetErrorString(cudaGetLastError()));
+                first_err = (eb && ebn && eb[0]) ? eb : "expert_io: cuFile stream wait";
+                break;
+            }
+        }
     }
 
     s->stats.issue += ei_now_s() - dbg_t;
@@ -1505,33 +1546,9 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
 
     /* ---- complete chunk by chunk; process transfer and DMA as each chunk
      * completes ---- */
-    bool abort = false;
     for (size_t ci = 0; ci < batch.size() && !abort; ci++) {
         Chunk *c = batch[ci];
-        if (c->direct_device) {
-            double dbg_wait_t = ei_now_s();
-            char cf_err[512];
-            cf_err[0] = '\0';
-            bool ok = cf_batch &&
-                      ei_cufile_batch_wait(cf_batch, c, cf_err,
-                                           sizeof(cf_err));
-            s->stats.read_wait += ei_now_s() - dbg_wait_t;
-            if (!ok) {
-                c->failed = true;
-                c->err_code = EI_ERR_IO;
-                c->err = cf_err[0] ? cf_err
-                                   : "expert_io: cuFile read failed";
-                abort = true;
-                rc = c->err_code;
-                if (first_err.empty()) first_err = c->err;
-                continue;
-            }
-            if (!chunk_record_event(s, c, stream, eb, ebn)) {
-                abort = true;
-                rc = EI_ERR_CUDA;
-                continue;
-            }
-        } else {
+        if (!c->direct_device) {
             double dbg_wait_t = ei_now_s();
             if (s->backend == EI_BACKEND_URING) {
                 while (c->pending.load() > 0 && !c->failed) {
@@ -1629,15 +1646,11 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             }
             {
                 std::lock_guard<std::mutex> lk(async_sink->mu);
-                async_sink->ready_batches.push_back(
-                    ReadyBatch{c->stage0, c->n_stages, c->ev});
+                async_sink->ready_batches.push_back(ReadyBatch{
+                    c->stage0, c->n_stages, c->ev, c->cufile_state});
             }
             async_sink->cv.notify_all();
         }
-    }
-    if (cf_batch) {
-        ei_cufile_batch_finish(cf_batch);
-        cf_batch = nullptr;
     }
     /* if we aborted, drain every remaining chunk so no worker/ring entry
      * references freed jobs, then unwind everything */
@@ -1665,6 +1678,10 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
         if (async_sink && async_sink->cuda_stream &&
             (void *)stream != async_sink->cuda_stream)
             cudaStreamSynchronize((cudaStream_t)async_sink->cuda_stream);
+        if (s->cufile) {
+            char ceb[512];
+            (void)ei_cufile_sync(s->cufile, ceb, sizeof(ceb));
+        }
         unwind(poisoned);
         rollback_admissions();
         *n_out = 0;
@@ -2015,6 +2032,12 @@ void ei_close(EiSource *s) {
         s->cv.notify_all();
         for (auto &t : s->workers) t.join();
     }
+    if (s->copy_stream) (void)cudaStreamSynchronize(s->copy_stream);
+    if (s->cufile) {
+        char ceb[512];
+        if (!ei_cufile_sync(s->cufile, ceb, sizeof(ceb)))
+            fprintf(stderr, "expert_io: %s: %s\n", s->label.c_str(), ceb);
+    }
     for (auto &kv : s->async_batches) {
         AsyncBatch *b = kv.second;
         for (uint64_t h : b->handles) {
@@ -2022,6 +2045,10 @@ void ei_close(EiSource *s) {
             if (it == s->chunks.end()) continue;
             Chunk *c = it->second;
             if (c->is_gpu) cudaDeviceSynchronize();
+            if (c->cufile_state) {
+                cufile_state_free_checked(s, c->cufile_state);
+                c->cufile_state = nullptr;
+            }
             if (c->slab) slab_free(s, c->slab);
             if (c->ev) cudaEventDestroy(c->ev);
             delete c;
@@ -2039,6 +2066,8 @@ void ei_close(EiSource *s) {
         std::lock_guard<std::mutex> lk(s->defer_mu);
         for (DeferredSlabs *g : s->deferred) {
             (void)cudaEventSynchronize(g->ev);
+            for (EiCufileChunk *cs : g->cufile_states)
+                cufile_state_free_checked(s, cs);
             for (Slab *sl : g->gpu) slab_free(s, sl);
             for (Slab *sl : g->cpu) slab_free(s, sl);
             for (cudaEvent_t ev : g->chunk_ev)
@@ -2050,10 +2079,12 @@ void ei_close(EiSource *s) {
     }
     for (auto &kv : s->chunks) {
         Chunk *c = kv.second;
-        if (c->slab) {
-            if (c->is_gpu) cudaDeviceSynchronize();  /* no in-flight DMA at free */
-            slab_free(s, c->slab);
+        if (c->is_gpu) cudaDeviceSynchronize();  /* no in-flight I/O at free */
+        if (c->cufile_state) {
+            cufile_state_free_checked(s, c->cufile_state);
+            c->cufile_state = nullptr;
         }
+        if (c->slab) slab_free(s, c->slab);
         if (c->ev) cudaEventDestroy(c->ev);
         delete c;
     }
@@ -2585,6 +2616,21 @@ int ei_async_next_ready(EiSource *s, uint64_t batch_id, void *cuda_stream,
         rb = b->ready_batches.front();
         b->ready_batches.pop_front();
     }
+    if (rb.cufile_state) {
+        cudaError_t ce = cudaEventSynchronize(rb.ev);
+        if (ce != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn,
+                         "expert_io: %s: ready event sync: %s",
+                         s->label.c_str(), cudaGetErrorString(ce));
+            return EI_ERR_CUDA;
+        }
+        char ceb[512];
+        if (!ei_cufile_chunk_check(rb.cufile_state, ceb, sizeof(ceb))) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", ceb);
+            return EI_ERR_IO;
+        }
+    }
     if (cudaStreamWaitEvent((cudaStream_t)cuda_stream, rb.ev, 0) !=
         cudaSuccess) {
         if (eb && ebn)
@@ -2645,6 +2691,38 @@ int ei_async_wait_stream(EiSource *s, uint64_t batch_id, void *cuda_stream,
         if (b->failed) {
             if (eb && ebn) snprintf(eb, ebn, "%s", b->err.c_str());
             return b->err_code;
+        }
+    }
+    bool has_cufile = false;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (uint64_t h : b->handles) {
+            auto it = s->chunks.find(h);
+            if (it != s->chunks.end() && it->second->cufile_state) {
+                has_cufile = true;
+                break;
+            }
+        }
+    }
+    if (has_cufile) {
+        cudaError_t ce = cudaEventSynchronize(b->ready);
+        if (ce != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: async ready sync: %s",
+                         s->label.c_str(), cudaGetErrorString(ce));
+            return EI_ERR_CUDA;
+        }
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (uint64_t h : b->handles) {
+            auto it = s->chunks.find(h);
+            if (it == s->chunks.end()) continue;
+            EiCufileChunk *cs = it->second->cufile_state;
+            if (!cs) continue;
+            char ceb[512];
+            if (!ei_cufile_chunk_check(cs, ceb, sizeof(ceb))) {
+                if (eb && ebn) snprintf(eb, ebn, "%s", ceb);
+                return EI_ERR_IO;
+            }
         }
     }
     if (cudaStreamWaitEvent((cudaStream_t)cuda_stream, b->ready, 0) !=
@@ -2821,6 +2899,13 @@ int ei_wait(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
         std::lock_guard<std::mutex> lk(s->mu);
         c->ev_done = true;
     }
+    if (c->cufile_state) {
+        char ceb[512];
+        if (!ei_cufile_chunk_check(c->cufile_state, ceb, sizeof(ceb))) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", ceb);
+            return EI_ERR_IO;
+        }
+    }
     return EI_OK;
 }
 
@@ -2878,6 +2963,14 @@ int ei_finish(EiSource *s, const uint64_t *handles, int n_handles, char *eb,
         for (Chunk *c : cs)
             if (c->is_gpu && c->ev && !c->ev_done) c->ev_done = true;
     }
+    for (Chunk *c : cs) {
+        if (!c->cufile_state) continue;
+        char ceb[512];
+        if (!ei_cufile_chunk_check(c->cufile_state, ceb, sizeof(ceb))) {
+            if (eb && ebn) snprintf(eb, ebn, "%s", ceb);
+            return EI_ERR_IO;
+        }
+    }
     return EI_OK;
 }
 
@@ -2899,12 +2992,17 @@ int ei_release(EiSource *s, uint64_t handle, char *eb, size_t ebn) {
         DeferredSlabs *g = new DeferredSlabs();
         cudaError_t ce =
             cudaEventCreateWithFlags(&g->ev, cudaEventDisableTiming);
-        if (ce == cudaSuccess) ce = cudaEventRecord(g->ev, c->stream);
+        if (ce == cudaSuccess)
+            ce = cudaEventRecord(g->ev, c->consumer_stream);
         if (ce != cudaSuccess) {
             const char *msg = cudaGetErrorString(ce);
             if (g->ev) cudaEventDestroy(g->ev);
             delete g;
             cudaDeviceSynchronize();
+            if (c->cufile_state) {
+                cufile_state_free_checked(s, c->cufile_state);
+                c->cufile_state = nullptr;
+            }
             if (c->slab) slab_give(s, c->slab, c->is_gpu);
             if (c->ev) {
                 s->ev_free.push_back(c->ev);
@@ -3005,6 +3103,15 @@ int ei_trim_slabs(EiSource *s, char *eb, size_t ebn) {
             for (Slab *sl : g->cpu) s->cpu_free.push_back(sl);
             for (cudaEvent_t ev : g->chunk_ev)
                 if (ev) s->ev_free.push_back(ev);
+            for (EiCufileChunk *cs : g->cufile_states) {
+                char ceb[512];
+                if (!ei_cufile_chunk_check(cs, ceb, sizeof(ceb)) &&
+                    rc == EI_OK) {
+                    rc = EI_ERR_IO;
+                    first_err = ceb;
+                }
+                ei_cufile_chunk_free(cs);
+            }
             cudaEventDestroy(g->ev);
             delete g;
         }
