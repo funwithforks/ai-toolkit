@@ -636,6 +636,9 @@ class TrainConfig:
         self.diff_output_preservation_multiplier = kwargs.get('diff_output_preservation_multiplier', 1.0)
         # If the trigger word is in the prompt, we will use this class name to replace it eg. "sks woman" -> "woman"
         self.diff_output_preservation_class = kwargs.get('diff_output_preservation_class', '')
+        self.dop_max_ratio = kwargs.get('dop_max_ratio', 0.25)
+        self.dop_bleed_ref = kwargs.get('dop_bleed_ref', 0.05)
+        self.dop_bleed_skip = kwargs.get('dop_bleed_skip', 1e-3)
         
         # blank prompt preservation will preserve the model's knowledge of a blank prompt
         self.blank_prompt_preservation = kwargs.get('blank_prompt_preservation', False)

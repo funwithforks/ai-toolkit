@@ -88,6 +88,9 @@ class SDTrainer(BaseSDTrainProcess):
         # fallback class-only embeds for when the text encoder is unloaded and
         # per item DOP embeds were not cached to disk
         self.cached_dop_class_embeds: Optional[PromptEmbeds] = None
+        self._dop_pending: list = []
+        self._rose_accum_has_reg = False
+        self._rose_accum_has_main = False
         
         self.dfe: Optional[DiffusionFeatureExtractor] = None
         self.unconditional_embeds = None
@@ -1751,7 +1754,120 @@ class SDTrainer(BaseSDTrainProcess):
         self.accelerator.backward(loss)
         return pure_loss
 
+    def _rose_optimizer(self):
+        opt = self.optimizer
+        seen = set()
+        while opt is not None and id(opt) not in seen:
+            seen.add(id(opt))
+            inner = getattr(opt, "optimizer", None)
+            if inner is not None and inner is not opt:
+                opt = inner
+                continue
+            if hasattr(opt, "set_step_scale") and hasattr(opt, "correct_dop"):
+                return opt
+            return None
+        return None
 
+    @staticmethod
+    def _dop_bleed(residual: torch.Tensor, prior: torch.Tensor) -> float:
+        prior_rms = prior.float().square().mean().sqrt().clamp_min(1e-12)
+        return float(residual.float().square().mean().sqrt() / prior_rms)
+
+    def _run_post_step_dop_correction(self):
+        pending = self._dop_pending
+        if not pending:
+            return
+        self._dop_pending = []
+        rose_opt = self._rose_optimizer()
+        if rose_opt is None:
+            raise RuntimeError("pending DOP correction requires a Rose optimizer")
+        dtype = get_torch_dtype(self.train_config.dtype)
+        video_bleeds = []
+        audio_bleeds = []
+        video_losses = []
+        audio_losses = []
+        last_multiplier = 1.0
+
+        had_network = self.network is not None
+        was_network_active = self.network.is_active if had_network else None
+        was_multiplier = self.network.multiplier if had_network else None
+        is_custom = self.adapter is not None and isinstance(self.adapter, CustomAdapter)
+        was_adapter_uncond = getattr(self.adapter, "is_unconditional_run", None) if is_custom else None
+        try:
+            with torch.enable_grad():
+                for data in pending:
+                    batch = data["batch"]
+                    prior_pred = data["prior_pred"]
+                    preservation_embeds = data["preservation_embeds"]
+                    noisy_latents = data["noisy_latents"]
+                    timesteps = data["timesteps"]
+                    pred_kwargs = data["pred_kwargs"]
+                    unconditional_embeds = data["unconditional_embeds"]
+                    multiplier = data["multiplier"]
+                    last_multiplier = multiplier
+
+                    if had_network:
+                        self.network.is_active = True
+                        self.network.multiplier = data["network_weight_list"]
+                    if is_custom:
+                        self.adapter.is_unconditional_run = False
+
+                    preservation_pred = self.predict_noise(
+                        noisy_latents=noisy_latents.to(self.device_torch, dtype=dtype),
+                        timesteps=timesteps,
+                        conditional_embeds=preservation_embeds.to(self.device_torch, dtype=dtype),
+                        unconditional_embeds=unconditional_embeds,
+                        batch=batch,
+                        **pred_kwargs,
+                    )
+
+                    pres_video = preservation_pred.tensor if isinstance(preservation_pred, DTO) else preservation_pred
+                    prior_video = prior_pred.tensor if isinstance(prior_pred, DTO) else prior_pred
+                    residual = pres_video.float() - prior_video.float()
+                    dop_loss = torch.nn.functional.mse_loss(pres_video.float(), prior_video.float())
+                    video_losses.append((dop_loss * multiplier).detach())
+                    video_bleeds.append(self._dop_bleed(residual, prior_video.float()))
+
+                    audio_pres = preservation_pred.get('audio') if isinstance(preservation_pred, DTO) else None
+                    audio_prior = prior_pred.get('audio') if isinstance(prior_pred, DTO) else None
+                    if audio_pres is not None and audio_prior is not None:
+                        audio_mse = torch.nn.functional.mse_loss(audio_pres.float(), audio_prior.float())
+                        audio_losses.append((audio_mse * multiplier * self.train_config.audio_loss_multiplier).detach())
+                        audio_bleeds.append(self._dop_bleed(audio_pres.float() - audio_prior.float(), audio_prior.float()))
+                        dop_loss = dop_loss + audio_mse * self.train_config.audio_loss_multiplier
+
+                    if not torch.isfinite(dop_loss):
+                        self.additional_logs['dop/nonfinite'] = 1
+                        continue
+                    if multiplier != 0:
+                        self.accelerator.backward(dop_loss)
+
+                bleed_video = max(video_bleeds) if video_bleeds else 0.0
+                bleed_audio = max(audio_bleeds) if audio_bleeds else None
+                gate_bleed = bleed_video if bleed_audio is None else max(bleed_video, bleed_audio)
+                if video_losses:
+                    self.additional_logs['loss/preservation'] = float(torch.stack(video_losses).mean().item())
+                if audio_losses:
+                    self.additional_logs['loss/preservation_audio'] = float(torch.stack(audio_losses).mean().item())
+                self.additional_logs['dop/bleed'] = bleed_video
+                if bleed_audio is not None:
+                    self.additional_logs['dop/bleed_audio'] = bleed_audio
+                self.additional_logs['dop/bleed_gate'] = gate_bleed
+                corrected = rose_opt.correct_dop(
+                    bleed=gate_bleed,
+                    max_ratio=self.train_config.dop_max_ratio,
+                    bleed_ref=self.train_config.dop_bleed_ref,
+                    bleed_skip=self.train_config.dop_bleed_skip,
+                    budget_scale=last_multiplier,
+                )
+                self.additional_logs['dop/corrected_params'] = corrected if corrected is not None else 0
+        finally:
+            self.optimizer.zero_grad(set_to_none=True)
+            if had_network:
+                self.network.is_active = was_network_active
+                self.network.multiplier = was_multiplier
+            if is_custom and was_adapter_uncond is not None:
+                self.adapter.is_unconditional_run = was_adapter_uncond
 
     def get_prior_prediction(
             self,
@@ -2032,6 +2148,13 @@ class SDTrainer(BaseSDTrainProcess):
             self.timer.stop('preprocess_batch')
 
             is_reg = False
+            rose_r1 = self._rose_optimizer() is not None
+            reg_flags = [bool(file_item.is_reg) for file_item in batch.file_items]
+            if rose_r1 and any(reg_flags) and not all(reg_flags):
+                raise ValueError(
+                    "Rose regularization steps require regularization and main "
+                    "samples to be in separate batches"
+                )
             # per-sample count, ragged-safe: this tensor is only ever consumed
             # as a whole (loss_multiplier.mean()), so a ragged batch needs the
             # same construction -- only the count cannot come from .shape[0]
@@ -2039,7 +2162,8 @@ class SDTrainer(BaseSDTrainProcess):
             loss_multiplier = torch.ones((b_count, 1, 1, 1), device=self.device_torch, dtype=dtype)
             for idx, file_item in enumerate(batch.file_items):
                 if file_item.is_reg:
-                    loss_multiplier[idx] = loss_multiplier[idx] * self.train_config.reg_weight
+                    if not rose_r1:
+                        loss_multiplier[idx] = loss_multiplier[idx] * self.train_config.reg_weight
                     is_reg = True
 
             adapter_images = None
@@ -2807,33 +2931,47 @@ class SDTrainer(BaseSDTrainProcess):
                                 preservation_embeds = concat_prompt_embeds(
                                     [blank_embeds] * noisy_latents.shape[0]
                                 )
-                        preservation_pred = self.predict_noise(
-                            noisy_latents=noisy_latents.to(self.device_torch, dtype=dtype),
-                            timesteps=timesteps,
-                            conditional_embeds=preservation_embeds.to(self.device_torch, dtype=dtype),
-                            unconditional_embeds=unconditional_embeds,
-                            batch=batch,
-                            **pred_kwargs
-                        )
                         multiplier = self.train_config.diff_output_preservation_multiplier if self.train_config.diff_output_preservation else self.train_config.blank_prompt_preservation_multiplier
-                        preservation_loss = torch.nn.functional.mse_loss(preservation_pred, prior_pred) * multiplier
-                        self.additional_logs['loss/normal'] = loss.item()
-                        self.additional_logs['loss/preservation'] = preservation_loss.item()
+                        if self._rose_optimizer() is not None and not getattr(self.train_config, 'forward_only', False):
+                            self.additional_logs['loss/normal'] = loss.item()
+                            self._dop_pending.append({
+                                'noisy_latents': noisy_latents,
+                                'timesteps': timesteps,
+                                'prior_pred': prior_pred,
+                                'preservation_embeds': preservation_embeds,
+                                'batch': batch,
+                                'pred_kwargs': dict(pred_kwargs),
+                                'unconditional_embeds': unconditional_embeds,
+                                'network_weight_list': network_weight_list,
+                                'multiplier': multiplier,
+                            })
+                        else:
+                            preservation_pred = self.predict_noise(
+                                noisy_latents=noisy_latents.to(self.device_torch, dtype=dtype),
+                                timesteps=timesteps,
+                                conditional_embeds=preservation_embeds.to(self.device_torch, dtype=dtype),
+                                unconditional_embeds=unconditional_embeds,
+                                batch=batch,
+                                **pred_kwargs
+                            )
+                            preservation_loss = torch.nn.functional.mse_loss(preservation_pred, prior_pred) * multiplier
+                            self.additional_logs['loss/normal'] = loss.item()
+                            self.additional_logs['loss/preservation'] = preservation_loss.item()
 
-                        # preserve the audio stream of joint audio models too.
-                        # Both passes ran on the same noisy audio, so this holds
-                        # the audio branch to its base model output.
-                        audio_pres = preservation_pred.get('audio') if isinstance(preservation_pred, DTO) else None
-                        audio_prior = prior_pred.get('audio') if isinstance(prior_pred, DTO) else None
-                        if audio_pres is not None and audio_prior is not None:
-                            audio_preservation_loss = torch.nn.functional.mse_loss(
-                                audio_pres.float(),
-                                audio_prior.float(),
-                            ) * multiplier * self.train_config.audio_loss_multiplier
-                            self.additional_logs['loss/preservation_audio'] = audio_preservation_loss.item()
-                            preservation_loss = preservation_loss + audio_preservation_loss
+                            # preserve the audio stream of joint audio models too.
+                            # Both passes ran on the same noisy audio, so this holds
+                            # the audio branch to its base model output.
+                            audio_pres = preservation_pred.get('audio') if isinstance(preservation_pred, DTO) else None
+                            audio_prior = prior_pred.get('audio') if isinstance(prior_pred, DTO) else None
+                            if audio_pres is not None and audio_prior is not None:
+                                audio_preservation_loss = torch.nn.functional.mse_loss(
+                                    audio_pres.float(),
+                                    audio_prior.float(),
+                                ) * multiplier * self.train_config.audio_loss_multiplier
+                                self.additional_logs['loss/preservation_audio'] = audio_preservation_loss.item()
+                                preservation_loss = preservation_loss + audio_preservation_loss
 
-                        loss = loss + preservation_loss
+                            loss = loss + preservation_loss
 
                 # forward-only measurement mode (train.forward_only): the
                 # prediction above is the step's work; loss and backward are
@@ -2934,6 +3072,25 @@ class SDTrainer(BaseSDTrainProcess):
         if self.train_config.gradient_accumulation_steps > 1:
             n_accum *= self.train_config.gradient_accumulation_steps
         accum_scale = 1.0 / n_accum
+        rose_opt = self._rose_optimizer() if not forward_only else None
+        if rose_opt is not None:
+            call_has_reg = False
+            call_has_main = False
+            for b in batch_list:
+                if b is None:
+                    continue
+                for file_item in getattr(b, 'file_items', None) or []:
+                    if file_item.is_reg:
+                        call_has_reg = True
+                    else:
+                        call_has_main = True
+            if (self._rose_accum_has_reg or call_has_reg) and (self._rose_accum_has_main or call_has_main):
+                raise ValueError(
+                    "Rose regularization steps require regularization and main "
+                    "batches to be in separate optimizer steps"
+                )
+            self._rose_accum_has_reg = self._rose_accum_has_reg or call_has_reg
+            self._rose_accum_has_main = self._rose_accum_has_main or call_has_main
         _st = bool(_os.environ.get('AITK_STEP_TIME'))
         _t0 = _time.perf_counter() if _st else 0
         for batch in batch_list:
@@ -2979,12 +3136,35 @@ class SDTrainer(BaseSDTrainProcess):
                 else:
                     self.accelerator.clip_grad_norm_(self.params, self.train_config.max_grad_norm)
             # only step if we are not accumulating
-            with self.timer('optimizer_step'):
-                self.optimizer.step()
+            if rose_opt is not None:
+                if self._rose_accum_has_reg and self._rose_accum_has_main:
+                    raise ValueError(
+                        "Rose regularization steps require regularization and main "
+                        "batches to be in separate optimizer steps"
+                    )
+                step_scale = float(self.train_config.reg_weight) if self._rose_accum_has_reg else 1.0
+                rose_opt.set_step_scale(step_scale)
+                if self._dop_pending:
+                    rose_opt.capture_update_stats(True)
+            try:
+                with self.timer('optimizer_step'):
+                    self.optimizer.step()
 
-                self.optimizer.zero_grad(set_to_none=True)
-                if self.adapter and isinstance(self.adapter, CustomAdapter):
-                    self.adapter.post_weight_update()
+                    self.optimizer.zero_grad(set_to_none=True)
+                    step_skipped = bool(getattr(self.optimizer, "step_was_skipped", False))
+                    if self._dop_pending:
+                        if step_skipped:
+                            self._dop_pending = []
+                        else:
+                            self._run_post_step_dop_correction()
+                    if self.adapter and isinstance(self.adapter, CustomAdapter):
+                        self.adapter.post_weight_update()
+            finally:
+                if rose_opt is not None:
+                    rose_opt.capture_update_stats(False)
+                    rose_opt.set_step_scale(1.0)
+                    self._rose_accum_has_reg = False
+                    self._rose_accum_has_main = False
             if self.ema is not None:
                 with self.timer('ema_update'):
                     self.ema.update()

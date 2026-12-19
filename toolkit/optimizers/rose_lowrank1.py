@@ -18,6 +18,8 @@
 
 import torch
 
+from toolkit.optimizers.rose_post_step import RosePostStepMixin
+
 
 # E[|max-min|] / sigma for n i.i.d. standard normals, n = 0..32.
 _RANGE_FACTOR = (
@@ -28,7 +30,7 @@ _RANGE_FACTOR = (
 )
 
 
-class RoseLowRank(torch.optim.Optimizer):
+class RoseLowRank(RosePostStepMixin, torch.optim.Optimizer):
     """Rose for rank below 32.
 
     Purpose of this code change: stock Rose computes one
@@ -149,9 +151,8 @@ class RoseLowRank(torch.optim.Optimizer):
         r.masked_fill_(r == 0.0, 1.0)
         return r
 
-    def _step_batched(self, group, wd_factor):
+    def _step_batched(self, group, wd_factor, lr_eff):
         compute_dtype = group["compute_dtype"]
-        lr = group["lr"]
         by_key = {}
         for p in group["params"]:
             if p.grad is None or p.grad.is_sparse:
@@ -176,13 +177,14 @@ class RoseLowRank(torch.optim.Optimizer):
                 per *= s
             chunk = max(1, self._BATCH_MAX_ELEMS // per)
             for i in range(0, len(ps), chunk):
-                self._step_family(ps[i:i + chunk], group, wd_factor, compute_dtype, lr)
+                self._step_family(ps[i:i + chunk], group, wd_factor, compute_dtype, lr_eff)
         return remaining
 
     @torch.no_grad()
     def _step_family(self, ps, group, wd_factor, compute_dtype, lr):
         n = len(ps)
         shape = tuple(ps[0].shape)
+        capture = getattr(self, "_rose_update_stats", None) is not None
         fp32 = (group["bf16_sr"] and ps[0].dtype == torch.bfloat16
                 and compute_dtype is None)
         work_dtype = torch.float32 if fp32 else (
@@ -198,16 +200,33 @@ class RoseLowRank(torch.optim.Optimizer):
 
         if len(shape) == 0:
             P.add_(G.sign(), alpha=-lr)
+            if capture:
+                mag = torch.tensor(abs(lr), device=ps[0].device, dtype=torch.float32)
+                for p in ps:
+                    self._rose_record_update_stats(p, mag, mag)
         elif len(shape) == 1:
             g_min, g_max = G.aminmax(dim=1)
             denom = g_max.abs_().sub_(g_min).unsqueeze(1)
             denom.masked_fill_(denom == 0.0, 1.0)
             P.addcdiv_(G, denom, value=-lr)
+            if capture:
+                G.div_(denom).abs_()
+                max_vals = G.amax(dim=1).mul_(abs(lr))
+                rms_vals = G.square_().mean(dim=1).sqrt_().mul_(abs(lr))
+                for i, p in enumerate(ps):
+                    self._rose_record_update_stats(p, rms_vals[i], max_vals[i])
         else:
             if group["centralize"] and int(torch.tensor(shape[1:]).prod()) >= 32:
                 G.sub_(G.mean(dim=tuple(range(2, G.ndim)), keepdim=True))
             denom = self._range_denom(G, group["stabilize"], batch_dims=1)
             P.addcdiv_(G, denom, value=-lr)
+            if capture:
+                G.div_(denom).abs_()
+                dims = tuple(range(1, G.ndim))
+                max_vals = G.amax(dim=dims).mul_(abs(lr))
+                rms_vals = G.square_().mean(dim=dims).sqrt_().mul_(abs(lr))
+                for i, p in enumerate(ps):
+                    self._rose_record_update_stats(p, rms_vals[i], max_vals[i])
 
         if group["bf16_sr"] and ps[0].dtype == torch.bfloat16:
             P32 = P.to(dtype=torch.float32)
@@ -226,15 +245,19 @@ class RoseLowRank(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        step_scale = self._rose_begin_step()
+        capture = getattr(self, "_rose_update_stats", None) is not None
+
         for group in self.param_groups:
             lr = group["lr"]
+            lr_eff = lr * step_scale
             bf16_sr = group["bf16_sr"]
             compute_dtype = group["compute_dtype"]
             wd_factor = self._wd_factor(group, lr)
 
             params = group["params"]
             if group.get("batched", False):
-                params = self._step_batched(group, wd_factor)
+                params = self._step_batched(group, wd_factor, lr_eff)
 
             for p in params:
                 if p.grad is None:
@@ -251,12 +274,20 @@ class RoseLowRank(torch.optim.Optimizer):
                     param.mul_(wd_factor)
 
                 if grad.ndim == 0:
-                    param.add_(grad.sign(), alpha=-lr)
+                    param.add_(grad.sign(), alpha=-lr_eff)
+                    if capture:
+                        mag = torch.tensor(abs(lr_eff), device=param.device, dtype=torch.float32)
+                        self._rose_record_update_stats(p, mag, mag)
                 elif grad.ndim == 1:
                     g_min, g_max = grad.aminmax()
                     denom = g_max.abs_().sub_(g_min)
                     denom.masked_fill_(denom == 0.0, 1.0)
-                    param.addcdiv_(grad, denom, value=-lr)
+                    param.addcdiv_(grad, denom, value=-lr_eff)
+                    if capture:
+                        norm = grad.div(denom).abs_()
+                        max_val = norm.amax().mul_(abs(lr_eff))
+                        rms_val = norm.square_().mean().sqrt_().mul_(abs(lr_eff))
+                        self._rose_record_update_stats(p, rms_val, max_val)
                 else:
                     n = 1
                     for s in grad.shape[1:]:
@@ -264,7 +295,12 @@ class RoseLowRank(torch.optim.Optimizer):
                     if group["centralize"] and n >= 32:
                         grad = grad - grad.mean(dim=tuple(range(1, grad.ndim)), keepdim=True)
                     denom = self._range_denom(grad, group["stabilize"])
-                    param.addcdiv_(grad, denom, value=-lr)
+                    param.addcdiv_(grad, denom, value=-lr_eff)
+                    if capture:
+                        norm = grad.div(denom).abs_()
+                        max_val = norm.amax().mul_(abs(lr_eff))
+                        rms_val = norm.square_().mean().sqrt_().mul_(abs(lr_eff))
+                        self._rose_record_update_stats(p, rms_val, max_val)
 
                 if use_bf16_sr:
                     param = param.to(dtype=torch.float32)
