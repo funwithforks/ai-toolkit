@@ -289,9 +289,11 @@ class WeightSource:
     # -- batched expert faults (toolkit/util/expert_io engine) ---------
     #
     # The engine is the sanctioned batched read path: one call faults N
-    # rows x M keys, reads go through io_uring (or a preadv pool), and the
-    # GPU copy is one cudaMemcpyAsync per staging chunk. get_rows stays
-    # for single-tensor consumers. Both answer identical bytes.
+    # rows x M keys (or derives active rows from a router CSR pair) through
+    # io_uring, preadv pool, or direct cuFile; GPU delivery uses staging
+    # slabs or direct-device slabs with engine-owned tables/leases. See
+    # docs/guide/expert-io--engine-interface.md. get_rows stays for
+    # single-tensor consumers. Both answer identical bytes.
 
     def _engine(self):
         eng = getattr(self, "_ei_engine", None)

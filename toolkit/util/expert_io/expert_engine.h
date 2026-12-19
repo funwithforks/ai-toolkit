@@ -119,10 +119,11 @@ typedef struct {
     double tab_wait;
 } EiStats;
 
-/* slab_bytes / ring_depth: transfer-staging sizing (chunk bytes per slab,
- * pool depth per class). 0 selects implementation defaults. Slabs are
- * staging, never a cache: bytes are valid only between the fault call
- * that returned the handle and its ei_release. */
+/* slab_bytes / ring_depth: transfer-staging sizing. 0 selects
+ * implementation defaults (32 MiB slab; configured ring_depth default).
+ * Slabs are staging, not a cache: bytes are valid only between the fault
+ * call that returned the handle and its ei_release. Released slabs stay
+ * in engine high-water free lists until ei_trim_slabs or ei_close. */
 EiSource *ei_open(int fd, const char *file_label,
                   const EiKeySpec *keys, int n_keys,
                   int backend, uint64_t slab_bytes, int ring_depth,
@@ -188,10 +189,11 @@ int ei_fault_from_csr(EiSource *src, const void *gather_ids_dev,
 /* Router hand-off form of the CSR fault: same batch expansion, plus the
  * addressing the grouped expert kernels consume, written by the engine to
  * device buffers in the same pass (no host-side re-derivation anywhere):
- *   table_dev  -- device int64 [n_active*n_keys, 2]: (addr, len) pairs,
- *     row-major over ascending active rows, fields in key_ids order.
+ *   table_dev  -- caller-owned device int64 [(n_experts*n_keys), 2]
+ *     capacity: (addr, len) pairs, row-major over ascending active rows,
+ *     fields in key_ids order; first n_active rows are meaningful.
  *     Resident rows carry their slot device address; staged rows carry
- *     slab_base + offset_in_slab. Caller sizes n_experts*n_keys*2.
+ *     slab_base + offset_in_slab.
  *   rowmap_dev -- device int32 [n_experts]: dense staged slot per row,
  *     -1 for rows with zero token count (kernels skip those).
  *   n_active_out -- host int: rows with nonzero count.
@@ -287,21 +289,22 @@ int ei_wait(EiSource *src, uint64_t handle, char *errbuf, size_t errbuf_len);
 int ei_finish(EiSource *src, const uint64_t *handles, int n_handles,
               char *errbuf, size_t errbuf_len);
 
-/* Return a slab to its pool. For GPU slabs this blocks until the chunk's
- * DMA event completes, so a front-end may release from a context where
- * ei_wait was not called explicitly (e.g. a tensor-deleter path);
+/* Return a slab to its pool. For host-staged GPU slabs this waits for the
+ * chunk DMA event; for direct-device (cuFile) chunks the slab is deferred
+ * on the consumer stream so reuse waits for work already enqueued there.
  * ei_wait remains the error-reporting call. */
 int ei_release(EiSource *src, uint64_t handle, char *errbuf, size_t errbuf_len);
 
-/* Slab descriptor: host_ptr is the staging base (always), dev_ptr the
- * device mirror (GPU slabs, NULL for cpu), entries/n_entries the placed
- * (key,row) runs. Valid from the fault call until ei_release. */
+/* Slab descriptor: host_ptr is the staging base for host-staged slabs
+ * (NULL for direct-device cuFile slabs), dev_ptr the device slab/mirror,
+ * entries/n_entries the placed (key,row) runs. Valid from the fault call
+ * until ei_release. */
 int ei_handle_info(EiSource *src, uint64_t handle, void **host_ptr,
                    void **dev_ptr, int *is_gpu,
                    const EiEntry **entries, int *n_entries,
                    char *errbuf, size_t errbuf_len);
 
-/* "uring" or "preadv-pool" -- the backend actually selected. */
+/* "uring", "preadv-pool", or "cufile" -- the backend actually selected. */
 const char *ei_backend_name(EiSource *src);
 
 /* Copy the cumulative loader stats, or clear them. */

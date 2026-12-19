@@ -1,17 +1,20 @@
 """expert_io -- native build of the expert fault engine, compiled on first use.
 
 The engine (expert_io.cpp, C ABI in expert_engine.h) performs batched
-expert-row faults: caller-registered byte ranges read via io_uring or a
-preadv worker pool, staged in transfer slabs, and delivered to the GPU
-with one cudaMemcpyAsync per chunk. WeightSource.fault / .fault_from_csr
-are the sanctioned entry points; callers hand it key names and row
-indices and receive tensors. It also owns the expert residency tiers:
+expert-row faults: caller-registered byte ranges read through io_uring,
+a preadv worker pool, or direct cuFile/GDS reads, staged into transfer
+slabs and delivered as synchronous handles or async leases with device
+placement tables/ready ranges. WeightSource.fault, the CSR layer-table
+lease calls, and Engine are the sanctioned entry points; callers hand
+it key/layer geometry and row/CSR selection and receive tensors or
+table/rowmap lease results. It also owns the expert residency tiers:
 the residency record, engine-owned tier arenas, pool attach (field keys,
 slot offsets, budgets), cursor-based slot assignment and sticky-on-use
 admission inside the fault path -- callers keep no mirror. Slabs remain
-staging (valid only while delivered tensors are alive); no eviction
-anywhere.
+staging (valid only while delivered tensors or leases are alive); no
+eviction anywhere.
 
+Interface reference: docs/guide/expert-io--engine-interface.md.
 Build channel: torch.utils.cpp_extension.load on first use into
 <repo>/build/expert_io (gitignored), never TORCH_EXTENSIONS_DIR.
 The extension name embeds ABI_VERSION so an ABI change forces a fresh
