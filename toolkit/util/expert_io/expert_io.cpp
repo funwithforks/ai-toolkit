@@ -227,7 +227,6 @@ struct ReadyBatch {
     int stage0 = 0;
     int n_stages = 0;
     cudaEvent_t ev = nullptr;
-    EiCufileChunk *cufile_state = nullptr;
 };
 
 struct AsyncBatch {
@@ -1646,8 +1645,8 @@ static int fault_expanded(EiSource *s, const uint32_t *key_ids, int n_keys,
             }
             {
                 std::lock_guard<std::mutex> lk(async_sink->mu);
-                async_sink->ready_batches.push_back(ReadyBatch{
-                    c->stage0, c->n_stages, c->ev, c->cufile_state});
+                async_sink->ready_batches.push_back(
+                    ReadyBatch{c->stage0, c->n_stages, c->ev});
             }
             async_sink->cv.notify_all();
         }
@@ -2616,21 +2615,6 @@ int ei_async_next_ready(EiSource *s, uint64_t batch_id, void *cuda_stream,
         rb = b->ready_batches.front();
         b->ready_batches.pop_front();
     }
-    if (rb.cufile_state) {
-        cudaError_t ce = cudaEventSynchronize(rb.ev);
-        if (ce != cudaSuccess) {
-            if (eb && ebn)
-                snprintf(eb, ebn,
-                         "expert_io: %s: ready event sync: %s",
-                         s->label.c_str(), cudaGetErrorString(ce));
-            return EI_ERR_CUDA;
-        }
-        char ceb[512];
-        if (!ei_cufile_chunk_check(rb.cufile_state, ceb, sizeof(ceb))) {
-            if (eb && ebn) snprintf(eb, ebn, "%s", ceb);
-            return EI_ERR_IO;
-        }
-    }
     if (cudaStreamWaitEvent((cudaStream_t)cuda_stream, rb.ev, 0) !=
         cudaSuccess) {
         if (eb && ebn)
@@ -2664,6 +2648,37 @@ int ei_async_active_count(EiSource *s, uint64_t batch_id, int *n_active,
         if (b->failed) {
             if (eb && ebn) snprintf(eb, ebn, "%s", b->err.c_str());
             return b->err_code;
+        }
+    }
+    std::vector<Chunk *> chunks;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (uint64_t h : b->handles) {
+            auto it = s->chunks.find(h);
+            if (it != s->chunks.end() && it->second->cufile_state)
+                chunks.push_back(it->second);
+        }
+    }
+    if (!chunks.empty()) {
+        if (!b->ready) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: async batch has no ready event",
+                         s->label.c_str());
+            return EI_ERR_CUDA;
+        }
+        cudaError_t ce = cudaEventSynchronize(b->ready);
+        if (ce != cudaSuccess) {
+            if (eb && ebn)
+                snprintf(eb, ebn, "expert_io: %s: async ready sync: %s",
+                         s->label.c_str(), cudaGetErrorString(ce));
+            return EI_ERR_CUDA;
+        }
+        for (Chunk *c : chunks) {
+            char ceb[512];
+            if (!ei_cufile_chunk_check(c->cufile_state, ceb, sizeof(ceb))) {
+                if (eb && ebn) snprintf(eb, ebn, "%s", ceb);
+                return EI_ERR_IO;
+            }
         }
     }
     *n_active = b->n_active;

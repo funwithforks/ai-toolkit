@@ -256,7 +256,9 @@ int ei_fault_from_csr_layer_stream_async(
     uint64_t *out_batch, char *errbuf, size_t errbuf_len);
 /* Streaming batches deliver complete-row stage ranges in order. Returns 1
  * with the next range after enqueueing a compute-stream wait on its event,
- * 0 when exhausted, or a negative EI error. */
+ * 0 when exhausted, or a negative EI error. Direct-device I/O results are
+ * validated by ei_async_active_count / ei_async_wait_stream before compute
+ * consumes the batch data. */
 int ei_async_next_ready(EiSource *src, uint64_t batch, void *cuda_stream,
                         int *stage0, int *n_stages, char *errbuf,
                         size_t errbuf_len);
