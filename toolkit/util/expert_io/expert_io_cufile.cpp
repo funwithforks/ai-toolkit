@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -59,8 +60,23 @@ struct EiCufileSource {
 static std::mutex g_cf_mu;
 static int g_cf_refs = 0;
 
+static void *open_cufile_library() {
+    const char *cuda_home = getenv("CUDA_HOME");
+    if (!cuda_home || !*cuda_home) cuda_home = getenv("CUDA_PATH");
+    if (cuda_home && *cuda_home) {
+        std::string path = std::string(cuda_home) +
+                           "/lib64/libcufile.so.0";
+        void *lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (lib) return lib;
+    }
+    void *lib = dlopen("/usr/local/cuda/lib64/libcufile.so.0",
+                       RTLD_NOW | RTLD_LOCAL);
+    if (lib) return lib;
+    return dlopen("libcufile.so.0", RTLD_NOW | RTLD_LOCAL);
+}
+
 static bool cufile_load_api(EiCufileSource *s, char *eb, size_t ebn) {
-    s->lib = dlopen("libcufile.so.0", RTLD_NOW | RTLD_LOCAL);
+    s->lib = open_cufile_library();
     if (!s->lib) {
         const char *de = dlerror();
         if (eb && ebn)
