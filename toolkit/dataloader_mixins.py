@@ -2341,6 +2341,9 @@ class LatentCachingMixin:
                         failed_items.append(file_item)
                         pbar.update(1)
                         continue
+                    finally:
+                        if needs_encode:
+                            flush(garbage_collect=False)
                     # models may report per-file repairs (e.g. a patched sheet); print them on their own line with the path
                     for warning in getattr(self.sd, 'pop_encode_warnings', lambda: [])():
                         pbar.write(f"{file_item.path}: {warning}")
