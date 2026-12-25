@@ -1233,6 +1233,7 @@ class DatasetConfig:
         self.strip_token_mask_pooling: str = kwargs.get('strip_token_mask_pooling', 'max')
         self.strip_token_background_keep: float = float(kwargs.get('strip_token_background_keep', 0.05))
         self.strip_token_full_probability: float = float(kwargs.get('strip_token_full_probability', 0.05))
+        self.strip_token_keep_corners: bool = bool(kwargs.get('strip_token_keep_corners', False))
         if self.strip_mask_source is not None and self.strip_mask_source not in MASK_SOURCE_VALUES:
             raise ValueError(
                 f"dataset config: strip_mask_source must be one of {MASK_SOURCE_VALUES} or None, got {self.strip_mask_source!r}"

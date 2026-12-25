@@ -101,6 +101,11 @@ def build_token_subset(latent, mask_tensor, dataset_config):
         if bg_prob > 0.0:
             bg_keep = (~protected) & (torch.rand((gh, gw)) < bg_prob)
             keep = keep | bg_keep
+        if dataset_config.strip_token_keep_corners:
+            keep[0, 0] = True
+            keep[0, gw - 1] = True
+            keep[gh - 1, 0] = True
+            keep[gh - 1, gw - 1] = True
         if not keep.any():
             keep.reshape(-1)[int(decision.reshape(-1).argmax())] = True
     indices = keep.reshape(-1).nonzero(as_tuple=False).reshape(-1).long()
