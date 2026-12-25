@@ -66,6 +66,14 @@ def control_latent_sidecar_path(img_path: str, cache_id: str = None) -> str:
     return os.path.join(img_dir, '_latent_cache', f'{stem}.ctrl.safetensors')
 
 
+def stripped_token_sidecar_path(img_path: str, cache_id: str) -> str:
+    img_dir = os.path.dirname(img_path)
+    stem = os.path.splitext(os.path.basename(img_path))[0]
+    return os.path.join(
+        img_dir, '_latent_cache', f'{stem}.strip_{cache_id}.safetensors'
+    )
+
+
 # -- phase-1 audio latent sidecars ----------------------------------------------
 # Models with a second vae identity (audio_vae_id, toolkit/models/phased_load.py)
 # encode clip audio once in phase 1 into a sidecar tied to the clip. The audio
@@ -952,7 +960,8 @@ class ImageProcessingDTOMixin:
             self.load_prompt_embedding()
         # if we are caching latents, just do that
         if self.is_latent_cached:
-            self.get_latent()
+            if getattr(self, "token_strip_cache_id", None) is None:
+                self.get_latent()
             # if load_image_when_caching_latents is set, we still need the raw image
             # tensor in addition to the cached latent, so fall through to load it below
             if not self.dataset_config.load_image_when_caching_latents:
@@ -1795,13 +1804,14 @@ class MaskFileItemDTOMixin:
                     self.has_mask_image = True
                     break
 
-    def load_mask_image(self: 'FileItemDTO'):
+    def _load_processed_mask_tensor(self: 'FileItemDTO', random_blur=True):
         try:
             img = Image.open(self.mask_path)
             img = exif_transpose(img)
         except Exception as e:
             print_acc(f"Error: {e}")
             print_acc(f"Error loading image: {self.mask_path}")
+            raise
 
         if self.use_alpha_as_mask:
             # pipeline expectws an rgb image so we need to put alpha in all channels
@@ -1841,10 +1851,11 @@ class MaskFileItemDTOMixin:
             # do a flip
             img = img.transpose(Image.FLIP_TOP_BOTTOM)
 
-        # randomly apply a blur up to 0.5% of the size of the min (width, height)
-        min_size = min(img.width, img.height)
-        blur_radius = int(min_size * random.random() * 0.005)
-        img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+        if random_blur:
+            # randomly apply a blur up to 0.5% of the size of the min (width, height)
+            min_size = min(img.width, img.height)
+            blur_radius = int(min_size * random.random() * 0.005)
+            img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
 
         # make grayscale
         img = img.convert('L')
@@ -1867,11 +1878,21 @@ class MaskFileItemDTOMixin:
             transforms.ToTensor(),
         ])
         if self.aug_replay_spatial_transforms:
-            self.mask_tensor = self.augment_spatial_control(img, transform=transform)
+            mask_tensor = self.augment_spatial_control(img, transform=transform)
         else:
-            self.mask_tensor = transform(img)
-        self.mask_tensor = value_map(self.mask_tensor, 0, 1.0, self.mask_min_value, 1.0)
-        # convert to grayscale
+            mask_tensor = transform(img)
+        return value_map(mask_tensor, 0, 1.0, self.mask_min_value, 1.0)
+
+    def load_mask_image(self: 'FileItemDTO'):
+        self.mask_tensor = self._load_processed_mask_tensor(random_blur=True)
+
+    def mask_tensor_for_token_strip(self: 'FileItemDTO'):
+        if not self.mask_path:
+            raise ValueError(
+                f"{self.path}: mask_token_strip needs a mask, but no mask "
+                "path was resolved (set dataset mask_source or mask_path)"
+            )
+        return self._load_processed_mask_tensor(random_blur=False)
 
     def cleanup_mask(self: 'FileItemDTO'):
         self.mask_tensor = None
@@ -1972,6 +1993,7 @@ class LatentCachingFileItemDTOMixin:
             super().__init__(*args, **kwargs)
         # a plain tensor, or a DTO carrying extra streams (audio rows, ...)
         self._encoded_latent: Union[torch.Tensor, None] = None
+        self._stripped_token_cache: Union[dict, None] = None
         self._cached_first_frame_latent: Union[torch.Tensor, None] = None
         # pixel tensor / waveform cached alongside the latents
         # (dataset_config.cache_tensors_to_disk), fp32, for models that need
@@ -2074,6 +2096,7 @@ class LatentCachingFileItemDTOMixin:
         return self._latent_path
 
     def cleanup_latent(self):
+        self._stripped_token_cache = None
         if self._encoded_latent is not None:
             if not self.is_caching_to_memory:
                 # we are caching on disk, don't save in memory
@@ -2193,6 +2216,99 @@ class LatentCachingFileItemDTOMixin:
                 if pixel_tensor_rebuilt_from_cache:
                     self.tensor = torch.flip(self.tensor, [-2])
         return self._encoded_latent
+
+    # -- phase-1 masked token-strip sidecar -----------------------------------
+
+    def _stripped_token_sidecar_path(self: 'FileItemDTO') -> str:
+        return stripped_token_sidecar_path(self.path, self.token_strip_cache_id)
+
+    def _stripped_token_meta(self: 'FileItemDTO') -> dict:
+        latent_sig = get_quick_signature_string(self.get_latent_path())
+        mask_sig = (
+            get_quick_signature_string(self.mask_path) if self.mask_path else None
+        )
+        return {
+            'version': int(self.token_strip_version),
+            'cache_id': self.token_strip_cache_id,
+            'vae_id': self.vae_id,
+            'threshold': float(self.token_strip_threshold),
+            'mask_min_value': float(self.mask_min_value),
+            'invert_mask': bool(self.dataset_config.invert_mask),
+            'flip_x': bool(self.flip_x),
+            'flip_y': bool(self.flip_y),
+            'target_h': int(self.crop_height),
+            'target_w': int(self.crop_width),
+            'latent_sig': _signature_hash(latent_sig) if latent_sig else None,
+            'mask_sig': _signature_hash(mask_sig) if mask_sig else None,
+        }
+
+    def _stripped_token_sidecar_valid(self: 'FileItemDTO') -> bool:
+        if not getattr(self, 'token_strip_cache_id', None):
+            return False
+        sidecar = self._stripped_token_sidecar_path()
+        if not os.path.exists(sidecar):
+            return False
+        try:
+            meta = _read_control_sidecar_meta(sidecar)
+        except Exception:
+            return False
+        expected = self._stripped_token_meta()
+        for key in (
+            'version', 'cache_id', 'vae_id', 'threshold', 'mask_min_value',
+            'invert_mask', 'flip_x', 'flip_y', 'target_h', 'target_w',
+        ):
+            if meta.get(key) != expected[key]:
+                return False
+        if self.dataset_config is not None and self.dataset_config.cache_key_on_content:
+            if meta.get('latent_sig') != expected['latent_sig']:
+                return False
+            if meta.get('mask_sig') != expected['mask_sig']:
+                return False
+        return True
+
+    def stripped_token_sidecar_pending(self: 'FileItemDTO') -> bool:
+        return not self._stripped_token_sidecar_valid()
+
+    def write_stripped_token_cache(self: 'FileItemDTO', artifact: dict):
+        import json as _json
+        from safetensors.torch import save_file
+
+        meta = self._stripped_token_meta()
+        meta['grid'] = [int(artifact['grid'][0]), int(artifact['grid'][1])]
+        state_dict = {
+            'tokens': artifact['tokens'].contiguous(),
+            'indices': artifact['indices'].long().contiguous(),
+            'weights': artifact['weights'].float().contiguous(),
+            'meta_json': torch.frombuffer(
+                bytearray(_json.dumps(meta).encode('utf-8')), dtype=torch.uint8
+            ),
+        }
+        path = self._stripped_token_sidecar_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        save_file(state_dict, path, metadata={"format": "pt"})
+
+    def get_stripped_token_cache(self: 'FileItemDTO') -> dict:
+        if self._stripped_token_cache is not None:
+            return self._stripped_token_cache
+        path = self._stripped_token_sidecar_path()
+        if not self._stripped_token_sidecar_valid():
+            raise FileNotFoundError(
+                f"{self.path}: stripped token cache missing or stale ({path}); "
+                "run phase 1 to build it"
+            )
+        state_dict = load_file(path, device='cpu')
+        meta = _read_control_sidecar_meta(path)
+        out = {
+            'tokens': state_dict['tokens'],
+            'indices': state_dict['indices'],
+            'weights': state_dict['weights'],
+            'grid': tuple(int(v) for v in meta['grid']),
+        }
+        self._stripped_token_cache = out
+        return out
+
+    def cleanup_stripped_token_cache(self: 'FileItemDTO'):
+        self._stripped_token_cache = None
 
     # -- phase-1 audio latent sidecar (second vae identity) --------------------
 
@@ -2357,6 +2473,65 @@ class LatentCachingMixin:
             if failed_items:
                 print_acc(f"Removed {len(failed_items)} files from the dataset that failed to load or were unusable")
                 self._remove_file_items(failed_items)
+
+    def token_strip_pending(self: 'AiToolkitDataset') -> bool:
+        """True when this dataset still lacks valid stripped-token sidecars
+        for a model that enables masked token stripping."""
+        if not getattr(self.sd, 'mask_token_strip', False):
+            return False
+        return any(item.stripped_token_sidecar_pending() for item in self.file_list)
+
+    def cache_stripped_token_latents(self: 'AiToolkitDataset'):
+        """Phase-1 pass: build the derived token-stripped cache from the dense
+        latent cache and each item's soft mask. Written separately from the
+        shared vae_id latent cache."""
+        if not getattr(self.sd, 'mask_token_strip', False):
+            return
+        if not self.is_caching_latents_to_disk:
+            raise ValueError(
+                "mask_token_strip requires cache_latents_to_disk: true"
+            )
+        cache_id = getattr(self.sd, 'token_strip_cache_id', None)
+        if not cache_id:
+            raise ValueError(
+                "mask_token_strip requires the model to declare token_strip_cache_id"
+            )
+        with accelerator.main_process_first():
+            print_acc(f"Caching stripped token latents for {self.dataset_path}")
+            built = 0
+            kept_total = 0
+            orig_total = 0
+            for file_item in tqdm(self.file_list, desc='Caching stripped tokens'):
+                if not file_item.stripped_token_sidecar_pending():
+                    continue
+                if not file_item.mask_path:
+                    raise ValueError(
+                        "mask_token_strip requires a mask for every item "
+                        "(set dataset mask_source or mask_path)"
+                    )
+                latent = file_item.get_latent()
+                if latent is None:
+                    raise ValueError(
+                        "mask_token_strip requires the dense latent cache from phase 1"
+                    )
+                mask_tensor = file_item.mask_tensor_for_token_strip()
+                artifact = self.sd.build_stripped_token_artifact(
+                    latent,
+                    mask_tensor,
+                    float(getattr(self.sd, 'token_strip_threshold', 0.5)),
+                )
+                file_item.write_stripped_token_cache(artifact)
+                file_item.cleanup_latent()
+                built += 1
+                kept_total += artifact['tokens'].shape[0]
+                orig_total += artifact['grid'][0] * artifact['grid'][1]
+            if built:
+                pct = 100.0 * kept_total / max(orig_total, 1)
+                print_acc(
+                    f"Stripped tokens: cached {built} item(s), kept "
+                    f"{kept_total}/{orig_total} tokens ({pct:.1f}%)"
+                )
+            flush()
 
     def control_latents_pending(self: 'AiToolkitDataset') -> bool:
         """True when any cacheable control image of this dataset still lacks

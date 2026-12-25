@@ -1622,6 +1622,23 @@ class BaseModel:
 
     supports_control_latent_cache = False
 
+    # -- masked token-strip cache -------------------------------------------
+    # Models opt in by declaring token_strip_cache_id (set when their config
+    # enables token stripping). The phase-1 pass calls build_stripped_token_artifact
+    # on the dense cached latent plus the item's mask; the resulting token
+    # subset is cached separately from the vae_id latent cache.
+    mask_token_strip = False
+    mask_token_loss = False
+    token_strip_cache_id = None
+    token_strip_threshold = 0.5
+    token_strip_version = 1
+
+    def build_stripped_token_artifact(self, latent, mask_tensor, threshold):
+        raise NotImplementedError(
+            "models with mask_token_strip must implement "
+            "build_stripped_token_artifact"
+        )
+
     # sidecar identity for caches that go PAST the vae (the reference encoder
     # output is not a plain vae latent): models whose reference latents are
     # produced by a model-owned post-vae transform declare their own id here

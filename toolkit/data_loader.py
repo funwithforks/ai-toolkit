@@ -703,6 +703,22 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                     text_embedding_uses_target_size=getattr(self.sd, 'text_embedding_uses_target_size', False) if self.sd else False,
                     te_padding_side=self.sd.te_padding_side if self.sd else "right",
                     vae_id=vae_id,
+                    token_strip_cache_id=(
+                        getattr(self.sd, "token_strip_cache_id", None)
+                        if self.sd is not None else None
+                    ),
+                    token_strip_threshold=(
+                        getattr(self.sd, "token_strip_threshold", 0.5)
+                        if self.sd is not None else 0.5
+                    ),
+                    token_strip_mask_loss=(
+                        getattr(self.sd, "mask_token_loss", False)
+                        if self.sd is not None else False
+                    ),
+                    token_strip_version=(
+                        getattr(self.sd, "token_strip_version", 1)
+                        if self.sd is not None else 1
+                    ),
                     # second vae identity (clip-tied audio sidecars); None for
                     # every model without an audio leg
                     audio_vae_id=(

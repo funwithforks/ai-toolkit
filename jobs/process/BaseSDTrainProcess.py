@@ -1380,6 +1380,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if batch.latents is not None:
                     latents = batch.latents.to(self.device_torch, dtype=dtype)
                     batch.latents = latents
+                    if getattr(batch, 'stripped_token_indices', None) is not None:
+                        batch.stripped_token_indices = (
+                            batch.stripped_token_indices.to(self.device_torch)
+                        )
                 else:
                     # normalize to
                     if self.train_config.standardize_images:
@@ -2649,6 +2653,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     "for live/training-time encoding). Include phase 1 or "
                     "complete the latent caches."
                 )
+            if 3 in self.train_config.phases and any(
+                ds.token_strip_pending() for ds in all_dataset_objs
+            ):
+                raise ValueError(
+                    "phases excludes 1 but the stripped-token cache is "
+                    "missing: include phase 1 or build the stripped-token "
+                    "cache first"
+                )
             print_acc(
                 "phase 1 not selected - skipping vae load and latent caching"
             )
@@ -2741,6 +2753,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
             any(ds.mask_model_requests.values()) for ds in all_dataset_objs
         ):
             self._run_masking_pass(all_dataset_objs)
+
+        if _phase1:
+            for dataset in all_dataset_objs:
+                if dataset.token_strip_pending():
+                    dataset.cache_stripped_token_latents()
 
         if (
             2 not in self.train_config.phases
