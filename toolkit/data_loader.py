@@ -519,11 +519,15 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         # birefnet loss masks and the inpaint packaging). The pass order is
         # static so every run generates identically.
         self.mask_model_requests: dict = {}
-        if dataset_config.mask_source in MASK_MODEL_VALUES:
-            self.mask_model_requests.setdefault(dataset_config.mask_source, []).append(
-                dataset_config.mask_source)
+        for source in (dataset_config.mask_source, dataset_config.strip_mask_source):
+            if source in MASK_MODEL_VALUES:
+                gen_types = self.mask_model_requests.setdefault(source, [])
+                if source not in gen_types:
+                    gen_types.append(source)
         if dataset_config.inpaint_source is not None:
-            self.mask_model_requests.setdefault(dataset_config.inpaint_source, []).append('inpaint')
+            gen_types = self.mask_model_requests.setdefault(dataset_config.inpaint_source, [])
+            if 'inpaint' not in gen_types:
+                gen_types.append('inpaint')
         self.mask_model_requests = {
             model: gen_types for model, gen_types in self.mask_model_requests.items()
         }
@@ -703,21 +707,9 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
                     text_embedding_uses_target_size=getattr(self.sd, 'text_embedding_uses_target_size', False) if self.sd else False,
                     te_padding_side=self.sd.te_padding_side if self.sd else "right",
                     vae_id=vae_id,
-                    token_strip_cache_id=(
-                        getattr(self.sd, "token_strip_cache_id", None)
-                        if self.sd is not None else None
-                    ),
-                    token_strip_threshold=(
-                        getattr(self.sd, "token_strip_threshold", 0.5)
-                        if self.sd is not None else 0.5
-                    ),
-                    token_strip_mask_loss=(
-                        getattr(self.sd, "mask_token_loss", False)
-                        if self.sd is not None else False
-                    ),
-                    token_strip_version=(
-                        getattr(self.sd, "token_strip_version", 1)
-                        if self.sd is not None else 1
+                    masked_loss_enabled=(
+                        getattr(self.sd, "do_masked_loss", True)
+                        if self.sd is not None else True
                     ),
                     # second vae identity (clip-tied audio sidecars); None for
                     # every model without an audio leg

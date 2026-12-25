@@ -24,6 +24,7 @@ from toolkit.dataloader_mixins import (
     InpaintControlFileItemDTOMixin,
     TextEmbeddingFileItemDTOMixin,
     AudioProcessingDTOMixin,
+    build_token_subset,
 )
 from toolkit.prompt_utils import PromptEmbeds, concat_prompt_embeds
 
@@ -102,10 +103,7 @@ class FileItemDTO(
         self.control_cache_id = getattr(
             kwargs.get("sd", None), "control_reference_cache_id", None
         )
-        self.token_strip_cache_id = kwargs.get("token_strip_cache_id", None)
-        self.token_strip_threshold = kwargs.get("token_strip_threshold", 0.5)
-        self.token_strip_mask_loss = bool(kwargs.get("token_strip_mask_loss", False))
-        self.token_strip_version = int(kwargs.get("token_strip_version", 1))
+        self.masked_loss_enabled = bool(kwargs.get("masked_loss_enabled", True))
         # second vae identity for models with a separate audio encoder
         # (phase-1 audio sidecar caching); None = no audio leg
         self.audio_vae_id = kwargs.get("audio_vae_id", None)
@@ -234,7 +232,6 @@ class FileItemDTO(
         self.audio_data = None
         self.audio_tensor = None
         self.cleanup_latent()
-        self.cleanup_stripped_token_cache()
         self.cleanup_text_embedding()
         self.cleanup_control()
         self.cleanup_inpaint()
@@ -333,24 +330,48 @@ class DataLoaderBatchDTO:
                     )
             # if we have encoded latents, we concatenate them
             self.latents: Union[torch.Tensor, None] = None
-            token_strip_ids = [
-                getattr(x, "token_strip_cache_id", None) for x in self.file_items
+            strip_flags = [
+                bool(getattr(x.dataset_config, "strip_tokens", False))
+                for x in self.file_items
             ]
-            if is_latents_cached and any(token_strip_ids):
+            if any(strip_flags):
                 if is_ragged_batch:
                     raise ValueError(
-                        "mask_token_strip does not support ragged_batches; "
-                        "disable ragged_batches for stripped-token training"
+                        "strip_tokens does not support ragged_batches"
                     )
-                if not all(token_strip_ids):
+                if not all(strip_flags):
                     raise ValueError(
-                        "mask_token_strip must be enabled for every item in the batch"
+                        "strip_tokens must be enabled for every item in the batch"
                     )
-                stripped = [x.get_stripped_token_cache() for x in self.file_items]
+                if not is_latents_cached:
+                    raise ValueError(
+                        "strip_tokens requires cached latents (cache_latents or cache_latents_to_disk)"
+                    )
+                stripped = []
+                for x in self.file_items:
+                    latent = x.get_latent()
+                    mask = x.mask_tensor_for_token_strip()
+                    tokens, indices, grid, is_full = build_token_subset(
+                        latent, mask, x.dataset_config
+                    )
+                    if getattr(x, "masked_loss_enabled", True) and x.mask_tensor is not None:
+                        loss_mask = x.mask_tensor.float()
+                        if loss_mask.ndim == 2:
+                            loss_mask = loss_mask.unsqueeze(0)
+                        grid_weights = torch.nn.functional.adaptive_avg_pool2d(
+                            loss_mask.unsqueeze(0), grid
+                        )[0, 0].reshape(-1)
+                        weights = grid_weights[indices].float()
+                    else:
+                        weights = torch.ones(indices.shape[0], dtype=torch.float32)
+                    stripped.append(
+                        {"tokens": tokens, "indices": indices, "weights": weights,
+                         "grid": grid, "full": is_full}
+                    )
                 grids = {tuple(a["grid"]) for a in stripped}
                 if len(grids) != 1:
                     raise ValueError(
-                        f"stripped token grids differ across the batch: {sorted(grids)}"
+                        f"token subset grids differ across the batch: {sorted(grids)}"
                     )
                 grid = grids.pop()
                 tokens_dtype = stripped[0]["tokens"].dtype
@@ -364,7 +385,7 @@ class DataLoaderBatchDTO:
                     (batch_size, max_tokens), -1, dtype=torch.long
                 )
                 valid = torch.zeros((batch_size, max_tokens), dtype=torch.bool)
-                raw_weights = torch.zeros(
+                weights = torch.zeros(
                     (batch_size, max_tokens), dtype=torch.float32
                 )
                 for i, art in enumerate(stripped):
@@ -372,15 +393,12 @@ class DataLoaderBatchDTO:
                     latent[i, :, 0, :n] = art["tokens"].t().to(tokens_dtype)
                     indices[i, :n] = art["indices"].to(torch.long)
                     valid[i, :n] = True
-                    raw_weights[i, :n] = art["weights"].to(torch.float32)
+                    weights[i, :n] = art["weights"].to(torch.float32)
                 self.latents = latent
                 self.stripped_token_indices = indices
                 self.stripped_token_grid = grid
                 self.stripped_token_valid = valid
-                use_mask_weights = bool(self.file_items[0].token_strip_mask_loss)
-                self.token_loss_weights = (
-                    raw_weights * valid.float() if use_mask_weights else valid.float()
-                )
+                self.token_loss_weights = weights * valid.float()
             elif is_latents_cached and is_ragged_batch:
                 # per-item latents, never concatenated. get_latent still
                 # triggers the disk load, same as the stacked path.

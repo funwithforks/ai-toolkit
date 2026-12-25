@@ -1222,6 +1222,37 @@ class DatasetConfig:
         # background from the loss entirely; the default keeps it training at
         # half weight (the loss multiplier renormalizes by the mask mean).
         self.mask_min_value: float = kwargs.get('mask_min_value', 0.5)
+        # Masked token stripping: a feature-owned mask source/path selects the
+        # protected region; background tokens are stripped or randomly retained
+        # per fetch in the dataloader. Separate from the loss-mask flags above.
+        self.strip_tokens: bool = bool(kwargs.get('strip_tokens', False))
+        self.strip_mask_source: Union[str, None] = kwargs.get('strip_mask_source', None)
+        self.strip_mask_path: Union[str, None] = kwargs.get('strip_mask_path', None)
+        self.strip_mask_min_value: float = float(kwargs.get('strip_mask_min_value', 0.3))
+        self.strip_token_threshold: float = float(kwargs.get('strip_token_threshold', 0.5))
+        self.strip_token_mask_pooling: str = kwargs.get('strip_token_mask_pooling', 'max')
+        self.strip_token_background_keep: float = float(kwargs.get('strip_token_background_keep', 0.05))
+        self.strip_token_full_probability: float = float(kwargs.get('strip_token_full_probability', 0.05))
+        if self.strip_mask_source is not None and self.strip_mask_source not in MASK_SOURCE_VALUES:
+            raise ValueError(
+                f"dataset config: strip_mask_source must be one of {MASK_SOURCE_VALUES} or None, got {self.strip_mask_source!r}"
+            )
+        if self.strip_token_mask_pooling not in ('max', 'avg'):
+            raise ValueError(
+                f"dataset config: strip_token_mask_pooling must be 'max' or 'avg', got {self.strip_token_mask_pooling!r}"
+            )
+        if not 0.0 <= self.strip_token_background_keep <= 1.0:
+            raise ValueError(
+                f"dataset config: strip_token_background_keep must be in [0, 1], got {self.strip_token_background_keep!r}"
+            )
+        if not 0.0 <= self.strip_token_full_probability <= 1.0:
+            raise ValueError(
+                f"dataset config: strip_token_full_probability must be in [0, 1], got {self.strip_token_full_probability!r}"
+            )
+        if self.strip_tokens and self.strip_mask_source is None and self.strip_mask_path is None:
+            raise ValueError(
+                "dataset config: strip_tokens requires strip_mask_source or strip_mask_path"
+            )
         # whether this dataset's caches (target latents, control reference
         # sidecars, control-aware text-embed keys) judge content by
         # size:mtime signature. Default on: an image or video edited in
@@ -1270,6 +1301,10 @@ class DatasetConfig:
             print(f"WARNING: Augments are not supported with caching latents. Setting cache_latents to False")
             self.cache_latents = False
             self.cache_latents_to_disk = False
+        if self.strip_tokens and not (self.cache_latents or self.cache_latents_to_disk):
+            raise ValueError(
+                "dataset config: strip_tokens requires cache_latents or cache_latents_to_disk"
+            )
 
         # legacy compatability
         legacy_caption_type = kwargs.get('caption_type', None)

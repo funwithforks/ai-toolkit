@@ -194,19 +194,6 @@ class Ideogram4Model(PhasedLoadMixin, BaseModel):
         self.max_text_length = int(
             self.model_config.model_kwargs.get("max_text_length", 3072)
         )
-        self.mask_token_strip = bool(
-            self.model_config.model_kwargs.get("mask_token_strip", False)
-        )
-        self.mask_token_loss = bool(
-            self.model_config.model_kwargs.get("mask_token_loss", False)
-        )
-        self.token_strip_threshold = float(
-            self.model_config.model_kwargs.get("mask_token_threshold", 0.5)
-        )
-        self.token_strip_cache_id = (
-            f"{self.arch}_strip_v1".replace(".", "_")
-            if self.mask_token_strip else None
-        )
 
         # Optional LoRA that is only switched on during the unconditional (negative)
         # CFG pass. Loaded from model_config.unconditional_lora_path if set; stays
@@ -418,33 +405,6 @@ class Ideogram4Model(PhasedLoadMixin, BaseModel):
     # ------------------------------------------------------------------
     # Training hooks
     # ------------------------------------------------------------------
-    def build_stripped_token_artifact(self, latent, mask_tensor, threshold):
-        """latent: (128, gh, gw) cache layout; mask_tensor: (1, H, W) soft
-        mask in the same bucket geometry. Returns the kept tokens in cache
-        layout, their row-major grid indices and their soft mask weights."""
-        if latent.ndim != 3:
-            raise ValueError(f"expected 3-D cached latent, got {tuple(latent.shape)}")
-        channels, gh, gw = latent.shape
-        mask = mask_tensor.float()
-        if mask.ndim == 2:
-            mask = mask.unsqueeze(0)
-        if mask.ndim == 3:
-            mask = mask.unsqueeze(0)
-        pooled_max = torch.nn.functional.adaptive_max_pool2d(mask, (gh, gw))[0, 0]
-        pooled_avg = torch.nn.functional.adaptive_avg_pool2d(mask, (gh, gw))[0, 0]
-        keep = pooled_max > float(threshold)
-        if not keep.any():
-            keep.reshape(-1)[int(pooled_max.reshape(-1).argmax())] = True
-        indices = keep.reshape(-1).nonzero(as_tuple=False).reshape(-1).long()
-        tokens = latent.permute(1, 2, 0).reshape(gh * gw, channels)[indices].contiguous()
-        weights = pooled_avg.reshape(-1)[indices].float()
-        return {
-            "tokens": tokens.cpu(),
-            "indices": indices.cpu(),
-            "weights": weights.cpu(),
-            "grid": (int(gh), int(gw)),
-        }
-
     def get_noise_prediction(
         self,
         latent_model_input: torch.Tensor,  # (B, 128, gh, gw)
