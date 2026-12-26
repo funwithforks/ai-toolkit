@@ -1234,6 +1234,9 @@ class DatasetConfig:
         self.strip_token_background_keep: float = float(kwargs.get('strip_token_background_keep', 0.05))
         self.strip_token_full_probability: float = float(kwargs.get('strip_token_full_probability', 0.05))
         self.strip_token_keep_corners: bool = bool(kwargs.get('strip_token_keep_corners', False))
+        self.strip_token_anchor_border_stride: int = int(kwargs.get('strip_token_anchor_border_stride', 0))
+        self.strip_token_anchor_grid_stride: int = int(kwargs.get('strip_token_anchor_grid_stride', 0))
+        self.strip_token_anchor_rays: bool = bool(kwargs.get('strip_token_anchor_rays', False))
         if self.strip_mask_source is not None and self.strip_mask_source not in MASK_SOURCE_VALUES:
             raise ValueError(
                 f"dataset config: strip_mask_source must be one of {MASK_SOURCE_VALUES} or None, got {self.strip_mask_source!r}"
@@ -1249,6 +1252,14 @@ class DatasetConfig:
         if not 0.0 <= self.strip_token_full_probability <= 1.0:
             raise ValueError(
                 f"dataset config: strip_token_full_probability must be in [0, 1], got {self.strip_token_full_probability!r}"
+            )
+        if self.strip_token_anchor_border_stride < 0:
+            raise ValueError(
+                f"dataset config: strip_token_anchor_border_stride must be >= 0, got {self.strip_token_anchor_border_stride!r}"
+            )
+        if self.strip_token_anchor_grid_stride < 0:
+            raise ValueError(
+                f"dataset config: strip_token_anchor_grid_stride must be >= 0, got {self.strip_token_anchor_grid_stride!r}"
             )
         if self.strip_tokens and self.strip_mask_source is None and self.strip_mask_path is None:
             raise ValueError(

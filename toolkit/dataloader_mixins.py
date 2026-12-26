@@ -106,6 +106,36 @@ def build_token_subset(latent, mask_tensor, dataset_config):
             keep[0, gw - 1] = True
             keep[gh - 1, 0] = True
             keep[gh - 1, gw - 1] = True
+        border_stride = int(getattr(dataset_config, 'strip_token_anchor_border_stride', 0))
+        grid_stride = int(getattr(dataset_config, 'strip_token_anchor_grid_stride', 0))
+
+        def _anchor_indices(length, stride):
+            values = list(range(0, length, stride))
+            if values[-1] != length - 1:
+                values.append(length - 1)
+            return torch.tensor(values, dtype=torch.long)
+
+        if border_stride > 0:
+            rows = _anchor_indices(gh, border_stride)
+            cols = _anchor_indices(gw, border_stride)
+            keep[0, cols] = True
+            keep[gh - 1, cols] = True
+            keep[rows, 0] = True
+            keep[rows, gw - 1] = True
+        if grid_stride > 0:
+            rows = _anchor_indices(gh, grid_stride)
+            cols = _anchor_indices(gw, grid_stride)
+            keep[rows[:, None], cols[None, :]] = True
+        if getattr(dataset_config, 'strip_token_anchor_rays', False):
+            if protected.any():
+                ys, xs = protected.nonzero(as_tuple=True)
+                cy = int((int(ys.min()) + int(ys.max())) // 2)
+                cx = int((int(xs.min()) + int(xs.max())) // 2)
+            else:
+                cy = gh // 2
+                cx = gw // 2
+            keep[cy, :] = True
+            keep[:, cx] = True
         if not keep.any():
             keep.reshape(-1)[int(decision.reshape(-1).argmax())] = True
     indices = keep.reshape(-1).nonzero(as_tuple=False).reshape(-1).long()
