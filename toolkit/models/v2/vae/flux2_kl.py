@@ -17,7 +17,9 @@ path, so one cache serves every model on the id.
 
 from __future__ import annotations
 
+import contextlib
 import math
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -54,6 +56,19 @@ class AutoEncoderSmallDecoderParams:
 
 def swish(x: Tensor) -> Tensor:
     return nn.functional.silu(x, inplace=True)
+
+
+_ENCODE_FP32_ENV = "FLUX2_VAE_ENC_FP32"
+
+
+def _encode_autocast(device):
+    if (
+        device.type == "cuda"
+        and os.environ.get(_ENCODE_FP32_ENV, "").lower()
+        not in ("1", "true", "yes", "on")
+    ):
+        return torch.autocast(device_type="cuda", dtype=torch.float16)
+    return contextlib.nullcontext()
 
 
 class AttnBlock(nn.Module):
@@ -527,7 +542,8 @@ class AutoEncoder(nn.Module, OstrisModelMixin):
         return z * s + m
 
     def encode(self, x: Tensor) -> Tensor:
-        z = self.encoder(x)
+        with _encode_autocast(self.device):
+            z = self.encoder(x)
         z = rearrange(
             z,
             "... c (i pi) (j pj)  -> ... (c pi pj) i j",

@@ -109,6 +109,8 @@ def _spawn(paths, params, manifest, cfg_path, job_dir):
     ]
     if params["mode"] == "encode":
         argv += ["--arm", params["arm"]]
+        if not params.get("roundtrip", True):
+            argv += ["--skip-roundtrip"]
     else:
         argv += ["--run-a", params["run_a"], "--run-b", params["run_b"]]
     return subprocess.call(argv, cwd=manifest["cwd"])
@@ -144,6 +146,11 @@ _kit = TrainerKit(
         ),
         "run_a": Param("str", default=None, desc="compare: first encode record"),
         "run_b": Param("str", default=None, desc="compare: second encode record"),
+        "roundtrip": Param(
+            "bool",
+            default=True,
+            desc="encode: decode cache latents and write roundtrip artifacts",
+        ),
     },
     extra_markers=_FIXT_MARKERS,
     extra_flags=lambda params: [
@@ -151,6 +158,10 @@ _kit = TrainerKit(
     ],
     parse=_parse,
     spawn_job=_spawn,
+)
+
+_kit.patchable = _kit.patchable + (
+    "config.process[0].datasets[0].resolution",
 )
 
 _kit_precheck = _kit.precheck

@@ -145,12 +145,15 @@ def _encode(args):
     if cuda:
         torch.cuda.reset_peak_memory_stats()
 
-    dt = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(arm)
-    amp = (
-        torch.autocast("cuda", dtype=dt)
-        if dt is not None
-        else contextlib.nullcontext()
-    )
+    if arm == "bf16":
+        os.environ["FLUX2_VAE_ENC_FP32"] = "1"
+        amp = torch.autocast("cuda", dtype=torch.bfloat16)
+    elif arm == "fp32":
+        os.environ["FLUX2_VAE_ENC_FP32"] = "1"
+        amp = contextlib.nullcontext()
+    else:
+        os.environ.pop("FLUX2_VAE_ENC_FP32", None)
+        amp = contextlib.nullcontext()
     t0 = time.perf_counter()
     with amp:
         for ds in datasets:
@@ -205,89 +208,98 @@ def _encode(args):
     fp32_ok = 0
     nonfinite = 0
     unexplained = 0
-
-    with torch.no_grad():
-        for i, ds in enumerate(datasets):
-            ds.dataset_config.load_image_when_caching_latents = True
-            for j, item in enumerate(_ordered_items(ds)):
-                key = f"ds{i}/item_{j:04d}.safetensors"
-                if key not in manifest:
-                    continue
-                artifact = os.path.join(cache_dir, key)
-                state, _ = _load_with_meta(artifact)
-                latent = state.get("latent")
-                if latent is None:
-                    print(
-                        f"fixt unexplained diff: no latent tensor for ds{i}/item_{j:04d}",
-                        flush=True,
-                    )
-                    unexplained += 1
-                    continue
-                if str(latent.dtype) == "torch.float32":
-                    fp32_ok += 1
-                if not torch.isfinite(latent).all():
-                    nonfinite += 1
-                    print(
-                        f"fixt unexplained diff: nonfinite latent for ds{i}/item_{j:04d}",
-                        flush=True,
-                    )
-                if latent.dim() == 3:
-                    latent = latent.unsqueeze(0)
-                latent = latent.to(device)
-                dec = _plain(model.decode_latents(model._to_train_layout(latent)))
-                dec = _canon_image(dec.detach().float().cpu())
-                item.load_and_process_image(ds.transform, only_load_latents=False)
-                orig = item.tensor
-                orig = (
-                    _canon_image(orig.detach().float().cpu())
-                    if orig is not None
-                    else None
-                )
-                if dec is None or orig is None or tuple(dec.shape) != tuple(orig.shape):
-                    print(
-                        f"fixt unexplained diff: decode shape mismatch for ds{i}/item_{j:04d}",
-                        flush=True,
-                    )
-                    unexplained += 1
-                    del latent, dec, orig
-                    flush(garbage_collect=False)
-                    continue
-                try:
-                    db = _db_float(orig, dec)
-                except ValueError as e:
-                    print(
-                        f"fixt unexplained diff: roundtrip shape for ds{i}/item_{j:04d}: {e}",
-                        flush=True,
-                    )
-                    unexplained += 1
-                    del latent, dec, orig
-                    flush(garbage_collect=False)
-                    continue
-                dbs.append(db)
-                _write_concat(
-                    orig,
-                    dec,
-                    os.path.join(
-                        concat_dir, f"item_{i}_{j:04d}_orig_vs_decoded.png"
-                    ),
-                )
-                concats += 1
-                rows.append(
-                    {
-                        "item": key,
-                        "latent_shape": list(state["latent"].shape),
-                        "latent_dtype": str(state["latent"].dtype),
-                        "roundtrip_db": db,
-                    }
-                )
-                del latent, dec, orig
-                flush(garbage_collect=False)
-
     total = len(manifest)
+
+    if args.skip_roundtrip:
+        fp32_ok = sum(
+            1
+            for row in manifest.values()
+            if row["dtypes"].get("latent") == "torch.float32"
+        )
+        print("fixt roundtrip skipped", flush=True)
+    else:
+        with torch.no_grad():
+            for i, ds in enumerate(datasets):
+                ds.dataset_config.load_image_when_caching_latents = True
+                for j, item in enumerate(_ordered_items(ds)):
+                    key = f"ds{i}/item_{j:04d}.safetensors"
+                    if key not in manifest:
+                        continue
+                    artifact = os.path.join(cache_dir, key)
+                    state, _ = _load_with_meta(artifact)
+                    latent = state.get("latent")
+                    if latent is None:
+                        print(
+                            f"fixt unexplained diff: no latent tensor for ds{i}/item_{j:04d}",
+                            flush=True,
+                        )
+                        unexplained += 1
+                        continue
+                    if str(latent.dtype) == "torch.float32":
+                        fp32_ok += 1
+                    if not torch.isfinite(latent).all():
+                        nonfinite += 1
+                        print(
+                            f"fixt unexplained diff: nonfinite latent for ds{i}/item_{j:04d}",
+                            flush=True,
+                        )
+                    if latent.dim() == 3:
+                        latent = latent.unsqueeze(0)
+                    latent = latent.to(device)
+                    dec = _plain(model.decode_latents(model._to_train_layout(latent)))
+                    dec = _canon_image(dec.detach().float().cpu())
+                    item.load_and_process_image(ds.transform, only_load_latents=False)
+                    orig = item.tensor
+                    orig = (
+                        _canon_image(orig.detach().float().cpu())
+                        if orig is not None
+                        else None
+                    )
+                    if dec is None or orig is None or tuple(dec.shape) != tuple(orig.shape):
+                        print(
+                            f"fixt unexplained diff: decode shape mismatch for ds{i}/item_{j:04d}",
+                            flush=True,
+                        )
+                        unexplained += 1
+                        del latent, dec, orig
+                        flush(garbage_collect=False)
+                        continue
+                    try:
+                        db = _db_float(orig, dec)
+                    except ValueError as e:
+                        print(
+                            f"fixt unexplained diff: roundtrip shape for ds{i}/item_{j:04d}: {e}",
+                            flush=True,
+                        )
+                        unexplained += 1
+                        del latent, dec, orig
+                        flush(garbage_collect=False)
+                        continue
+                    dbs.append(db)
+                    _write_concat(
+                        orig,
+                        dec,
+                        os.path.join(
+                            concat_dir, f"item_{i}_{j:04d}_orig_vs_decoded.png"
+                        ),
+                    )
+                    concats += 1
+                    rows.append(
+                        {
+                            "item": key,
+                            "latent_shape": list(state["latent"].shape),
+                            "latent_dtype": str(state["latent"].dtype),
+                            "roundtrip_db": db,
+                        }
+                    )
+                    del latent, dec, orig
+                    flush(garbage_collect=False)
+
     print(f"fixt latent dtype float32: {fp32_ok}/{total}", flush=True)
     if dbs:
         print(f"fixt roundtrip dB min {min(dbs)}", flush=True)
-    print(f"fixt concat written: {concats}", flush=True)
+    if not args.skip_roundtrip:
+        print(f"fixt concat written: {concats}", flush=True)
     print(
         "fixt encode stats: "
         f"wall_s={wall_s:.3f} "
@@ -323,7 +335,7 @@ def _encode(args):
 
     model.vae = None
     flush(garbage_collect=False)
-    if concats == 0 and total > 0:
+    if concats == 0 and total > 0 and not args.skip_roundtrip:
         print("fixt unexplained diff: no concat artifacts written", flush=True)
         return 1
     return 1 if unexplained else 0
@@ -497,6 +509,7 @@ def main():
     ap.add_argument("--arm", default="fp32")
     ap.add_argument("--run-a", default=None)
     ap.add_argument("--run-b", default=None)
+    ap.add_argument("--skip-roundtrip", action="store_true")
     args = ap.parse_args()
     os.makedirs(args.artifacts, exist_ok=True)
     if args.mode == "encode":
