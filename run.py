@@ -25,6 +25,15 @@ suppress_child_consoles()
 # must come before ANY torch or fastai imports
 # import toolkit.cuda_malloc
 
+# mixed-shape sampling transients fragment the caching allocator; expandable
+# segments keep large requests from needing one contiguous segment. An
+# explicit allocator setting in the environment wins.
+if (
+    "PYTORCH_ALLOC_CONF" not in os.environ
+    and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+):
+    os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+
 # turn off diffusers telemetry until I can figure out how to make it opt-in
 os.environ['DISABLE_TELEMETRY'] = 'YES'
 
