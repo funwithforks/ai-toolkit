@@ -534,7 +534,8 @@ class AutoEncoder(nn.Module, OstrisModelMixin):
             pi=self.ps[0],
             pj=self.ps[1],
         )
-        z = self.normalize(z)
+        # normalize and return canonical fp32 latents even under autocast encode
+        z = self.normalize(z.float())
         return z
 
     def decode(self, z: Tensor) -> Tensor:
