@@ -67,6 +67,7 @@ from toolkit.config_modules import SaveConfig, LoggingConfig, SampleConfig, Netw
     DecoratorConfig, MASK_MODEL_PASS_ORDER, CONTROL_PASS_ORDER, DEFAULT_VALIDATION_SIGMAS, \
     sanitize_metric_label
 from toolkit.validation_schedule import sigmas_from_schedule
+from toolkit.video_ingest.image_pixel_loader import _resize_lanczos
 from toolkit.control_generator import ControlGenerator
 from toolkit.logging_aitk import create_logger
 from toolkit.ragged import RaggedBatch, is_ragged
@@ -2079,31 +2080,31 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         divisibility = self.sd.get_bucket_divisibility()
 
-        image_list = []
-        for item in validation_items:
-            img = Image.open(item.image_path)
-            img = ImageOps.exif_transpose(img).convert('RGB')
-            # deterministic resize that keeps the aspect ratio, matches the pixel budget
-            # of the resolution and the bucket divisibility of the model
-            bucket = get_bucket_for_image_size(
-                img.width, img.height,
-                resolution=resolution,
-                divisibility=divisibility,
-            )
-            img = img.resize((bucket['width'], bucket['height']), Image.BICUBIC)
-            tensor = transforms.ToTensor()(img) * 2.0 - 1.0
-            image_list.append(tensor)
-
         fork_devices = [device] if device.type == 'cuda' else []
         with torch.no_grad(), torch.random.fork_rng(devices=fork_devices):
             # seed so the vae latent dist sampling is always identical
             torch.manual_seed(42)
             orig_vae_device = self.sd.vae.device
+            latent_list = []
             # images can have different aspect ratios so they are encoded one at a time
-            latent_list = [
-                self.sd.encode_images([image], device=device, dtype=dtype).to('cpu', dtype=torch.float32)
-                for image in image_list
-            ]
+            for item in validation_items:
+                img = Image.open(item.image_path)
+                img = ImageOps.exif_transpose(img).convert('RGB')
+                # deterministic resize that keeps the aspect ratio, matches the pixel budget
+                # of the resolution and the bucket divisibility of the model
+                bucket = get_bucket_for_image_size(
+                    img.width, img.height,
+                    resolution=resolution,
+                    divisibility=divisibility,
+                )
+                img = _resize_lanczos(img, bucket['width'], bucket['height'])
+                tensor = transforms.ToTensor()(img) * 2.0 - 1.0
+                latent = self.sd.encode_images(
+                    [tensor], device=device, dtype=dtype
+                ).to('cpu', dtype=torch.float32)
+                latent_list.append(latent)
+                del img, tensor, latent
+                flush(garbage_collect=False)
             self.sd.vae.to(orig_vae_device)
 
             # fixed noise per image, seeds start at 42 and increment for each image

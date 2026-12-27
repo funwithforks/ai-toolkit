@@ -53,7 +53,7 @@ class AutoEncoderSmallDecoderParams:
 
 
 def swish(x: Tensor) -> Tensor:
-    return x * torch.sigmoid(x)
+    return nn.functional.silu(x, inplace=True)
 
 
 class AttnBlock(nn.Module):
@@ -125,7 +125,9 @@ class ResnetBlock(nn.Module):
         if self.in_channels != self.out_channels:
             x = self.nin_shortcut(x)
 
-        return x + h
+        if torch.is_grad_enabled():
+            return x + h
+        return h.add_(x)
 
 
 class Downsample(nn.Module):
@@ -173,6 +175,7 @@ class Encoder(nn.Module):
         self.num_res_blocks = num_res_blocks
         self.resolution = resolution
         self.in_channels = in_channels
+        self.z_channels = z_channels
         # downsampling
         self.conv_in = nn.Conv2d(
             in_channels, self.ch, kernel_size=3, stride=1, padding=1
@@ -249,7 +252,12 @@ class Encoder(nn.Module):
         h = self.norm_out(h)
         h = swish(h)
         h = self.conv_out(h)
-        h = self.quant_conv(h)
+        # deterministic encode consumes only the mean half of the KL moments
+        h = nn.functional.conv2d(
+            h,
+            self.quant_conv.weight[: self.z_channels],
+            self.quant_conv.bias[: self.z_channels],
+        )
         return h
 
 
@@ -519,11 +527,9 @@ class AutoEncoder(nn.Module, OstrisModelMixin):
         return z * s + m
 
     def encode(self, x: Tensor) -> Tensor:
-        moments = self.encoder(x)
-        mean = torch.chunk(moments, 2, dim=1)[0]
-
+        z = self.encoder(x)
         z = rearrange(
-            mean,
+            z,
             "... c (i pi) (j pj)  -> ... (c pi pj) i j",
             pi=self.ps[0],
             pj=self.ps[1],
@@ -555,7 +561,10 @@ class AutoEncoder(nn.Module, OstrisModelMixin):
         """Images (C, H, W) in [-1, 1], or a stacked batch -> normalized latents
         (B, 128, H/16, W/16): encode(), i.e. 2x2-packed + BatchNorm normalized,
         the exact form the DiT consumes."""
-        batch = torch.stack([img.to(self.device, dtype=self.dtype) for img in image_list])
+        if isinstance(image_list, Tensor) and image_list.dim() == 4:
+            batch = image_list.to(self.device, dtype=self.dtype)
+        else:
+            batch = torch.stack([img.to(self.device, dtype=self.dtype) for img in image_list])
         z = self.encode(batch)
         return z if device is None and dtype is None else z.to(device, dtype=dtype)
 

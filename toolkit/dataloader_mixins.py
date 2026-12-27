@@ -2564,6 +2564,7 @@ class LatentCachingMixin:
                 bytearray(_json.dumps(meta).encode('utf-8')), dtype=torch.uint8
             )
             for i, control_path in enumerate(paths):
+                encoded = False
                 try:
                     img = Image.open(control_path)
                     img = exif_transpose(img).convert('RGB')
@@ -2578,13 +2579,18 @@ class LatentCachingMixin:
                     frames = (pixels * 2.0 - 1.0).unsqueeze(1).unsqueeze(0)
                     with torch.no_grad():
                         latent = self.sd.encode_control_reference(frames)
+                    encoded = True
                     # (1, C, T, h, w) -> (C, T, h, w), exactly what
                     # _build_condition stacks back up per reference index
                     state_dict[f'ctrl_latent_{i}'] = latent.squeeze(0).cpu()
+                    del latent, frames, pixels
                 except Exception as e:
                     print_acc(f"Error caching control reference {control_path}: {e}")
                     skipped = True
                     break
+                finally:
+                    if encoded:
+                        flush(garbage_collect=False)
             if skipped:
                 # an item whose reference latents cannot be cached is removed
                 # from the dataset, like a failed latent cache -- never a vae
@@ -2836,7 +2842,7 @@ class LatentCachingMixin:
                 latent = latent.map(lambda t: t.squeeze(0)) if isinstance(latent, DTO) else latent.squeeze(0)
                 if to_disk:
                     main_latent = latent.tensor if isinstance(latent, DTO) else latent
-                    state_dict['latent'] = main_latent.clone().detach().cpu()
+                    state_dict['latent'] = main_latent.detach().cpu()
                 if self.dataset_config.cache_tensors_to_disk:
                     # the decoded pixels + waveform ride in the cache file at
                     # full fp32 (the float-ingest output) -- models that need
@@ -2881,7 +2887,7 @@ class LatentCachingMixin:
                 with torch.no_grad():
                     first_frame_latent = self.sd.encode_images(first_frames).squeeze(0)
                 if to_disk:
-                    state_dict['first_frame_latent'] = first_frame_latent.clone().detach().cpu()
+                    state_dict['first_frame_latent'] = first_frame_latent.detach().cpu()
 
             # audio (video+audio models only — audio-only models already encoded above via encode_images).
             # Models with a second vae identity (audio_vae_id) do NOT write
@@ -2891,7 +2897,7 @@ class LatentCachingMixin:
                     and getattr(self.sd, 'audio_vae_id', None) is None):
                 audio_latent = self.sd.encode_audio([file_item.audio_data]).squeeze(0)
                 if to_disk:
-                    state_dict['audio_latent'] = audio_latent.clone().detach().cpu()
+                    state_dict['audio_latent'] = audio_latent.detach().cpu()
 
             if is_video:
                 state_dict['num_frames'] = torch.tensor(file_item.num_frames, dtype=torch.int32)
