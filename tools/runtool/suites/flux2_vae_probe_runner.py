@@ -419,6 +419,56 @@ def _compare(args):
         f"fixt diff: max={max_diff:.6g} mean={mean_diff:.6g} rel={rel:.6g}",
         flush=True,
     )
+
+    pixel_max = 0.0
+    pixel_sum = 0.0
+    pixel_n = 0
+    pixel_items = 0
+    concat_a = os.path.join(runs_root, ida, "artifacts", "concat")
+    concat_b = os.path.join(runs_root, idb, "artifacts", "concat")
+    if os.path.isdir(concat_a) and os.path.isdir(concat_b):
+        import numpy as np
+        from PIL import Image
+
+        names_a = sorted(
+            n for n in os.listdir(concat_a) if n.endswith("_orig_vs_decoded.png")
+        )
+        names_b = set(os.listdir(concat_b))
+        for name in names_a:
+            if name not in names_b:
+                print(
+                    f"fixt unexplained diff: concat present in only one arm: {name}",
+                    flush=True,
+                )
+                unexplained += 1
+                continue
+            ia = np.asarray(Image.open(os.path.join(concat_a, name)).convert("RGB"), dtype=np.float32)
+            ib = np.asarray(Image.open(os.path.join(concat_b, name)).convert("RGB"), dtype=np.float32)
+            if ia.shape != ib.shape:
+                print(
+                    f"fixt unexplained diff: concat shape mismatch {name}: {ia.shape} vs {ib.shape}",
+                    flush=True,
+                )
+                unexplained += 1
+                continue
+            half = ia.shape[1] // 2
+            da, db = ia[:, half:], ib[:, half:]
+            d = np.abs(da - db)
+            pixel_max = max(pixel_max, float(d.max()))
+            pixel_sum += float(d.sum())
+            pixel_n += int(d.size)
+            pixel_items += 1
+    pixel_mean = pixel_sum / pixel_n if pixel_n else 0.0
+    if pixel_mean > 0:
+        pixel_psnr = 10.0 * math.log10((255.0 * 255.0) / (pixel_mean * pixel_mean))
+    else:
+        pixel_psnr = 999.0 if pixel_items else None
+    if pixel_items:
+        print(
+            f"fixt pixel diff: max={pixel_max:.6g} mean={pixel_mean:.6g} psnr={pixel_psnr:.4g}",
+            flush=True,
+        )
+
     out = {
         "mode": "compare",
         "run_a": ida,
@@ -427,6 +477,10 @@ def _compare(args):
         "fixt_diff_max": round(max_diff, 8),
         "fixt_diff_mean": round(mean_diff, 10),
         "fixt_diff_max_rel": round(rel, 10),
+        "fixt_pixel_diff_max": round(pixel_max, 4),
+        "fixt_pixel_diff_mean": round(pixel_mean, 6),
+        "fixt_pixel_psnr_db": round(pixel_psnr, 3) if pixel_psnr is not None else None,
+        "fixt_pixel_items": pixel_items,
         "fixt_nonfinite": nonfinite,
         "rows": per_key,
     }

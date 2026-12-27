@@ -37,6 +37,9 @@ _METRICS = {
     "fixt_diff_max": "compare: max abs latent diff",
     "fixt_diff_mean": "compare: mean abs latent diff",
     "fixt_diff_max_rel": "compare: max abs diff / reference abs max",
+    "fixt_pixel_diff_max": "compare: max decoded pixel diff (0-255)",
+    "fixt_pixel_diff_mean": "compare: mean decoded pixel diff (0-255)",
+    "fixt_pixel_psnr_db": "compare: decoded pixel PSNR (dB)",
     "fixt_nonfinite": "compare: nonfinite tensor entries",
 }
 
@@ -119,6 +122,7 @@ _FIXT_MARKERS = {
     "fixt_roundtrip": r"fixt roundtrip dB min (?P<db>\S+)",
     "fixt_concat": r"fixt concat written: (?P<count>\d+)",
     "fixt_diff": r"fixt diff: max=(?P<max>\S+) mean=(?P<mean>\S+) rel=(?P<rel>\S+)",
+    "fixt_pixel_diff": r"fixt pixel diff: max=(?P<max>\S+) mean=(?P<mean>\S+) psnr=(?P<psnr>\S+)",
     "fixt_unexplained_diff": r"fixt unexplained diff: (?P<detail>.+)",
 }
 
