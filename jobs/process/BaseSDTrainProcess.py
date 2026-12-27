@@ -1381,9 +1381,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if batch.latents is not None:
                     latents = batch.latents.to(self.device_torch, dtype=dtype)
                     batch.latents = latents
-                    if getattr(batch, 'stripped_token_indices', None) is not None:
-                        batch.stripped_token_indices = (
-                            batch.stripped_token_indices.to(self.device_torch)
+                    if getattr(batch, 'token_subset_indices', None) is not None:
+                        batch.token_subset_indices = (
+                            batch.token_subset_indices.to(self.device_torch)
                         )
                 else:
                     # normalize to

@@ -2190,27 +2190,27 @@ class SDTrainer(BaseSDTrainProcess):
                         clip_images = batch.clip_image_tensor.to(self.device_torch, dtype=dtype).detach()
 
             mask_multiplier = torch.ones((b_count, 1, 1, 1), device=self.device_torch, dtype=dtype)
-            token_loss_weights = getattr(batch, 'token_loss_weights', None)
-            if token_loss_weights is not None:
+            token_subset_loss_weights = getattr(batch, 'token_subset_loss_weights', None)
+            if token_subset_loss_weights is not None:
                 with self.timer('get_mask_multiplier'):
-                    weights = token_loss_weights.to(
+                    weights = token_subset_loss_weights.to(
                         self.device_torch, dtype=torch.float32
                     ).detach()
                     if weights.shape[0] != b_count:
                         raise ValueError(
-                            f"token_loss_weights batch {weights.shape[0]} does not "
+                            f"token_subset_loss_weights batch {weights.shape[0]} does not "
                             f"match latents batch {b_count}"
                         )
                     token_slots = weights.shape[1]
                     if noisy_latents.shape[2] != 1 or noisy_latents.shape[3] != token_slots:
                         raise ValueError(
-                            "token_loss_weights only supports the token-subset "
+                            "token_subset_loss_weights only supports the token-subset "
                             f"latent shape (B, C, 1, {token_slots}), got "
                             f"{tuple(noisy_latents.shape)}"
                         )
                     denom = weights.sum(dim=1, keepdim=True)
                     if bool((denom <= 0).any()):
-                        raise ValueError("token_loss_weights has a sample with no weight")
+                        raise ValueError("token_subset_loss_weights has a sample with no weight")
                     weights = weights * (token_slots / denom)
                     mask_multiplier = weights.view(
                         weights.shape[0], 1, 1, token_slots

@@ -519,7 +519,7 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
         # birefnet loss masks and the inpaint packaging). The pass order is
         # static so every run generates identically.
         self.mask_model_requests: dict = {}
-        for source in (dataset_config.mask_source, dataset_config.strip_mask_source):
+        for source in (dataset_config.mask_source, dataset_config.strip_keep_mask_source):
             if source in MASK_MODEL_VALUES:
                 gen_types = self.mask_model_requests.setdefault(source, [])
                 if source not in gen_types:

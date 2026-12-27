@@ -114,6 +114,18 @@ export interface DatasetConfig {
   mask_path: string | null;
   invert_mask?: boolean;
   mask_min_value: number;
+  strip_latent_tokens?: boolean;
+  strip_keep_mask_source?: string | null;
+  strip_keep_mask_path?: string | null;
+  strip_keep_mask_floor?: number;
+  strip_keep_mask_threshold?: number;
+  strip_keep_mask_pooling?: 'max' | 'avg';
+  strip_background_keep_probability?: number;
+  strip_keep_all_probability?: number;
+  strip_anchor_corners?: boolean;
+  strip_anchor_border_stride?: number;
+  strip_anchor_grid_stride?: number;
+  strip_anchor_center_cross?: boolean;
   inpaint_source?: string | null;
   default_caption: string;
   caption_ext: string;

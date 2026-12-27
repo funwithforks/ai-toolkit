@@ -9,6 +9,8 @@ export const defaultDatasetConfig: DatasetConfig = {
   mask_path: null,
   invert_mask: false,
   mask_min_value: 0.5,
+  strip_latent_tokens: false,
+  strip_keep_all_probability: 0.05,
   inpaint_source: null,
   control_types: [],
   default_caption: '',

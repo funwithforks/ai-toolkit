@@ -68,12 +68,12 @@ def control_latent_sidecar_path(img_path: str, cache_id: str = None) -> str:
 
 def build_token_subset(latent, mask_tensor, dataset_config):
     """Select latent grid tokens in the dataloader from the dense latent and
-    the feature's strip mask. Returns (tokens, indices, grid, is_full)."""
+    the feature's keep mask. Returns (tokens, indices, grid, keep_all)."""
     if isinstance(latent, DTO):
         latent = latent.tensor
     if latent.ndim != 3:
         raise ValueError(
-            f"strip_tokens expects a 3-D (C, gh, gw) latent grid, got "
+            f"strip_latent_tokens expects a 3-D (C, gh, gw) latent grid, got "
             f"{tuple(latent.shape)}"
         )
     channels, gh, gw = latent.shape
@@ -84,30 +84,38 @@ def build_token_subset(latent, mask_tensor, dataset_config):
         mask = mask.unsqueeze(0)
     pooled_max = torch.nn.functional.adaptive_max_pool2d(mask, (gh, gw))[0, 0]
     pooled_avg = torch.nn.functional.adaptive_avg_pool2d(mask, (gh, gw))[0, 0]
-    decision = (
+    keep_region_score = (
         pooled_max
-        if dataset_config.strip_token_mask_pooling == 'max'
+        if dataset_config.strip_keep_mask_pooling == 'max'
         else pooled_avg
     )
-    protected = decision > float(dataset_config.strip_token_threshold)
-    is_full = bool(
-        torch.rand(()).item() < float(dataset_config.strip_token_full_probability)
+    keep_region_mask = keep_region_score > float(dataset_config.strip_keep_mask_threshold)
+    keep_all = bool(
+        torch.rand(()).item() < float(dataset_config.strip_keep_all_probability)
     )
-    if is_full:
-        keep = torch.ones((gh, gw), dtype=torch.bool)
+    if keep_all:
+        keep_cells = torch.ones((gh, gw), dtype=torch.bool)
     else:
-        keep = protected
-        bg_prob = float(dataset_config.strip_token_background_keep)
-        if bg_prob > 0.0:
-            bg_keep = (~protected) & (torch.rand((gh, gw)) < bg_prob)
-            keep = keep | bg_keep
-        if dataset_config.strip_token_keep_corners:
-            keep[0, 0] = True
-            keep[0, gw - 1] = True
-            keep[gh - 1, 0] = True
-            keep[gh - 1, gw - 1] = True
-        border_stride = int(getattr(dataset_config, 'strip_token_anchor_border_stride', 0))
-        grid_stride = int(getattr(dataset_config, 'strip_token_anchor_grid_stride', 0))
+        keep_cells = keep_region_mask
+        keep_background_probability = float(
+            dataset_config.strip_background_keep_probability
+        )
+        if keep_background_probability > 0.0:
+            random_background = (~keep_region_mask) & (
+                torch.rand((gh, gw)) < keep_background_probability
+            )
+            keep_cells = keep_cells | random_background
+        if dataset_config.strip_anchor_corners:
+            keep_cells[0, 0] = True
+            keep_cells[0, gw - 1] = True
+            keep_cells[gh - 1, 0] = True
+            keep_cells[gh - 1, gw - 1] = True
+        border_anchor_stride = int(
+            getattr(dataset_config, 'strip_anchor_border_stride', 0)
+        )
+        lattice_anchor_stride = int(
+            getattr(dataset_config, 'strip_anchor_grid_stride', 0)
+        )
 
         def _anchor_indices(length, stride):
             values = list(range(0, length, stride))
@@ -115,36 +123,38 @@ def build_token_subset(latent, mask_tensor, dataset_config):
                 values.append(length - 1)
             return torch.tensor(values, dtype=torch.long)
 
-        if border_stride > 0:
-            rows = _anchor_indices(gh, border_stride)
-            cols = _anchor_indices(gw, border_stride)
-            keep[0, cols] = True
-            keep[gh - 1, cols] = True
-            keep[rows, 0] = True
-            keep[rows, gw - 1] = True
-        if grid_stride > 0:
-            rows = _anchor_indices(gh, grid_stride)
-            cols = _anchor_indices(gw, grid_stride)
-            keep[rows[:, None], cols[None, :]] = True
-        if getattr(dataset_config, 'strip_token_anchor_rays', False):
-            if protected.any():
-                ys, xs = protected.nonzero(as_tuple=True)
-                cy = int((int(ys.min()) + int(ys.max())) // 2)
-                cx = int((int(xs.min()) + int(xs.max())) // 2)
+        if border_anchor_stride > 0:
+            border_rows = _anchor_indices(gh, border_anchor_stride)
+            border_cols = _anchor_indices(gw, border_anchor_stride)
+            keep_cells[0, border_cols] = True
+            keep_cells[gh - 1, border_cols] = True
+            keep_cells[border_rows, 0] = True
+            keep_cells[border_rows, gw - 1] = True
+        if lattice_anchor_stride > 0:
+            lattice_rows = _anchor_indices(gh, lattice_anchor_stride)
+            lattice_cols = _anchor_indices(gw, lattice_anchor_stride)
+            keep_cells[lattice_rows[:, None], lattice_cols[None, :]] = True
+        if getattr(dataset_config, 'strip_anchor_center_cross', False):
+            if keep_region_mask.any():
+                ys, xs = keep_region_mask.nonzero(as_tuple=True)
+                center_row = int((int(ys.min()) + int(ys.max())) // 2)
+                center_col = int((int(xs.min()) + int(xs.max())) // 2)
             else:
-                cy = gh // 2
-                cx = gw // 2
-            keep[cy, :] = True
-            keep[:, cx] = True
-        if not keep.any():
-            keep.reshape(-1)[int(decision.reshape(-1).argmax())] = True
-    indices = keep.reshape(-1).nonzero(as_tuple=False).reshape(-1).long()
+                center_row = gh // 2
+                center_col = gw // 2
+            keep_cells[center_row, :] = True
+            keep_cells[:, center_col] = True
+        if not keep_cells.any():
+            keep_cells.reshape(-1)[
+                int(keep_region_score.reshape(-1).argmax())
+            ] = True
+    indices = keep_cells.reshape(-1).nonzero(as_tuple=False).reshape(-1).long()
     tokens = (
         latent.permute(1, 2, 0)
         .reshape(gh * gw, channels)[indices]
         .contiguous()
     )
-    return tokens, indices, (int(gh), int(gw)), is_full
+    return tokens, indices, (int(gh), int(gw)), keep_all
 
 
 # -- phase-1 audio latent sidecars ----------------------------------------------
@@ -1848,7 +1858,7 @@ class MaskFileItemDTOMixin:
         self.mask_tensor: Union[torch.Tensor, None] = None
         self.use_alpha_as_mask: bool = False
         self.has_strip_mask_image = False
-        self.strip_mask_path: Union[str, None] = None
+        self.strip_keep_mask_path: Union[str, None] = None
         self.strip_use_alpha_as_mask: bool = False
         dataset_config: 'DatasetConfig' = kwargs.get('dataset_config', None)
         self.mask_min_value = dataset_config.mask_min_value
@@ -1876,27 +1886,27 @@ class MaskFileItemDTOMixin:
                     self.mask_path = os.path.join(dataset_config.mask_path, file_name_no_ext + ext)
                     self.has_mask_image = True
                     break
-        if dataset_config.strip_tokens:
-            if dataset_config.strip_mask_source == 'alpha':
+        if dataset_config.strip_latent_tokens:
+            if dataset_config.strip_keep_mask_source == 'alpha':
                 self.strip_use_alpha_as_mask = True
-                self.strip_mask_path = img_path
+                self.strip_keep_mask_path = img_path
                 self.has_strip_mask_image = True
-            elif dataset_config.strip_mask_source is not None:
+            elif dataset_config.strip_keep_mask_source is not None:
                 mask_dir = os.path.join(
-                    os.path.dirname(img_path), '_masks', dataset_config.strip_mask_source)
+                    os.path.dirname(img_path), '_masks', dataset_config.strip_keep_mask_source)
                 for ext in img_ext_list:
                     candidate = os.path.join(mask_dir, file_name_no_ext + ext)
                     if os.path.exists(candidate):
-                        self.strip_mask_path = candidate
+                        self.strip_keep_mask_path = candidate
                         self.has_strip_mask_image = True
                         break
-            elif dataset_config.strip_mask_path is not None:
+            elif dataset_config.strip_keep_mask_path is not None:
                 for ext in img_ext_list:
                     candidate = os.path.join(
-                        dataset_config.strip_mask_path, file_name_no_ext + ext
+                        dataset_config.strip_keep_mask_path, file_name_no_ext + ext
                     )
                     if os.path.exists(candidate):
-                        self.strip_mask_path = candidate
+                        self.strip_keep_mask_path = candidate
                         self.has_strip_mask_image = True
                         break
 
@@ -1994,17 +2004,17 @@ class MaskFileItemDTOMixin:
         )
 
     def mask_tensor_for_token_strip(self: 'FileItemDTO'):
-        if not self.strip_mask_path:
+        if not self.strip_keep_mask_path:
             raise ValueError(
-                "strip_tokens needs a strip mask, but no strip mask path was "
-                "resolved; set strip_mask_source or strip_mask_path and run "
+                "strip_latent_tokens needs a strip mask, but no strip mask path was "
+                "resolved; set strip_keep_mask_source or strip_keep_mask_path and run "
                 "phase 1 to generate it"
             )
         return self._load_processed_mask_tensor(
-            mask_path=self.strip_mask_path,
+            mask_path=self.strip_keep_mask_path,
             use_alpha=self.strip_use_alpha_as_mask,
             random_blur=False,
-            value_min=self.dataset_config.strip_mask_min_value,
+            value_min=self.dataset_config.strip_keep_mask_floor,
         )
 
     def cleanup_mask(self: 'FileItemDTO'):
@@ -3717,8 +3727,8 @@ class ControlCachingMixin:
             if self.dataset_config.mask_source == gen_type:
                 file_item.mask_path = control_path
                 file_item.has_mask_image = True
-            if self.dataset_config.strip_mask_source == gen_type:
-                file_item.strip_mask_path = control_path
+            if self.dataset_config.strip_keep_mask_source == gen_type:
+                file_item.strip_keep_mask_path = control_path
                 file_item.has_strip_mask_image = True
         else:
             if file_item.control_path is None:

@@ -258,10 +258,9 @@ class DataLoaderBatchDTO:
             is_latents_cached = self.file_items[0].is_latent_cached
             self.tensor: Union[torch.Tensor, None] = None
             self.latents: Union[torch.Tensor, None] = None
-            self.stripped_token_indices: Union[torch.Tensor, None] = None
-            self.stripped_token_grid: Union[tuple, None] = None
-            self.stripped_token_valid: Union[torch.Tensor, None] = None
-            self.token_loss_weights: Union[torch.Tensor, None] = None
+            self.token_subset_indices: Union[torch.Tensor, None] = None
+            self.token_subset_grid: Union[tuple, None] = None
+            self.token_subset_loss_weights: Union[torch.Tensor, None] = None
             self.control_tensor: Union[torch.Tensor, None] = None
             self.control_tensor_list: Union[List[List[torch.Tensor]], None] = None
             self.control_latent_list: Union[List[List[torch.Tensor]], None] = None
@@ -330,29 +329,29 @@ class DataLoaderBatchDTO:
                     )
             # if we have encoded latents, we concatenate them
             self.latents: Union[torch.Tensor, None] = None
-            strip_flags = [
-                bool(getattr(x.dataset_config, "strip_tokens", False))
+            token_subset_flags = [
+                bool(getattr(x.dataset_config, "strip_latent_tokens", False))
                 for x in self.file_items
             ]
-            if any(strip_flags):
+            if any(token_subset_flags):
                 if is_ragged_batch:
                     raise ValueError(
-                        "strip_tokens does not support ragged_batches"
+                        "strip_latent_tokens does not support ragged_batches"
                     )
-                if not all(strip_flags):
+                if not all(token_subset_flags):
                     raise ValueError(
-                        "strip_tokens must be enabled for every item in the batch"
+                        "strip_latent_tokens must be enabled for every item in the batch"
                     )
                 if not is_latents_cached:
                     raise ValueError(
-                        "strip_tokens requires cached latents (cache_latents or cache_latents_to_disk)"
+                        "strip_latent_tokens requires cached latents (cache_latents or cache_latents_to_disk)"
                     )
-                stripped = []
+                subset_items = []
                 for x in self.file_items:
                     latent = x.get_latent()
-                    mask = x.mask_tensor_for_token_strip()
-                    tokens, indices, grid, is_full = build_token_subset(
-                        latent, mask, x.dataset_config
+                    keep_mask = x.mask_tensor_for_token_strip()
+                    tokens, indices, grid, keep_all = build_token_subset(
+                        latent, keep_mask, x.dataset_config
                     )
                     if getattr(x, "masked_loss_enabled", True) and x.mask_tensor is not None:
                         loss_mask = x.mask_tensor.float()
@@ -364,41 +363,42 @@ class DataLoaderBatchDTO:
                         weights = grid_weights[indices].float()
                     else:
                         weights = torch.ones(indices.shape[0], dtype=torch.float32)
-                    stripped.append(
+                    subset_items.append(
                         {"tokens": tokens, "indices": indices, "weights": weights,
-                         "grid": grid, "full": is_full}
+                         "grid": grid, "keep_all": keep_all}
                     )
-                grids = {tuple(a["grid"]) for a in stripped}
+                grids = {tuple(a["grid"]) for a in subset_items}
                 if len(grids) != 1:
                     raise ValueError(
                         f"token subset grids differ across the batch: {sorted(grids)}"
                     )
                 grid = grids.pop()
-                tokens_dtype = stripped[0]["tokens"].dtype
-                channels = stripped[0]["tokens"].shape[1]
-                batch_size = len(stripped)
-                max_tokens = max(a["tokens"].shape[0] for a in stripped)
+                tokens_dtype = subset_items[0]["tokens"].dtype
+                channels = subset_items[0]["tokens"].shape[1]
+                batch_size = len(subset_items)
+                max_tokens = max(a["tokens"].shape[0] for a in subset_items)
                 latent = torch.zeros(
                     (batch_size, channels, 1, max_tokens), dtype=tokens_dtype
                 )
                 indices = torch.full(
                     (batch_size, max_tokens), -1, dtype=torch.long
                 )
-                valid = torch.zeros((batch_size, max_tokens), dtype=torch.bool)
+                token_valid_mask = torch.zeros(
+                    (batch_size, max_tokens), dtype=torch.bool
+                )
                 weights = torch.zeros(
                     (batch_size, max_tokens), dtype=torch.float32
                 )
-                for i, art in enumerate(stripped):
-                    n = art["tokens"].shape[0]
-                    latent[i, :, 0, :n] = art["tokens"].t().to(tokens_dtype)
-                    indices[i, :n] = art["indices"].to(torch.long)
-                    valid[i, :n] = True
-                    weights[i, :n] = art["weights"].to(torch.float32)
+                for i, item in enumerate(subset_items):
+                    n = item["tokens"].shape[0]
+                    latent[i, :, 0, :n] = item["tokens"].t().to(tokens_dtype)
+                    indices[i, :n] = item["indices"].to(torch.long)
+                    token_valid_mask[i, :n] = True
+                    weights[i, :n] = item["weights"].to(torch.float32)
                 self.latents = latent
-                self.stripped_token_indices = indices
-                self.stripped_token_grid = grid
-                self.stripped_token_valid = valid
-                self.token_loss_weights = weights * valid.float()
+                self.token_subset_indices = indices
+                self.token_subset_grid = grid
+                self.token_subset_loss_weights = weights * token_valid_mask.float()
             elif is_latents_cached and is_ragged_batch:
                 # per-item latents, never concatenated. get_latent still
                 # triggers the disk load, same as the stacked path.

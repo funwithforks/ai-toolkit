@@ -599,12 +599,12 @@ class Ideogram46Model(Ideogram4Model):
             ref_tokens=ref_tokens,
             ref_grids=ref_grids,
             text_lengths=[f.shape[0] for f in features],
-            image_token_indices=(
-                getattr(batch, "stripped_token_indices", None)
+            image_token_subset_indices=(
+                getattr(batch, "token_subset_indices", None)
                 if batch is not None else None
             ),
-            image_token_grid=(
-                getattr(batch, "stripped_token_grid", None)
+            image_token_subset_grid=(
+                getattr(batch, "token_subset_grid", None)
                 if batch is not None else None
             ),
         )

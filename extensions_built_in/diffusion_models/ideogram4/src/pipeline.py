@@ -240,8 +240,8 @@ def _pack_cond_and_image(
     ref_grids,
     token_dtype: torch.dtype,
     text_lengths: Optional[List[int]] = None,
-    image_token_indices: Optional[torch.Tensor] = None,
-    image_token_grid: Optional[tuple[int, int]] = None,
+    image_token_subset_indices: Optional[torch.Tensor] = None,
+    image_token_subset_grid: Optional[tuple[int, int]] = None,
 ):
     """Build the step-invariant pack tensors (everything except the image
     region of ``x``): x (image rows zero), llm_full, indicator, segment_ids,
@@ -291,17 +291,17 @@ def _pack_cond_and_image(
     text_pos = (text_mask_long.cumsum(dim=-1) - 1).clamp(min=0)  # (B, Lt)
     text_pos_3d = text_pos.unsqueeze(-1).expand(-1, -1, 3)
 
-    if image_token_indices is not None:
-        if image_token_grid is None:
-            raise ValueError("image_token_indices requires image_token_grid")
-        if image_token_indices.shape != (b, num_image_tokens):
+    if image_token_subset_indices is not None:
+        if image_token_subset_grid is None:
+            raise ValueError("image_token_subset_indices requires image_token_subset_grid")
+        if image_token_subset_indices.shape != (b, num_image_tokens):
             raise ValueError(
-                f"image_token_indices shape {tuple(image_token_indices.shape)} "
+                f"image_token_subset_indices shape {tuple(image_token_subset_indices.shape)} "
                 f"does not match {(b, num_image_tokens)}"
             )
-        grid_h, grid_w = image_token_grid
-        valid_image = image_token_indices >= 0
-        safe_indices = image_token_indices.clamp(min=0)
+        grid_h, grid_w = image_token_subset_grid
+        valid_image = image_token_subset_indices >= 0
+        safe_indices = image_token_subset_indices.clamp(min=0)
         h_idx = safe_indices // grid_w
         w_idx = safe_indices % grid_w
         t_idx = torch.zeros_like(h_idx)
@@ -399,8 +399,8 @@ def predict_velocity(
     ref_grids: Optional[List[List[tuple[int, int]]]] = None,
     ctx: Optional[dict] = None,
     text_lengths: Optional[List[int]] = None,
-    image_token_indices: Optional[torch.Tensor] = None,
-    image_token_grid: Optional[tuple[int, int]] = None,
+    image_token_subset_indices: Optional[torch.Tensor] = None,
+    image_token_subset_grid: Optional[tuple[int, int]] = None,
 ) -> torch.Tensor:
     """Run the transformer on the packed [text | references | image] sequence.
 
@@ -433,8 +433,8 @@ def predict_velocity(
             transformer, b, c, gh, gw,
             llm_features, text_mask, ref_tokens, ref_grids,
             image_tokens.dtype, text_lengths=text_lengths,
-            image_token_indices=image_token_indices,
-            image_token_grid=image_token_grid,
+            image_token_subset_indices=image_token_subset_indices,
+            image_token_subset_grid=image_token_subset_grid,
         )
     elif (
         llm_features is not ctx["src_features"]

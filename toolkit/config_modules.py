@@ -1225,45 +1225,46 @@ class DatasetConfig:
         # Masked token stripping: a feature-owned mask source/path selects the
         # protected region; background tokens are stripped or randomly retained
         # per fetch in the dataloader. Separate from the loss-mask flags above.
-        self.strip_tokens: bool = bool(kwargs.get('strip_tokens', False))
-        self.strip_mask_source: Union[str, None] = kwargs.get('strip_mask_source', None)
-        self.strip_mask_path: Union[str, None] = kwargs.get('strip_mask_path', None)
-        self.strip_mask_min_value: float = float(kwargs.get('strip_mask_min_value', 0.3))
-        self.strip_token_threshold: float = float(kwargs.get('strip_token_threshold', 0.5))
-        self.strip_token_mask_pooling: str = kwargs.get('strip_token_mask_pooling', 'max')
-        self.strip_token_background_keep: float = float(kwargs.get('strip_token_background_keep', 0.05))
-        self.strip_token_full_probability: float = float(kwargs.get('strip_token_full_probability', 0.05))
-        self.strip_token_keep_corners: bool = bool(kwargs.get('strip_token_keep_corners', False))
-        self.strip_token_anchor_border_stride: int = int(kwargs.get('strip_token_anchor_border_stride', 0))
-        self.strip_token_anchor_grid_stride: int = int(kwargs.get('strip_token_anchor_grid_stride', 0))
-        self.strip_token_anchor_rays: bool = bool(kwargs.get('strip_token_anchor_rays', False))
-        if self.strip_mask_source is not None and self.strip_mask_source not in MASK_SOURCE_VALUES:
+        strip_enabled = bool(kwargs.get('strip_latent_tokens', False))
+        self.strip_latent_tokens: bool = strip_enabled
+        self.strip_keep_mask_source: Union[str, None] = kwargs.get('strip_keep_mask_source', None)
+        self.strip_keep_mask_path: Union[str, None] = kwargs.get('strip_keep_mask_path', None)
+        self.strip_keep_mask_floor: float = float(kwargs.get('strip_keep_mask_floor', 0.3))
+        self.strip_keep_mask_threshold: float = float(kwargs.get('strip_keep_mask_threshold', 0.5))
+        self.strip_keep_mask_pooling: str = kwargs.get('strip_keep_mask_pooling', 'max')
+        self.strip_background_keep_probability: float = float(kwargs.get('strip_background_keep_probability', 0.05))
+        self.strip_keep_all_probability: float = float(kwargs.get('strip_keep_all_probability', 0.05))
+        self.strip_anchor_corners: bool = bool(kwargs.get('strip_anchor_corners', strip_enabled))
+        self.strip_anchor_border_stride: int = int(kwargs.get('strip_anchor_border_stride', 8 if strip_enabled else 0))
+        self.strip_anchor_grid_stride: int = int(kwargs.get('strip_anchor_grid_stride', 0))
+        self.strip_anchor_center_cross: bool = bool(kwargs.get('strip_anchor_center_cross', strip_enabled))
+        if self.strip_keep_mask_source is not None and self.strip_keep_mask_source not in MASK_SOURCE_VALUES:
             raise ValueError(
-                f"dataset config: strip_mask_source must be one of {MASK_SOURCE_VALUES} or None, got {self.strip_mask_source!r}"
+                f"dataset config: strip_keep_mask_source must be one of {MASK_SOURCE_VALUES} or None, got {self.strip_keep_mask_source!r}"
             )
-        if self.strip_token_mask_pooling not in ('max', 'avg'):
+        if self.strip_keep_mask_pooling not in ('max', 'avg'):
             raise ValueError(
-                f"dataset config: strip_token_mask_pooling must be 'max' or 'avg', got {self.strip_token_mask_pooling!r}"
+                f"dataset config: strip_keep_mask_pooling must be 'max' or 'avg', got {self.strip_keep_mask_pooling!r}"
             )
-        if not 0.0 <= self.strip_token_background_keep <= 1.0:
+        if not 0.0 <= self.strip_background_keep_probability <= 1.0:
             raise ValueError(
-                f"dataset config: strip_token_background_keep must be in [0, 1], got {self.strip_token_background_keep!r}"
+                f"dataset config: strip_background_keep_probability must be in [0, 1], got {self.strip_background_keep_probability!r}"
             )
-        if not 0.0 <= self.strip_token_full_probability <= 1.0:
+        if not 0.0 <= self.strip_keep_all_probability <= 1.0:
             raise ValueError(
-                f"dataset config: strip_token_full_probability must be in [0, 1], got {self.strip_token_full_probability!r}"
+                f"dataset config: strip_keep_all_probability must be in [0, 1], got {self.strip_keep_all_probability!r}"
             )
-        if self.strip_token_anchor_border_stride < 0:
+        if self.strip_anchor_border_stride < 0:
             raise ValueError(
-                f"dataset config: strip_token_anchor_border_stride must be >= 0, got {self.strip_token_anchor_border_stride!r}"
+                f"dataset config: strip_anchor_border_stride must be >= 0, got {self.strip_anchor_border_stride!r}"
             )
-        if self.strip_token_anchor_grid_stride < 0:
+        if self.strip_anchor_grid_stride < 0:
             raise ValueError(
-                f"dataset config: strip_token_anchor_grid_stride must be >= 0, got {self.strip_token_anchor_grid_stride!r}"
+                f"dataset config: strip_anchor_grid_stride must be >= 0, got {self.strip_anchor_grid_stride!r}"
             )
-        if self.strip_tokens and self.strip_mask_source is None and self.strip_mask_path is None:
+        if self.strip_latent_tokens and self.strip_keep_mask_source is None and self.strip_keep_mask_path is None:
             raise ValueError(
-                "dataset config: strip_tokens requires strip_mask_source or strip_mask_path"
+                "dataset config: strip_latent_tokens requires strip_keep_mask_source or strip_keep_mask_path"
             )
         # whether this dataset's caches (target latents, control reference
         # sidecars, control-aware text-embed keys) judge content by
@@ -1313,9 +1314,9 @@ class DatasetConfig:
             print(f"WARNING: Augments are not supported with caching latents. Setting cache_latents to False")
             self.cache_latents = False
             self.cache_latents_to_disk = False
-        if self.strip_tokens and not (self.cache_latents or self.cache_latents_to_disk):
+        if self.strip_latent_tokens and not (self.cache_latents or self.cache_latents_to_disk):
             raise ValueError(
-                "dataset config: strip_tokens requires cache_latents or cache_latents_to_disk"
+                "dataset config: strip_latent_tokens requires cache_latents or cache_latents_to_disk"
             )
 
         # legacy compatability

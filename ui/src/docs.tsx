@@ -344,6 +344,30 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'datasets.strip_latent_tokens': {
+    title: 'Strip Latent Tokens',
+    description: (
+      <>
+        Enables training on a reduced set of latent tokens. Tokens in the protected mask region are kept; background
+        tokens are mostly stripped or randomly retained. The latent and mask caches stay normal; token selection runs
+        per fetch in the dataloader. Requires cached latents and a strip mask source.
+        <br />
+        <br />
+        When enabled, spatial anchors default to frame corners on, frame border spacing 8, and the character-centered
+        cross on. These anchors use real latent tokens at frame locations and need no extra inference code.
+      </>
+    ),
+  },
+  'datasets.strip_keep_all_probability': {
+    title: 'Keep All Tokens Probability',
+    description: (
+      <>
+        Probability per training sample and fetch of skipping stripping and keeping every token for that sample. This
+        gives the model occasional full-grid dense examples for layout and background context. Default 0.05. At high
+        resolutions a full-token sample uses much more memory than a stripped sample.
+      </>
+    ),
+  },
   'datasets.auto_frame_count': {
     title: 'Auto Frame Count',
     description: (

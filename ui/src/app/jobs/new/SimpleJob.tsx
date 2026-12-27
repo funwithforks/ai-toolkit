@@ -1402,6 +1402,40 @@ export default function SimpleJob({
                           />
                         </>
                       )}
+                      <div className="pt-2">
+                        <Checkbox
+                          label="Strip Latent Tokens"
+                          docKey="datasets.strip_latent_tokens"
+                          checked={dataset.strip_latent_tokens || false}
+                          onChange={value => {
+                            const next = objectCopy(dataset);
+                            next.strip_latent_tokens = value;
+                            if (value) {
+                              if (!next.strip_keep_mask_source && !next.strip_keep_mask_path) {
+                                next.strip_keep_mask_source = next.mask_source || 'sapiens2';
+                              }
+                              if (next.strip_keep_all_probability == null) {
+                                next.strip_keep_all_probability = 0.05;
+                              }
+                            }
+                            const datasets = [...jobConfig.config.process[0].datasets];
+                            datasets[i] = next;
+                            setJobConfig(datasets, 'config.process[0].datasets');
+                          }}
+                        />
+                      </div>
+                      {dataset.strip_latent_tokens && (
+                        <NumberInput
+                          label="Keep All Tokens Probability"
+                          docKey="datasets.strip_keep_all_probability"
+                          value={dataset.strip_keep_all_probability ?? 0.05}
+                          min={0}
+                          max={1}
+                          onChange={value =>
+                            setJobConfig(value, `config.process[0].datasets[${i}].strip_keep_all_probability`)
+                          }
+                        />
+                      )}
                       {modelArch?.additionalSections?.includes('datasets.inpaint_source') && (
                         <Checkbox
                           label="Inpaint Masks"
