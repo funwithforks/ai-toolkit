@@ -58,6 +58,101 @@ def swish(x: Tensor) -> Tensor:
     return nn.functional.silu(x, inplace=True)
 
 
+_BAND_TARGET_PIXELS = 2_000_000
+_NORM_BAND_TARGET_PIXELS = 1_000_000
+_BAND_MIN_INPUT_BYTES = 1 << 30
+
+
+def _group_norm_silu(norm: nn.GroupNorm, x: Tensor) -> Tensor:
+    if (
+        x.device.type != "cuda"
+        or x.dim() != 4
+        or x.dtype not in (torch.float16, torch.bfloat16)
+        or x.numel() * x.element_size() <= _BAND_MIN_INPUT_BYTES
+    ):
+        return swish(norm(x))
+    b, c, h, w = x.shape
+    g = norm.num_groups
+    cpg = c // g
+    band_h = max(16, min(h, _NORM_BAND_TARGET_PIXELS // w))
+    if band_h >= h:
+        return swish(norm(x))
+    sums = torch.zeros((b, g), dtype=torch.float64, device=x.device)
+    sumsq = torch.zeros((b, g), dtype=torch.float64, device=x.device)
+    for r0 in range(0, h, band_h):
+        r1 = min(h, r0 + band_h)
+        xb = x[:, :, r0:r1, :].to(torch.float32).contiguous()
+        xb = xb.view(b, g, cpg, r1 - r0, w)
+        sums += xb.sum(dim=(2, 3, 4), dtype=torch.float64)
+        sumsq += xb.square().sum(dim=(2, 3, 4), dtype=torch.float64)
+    count = cpg * h * w
+    mean = (sums / count).to(torch.float32).view(b, g, 1, 1, 1)
+    var = (sumsq / count) - (sums / count).square()
+    inv_std = torch.rsqrt(var + norm.eps).to(torch.float32).view(b, g, 1, 1, 1)
+    weight = (
+        norm.weight.to(torch.float32).view(1, g, cpg, 1, 1)
+        if norm.weight is not None
+        else None
+    )
+    bias = (
+        norm.bias.to(torch.float32).view(1, g, cpg, 1, 1)
+        if norm.bias is not None
+        else None
+    )
+    out = torch.empty_like(x)
+    for r0 in range(0, h, band_h):
+        r1 = min(h, r0 + band_h)
+        xb = x[:, :, r0:r1, :].to(torch.float32).contiguous()
+        xb = xb.view(b, g, cpg, r1 - r0, w)
+        y = (xb - mean) * inv_std
+        if weight is not None:
+            y = y * weight + bias
+        y = nn.functional.silu(y, inplace=True)
+        out[:, :, r0:r1, :] = y.view(b, c, r1 - r0, w).to(x.dtype)
+    return out
+
+
+def _conv2d_banded(conv: nn.Conv2d, x: Tensor) -> Tensor:
+    if (
+        x.device.type != "cuda"
+        or x.dim() != 4
+        or conv.kernel_size != (3, 3)
+        or conv.stride != (1, 1)
+        or conv.padding != (1, 1)
+        or conv.dilation != (1, 1)
+        or conv.groups != 1
+        or conv.padding_mode != "zeros"
+        or x.numel() * x.element_size() <= _BAND_MIN_INPUT_BYTES
+    ):
+        return conv(x)
+    b, _, h, w = x.shape
+    band_h = max(64, min(h, _BAND_TARGET_PIXELS // w))
+    if band_h >= h:
+        return conv(x)
+    out = None
+    for r0 in range(0, h, band_h):
+        r1 = min(h, r0 + band_h)
+        top = max(0, r0 - 1)
+        bot = min(h, r1 + 1)
+        xb = x[:, :, top:bot, :]
+        pad_y = (1 if r0 == 0 else 0, 1 if r1 == h else 0)
+        if pad_y != (0, 0):
+            xb = nn.functional.pad(xb, (0, 0, pad_y[0], pad_y[1]))
+        y = nn.functional.conv2d(
+            xb,
+            conv.weight,
+            conv.bias,
+            stride=conv.stride,
+            padding=(0, 1),
+            dilation=conv.dilation,
+            groups=conv.groups,
+        )
+        if out is None:
+            out = torch.empty((b, y.shape[1], h, w), dtype=y.dtype, device=x.device)
+        out[:, :, r0:r1, :] = y
+    return out
+
+
 _ENCODE_FP32_ENV = "FLUX2_VAE_ENC_FP32"
 
 
@@ -129,13 +224,11 @@ class ResnetBlock(nn.Module):
 
     def forward(self, x):
         h = x
-        h = self.norm1(h)
-        h = swish(h)
-        h = self.conv1(h)
+        h = _group_norm_silu(self.norm1, h)
+        h = _conv2d_banded(self.conv1, h)
 
-        h = self.norm2(h)
-        h = swish(h)
-        h = self.conv2(h)
+        h = _group_norm_silu(self.norm2, h)
+        h = _conv2d_banded(self.conv2, h)
 
         if self.in_channels != self.out_channels:
             x = self.nin_shortcut(x)
