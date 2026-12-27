@@ -33,6 +33,10 @@ _METRICS = {
     "encode_peak_cuda_mb": "peak CUDA allocated during encode pass (MiB)",
     "encode_peak_delta_mb": "peak CUDA allocated above post-load baseline (MiB)",
     "encode_peak_reserved_mb": "peak CUDA reserved during encode pass (MiB)",
+    "decode_wall_s": "decode roundtrip wall time (s)",
+    "decode_peak_cuda_mb": "peak CUDA allocated during decode pass (MiB)",
+    "decode_peak_delta_mb": "peak CUDA allocated above post-encode baseline (MiB)",
+    "decode_peak_reserved_mb": "peak CUDA reserved during decode pass (MiB)",
     "roundtrip_db_min": "minimum encode/decode roundtrip dB across fixtures",
     "fixt_diff_max": "compare: max abs latent diff",
     "fixt_diff_mean": "compare: mean abs latent diff",
@@ -108,7 +112,7 @@ def _spawn(paths, params, manifest, cfg_path, job_dir):
         "--artifacts", paths.artifacts,
     ]
     if params["mode"] == "encode":
-        argv += ["--arm", params["arm"]]
+        argv += ["--arm", params["arm"], "--decode-arm", params["decode"]]
         if not params.get("roundtrip", True):
             argv += ["--skip-roundtrip"]
     else:
@@ -150,6 +154,12 @@ _kit = TrainerKit(
             "bool",
             default=True,
             desc="encode: decode cache latents and write roundtrip artifacts",
+        ),
+        "decode": Param(
+            "enum",
+            default="fp32",
+            choices=("fp32", "fp16"),
+            desc="roundtrip decode precision arm",
         ),
     },
     extra_markers=_FIXT_MARKERS,

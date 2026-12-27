@@ -58,25 +58,33 @@ def swish(x: Tensor) -> Tensor:
     return nn.functional.silu(x, inplace=True)
 
 
-_BAND_TARGET_PIXELS = 2_000_000
 _NORM_BAND_TARGET_PIXELS = 1_000_000
+_BAND_TARGET_BYTES = 512 << 20
 _BAND_MIN_INPUT_BYTES = 1 << 30
 
 
-def _group_norm_silu(norm: nn.GroupNorm, x: Tensor) -> Tensor:
-    if (
-        x.device.type != "cuda"
-        or x.dim() != 4
-        or x.dtype not in (torch.float16, torch.bfloat16)
-        or x.numel() * x.element_size() <= _BAND_MIN_INPUT_BYTES
-    ):
-        return swish(norm(x))
+def _band_h_for_bytes(h, w, channels, floor=32):
+    bytes_per_row = max(1, w * channels * 4)
+    return max(floor, min(h, _BAND_TARGET_BYTES // bytes_per_row))
+
+
+def _conv_band_compatible(conv: nn.Conv2d) -> bool:
+    return (
+        (
+            (conv.kernel_size == (3, 3) and conv.padding == (1, 1))
+            or (conv.kernel_size == (1, 1) and conv.padding == (0, 0))
+        )
+        and conv.stride == (1, 1)
+        and conv.dilation == (1, 1)
+        and conv.groups == 1
+        and conv.padding_mode == "zeros"
+    )
+
+
+def _group_norm_stats(norm: nn.GroupNorm, x: Tensor, band_h: int):
     b, c, h, w = x.shape
     g = norm.num_groups
     cpg = c // g
-    band_h = max(16, min(h, _NORM_BAND_TARGET_PIXELS // w))
-    if band_h >= h:
-        return swish(norm(x))
     sums = torch.zeros((b, g), dtype=torch.float64, device=x.device)
     sumsq = torch.zeros((b, g), dtype=torch.float64, device=x.device)
     for r0 in range(0, h, band_h):
@@ -99,16 +107,38 @@ def _group_norm_silu(norm: nn.GroupNorm, x: Tensor) -> Tensor:
         if norm.bias is not None
         else None
     )
+    return g, cpg, mean, inv_std, weight, bias
+
+
+def _norm_silu_band(xb, g, cpg, mean, inv_std, weight, bias):
+    b, c, bh, w = xb.shape
+    y = xb.view(b, g, cpg, bh, w)
+    y = (y - mean) * inv_std
+    if weight is not None:
+        y = y * weight + bias
+    return nn.functional.silu(y, inplace=True)
+
+
+def _group_norm_silu(norm: nn.GroupNorm, x: Tensor) -> Tensor:
+    if (
+        x.device.type != "cuda"
+        or x.dim() != 4
+        or x.dtype not in (torch.float16, torch.bfloat16)
+        or x.numel() * x.element_size() < _BAND_MIN_INPUT_BYTES
+    ):
+        return swish(norm(x))
+    b, c, h, w = x.shape
+    band_h = max(16, min(h, _NORM_BAND_TARGET_PIXELS // w))
+    if band_h >= h:
+        return swish(norm(x))
+    g, cpg, mean, inv_std, weight, bias = _group_norm_stats(norm, x, band_h)
     out = torch.empty_like(x)
     for r0 in range(0, h, band_h):
         r1 = min(h, r0 + band_h)
         xb = x[:, :, r0:r1, :].to(torch.float32).contiguous()
-        xb = xb.view(b, g, cpg, r1 - r0, w)
-        y = (xb - mean) * inv_std
-        if weight is not None:
-            y = y * weight + bias
-        y = nn.functional.silu(y, inplace=True)
+        y = _norm_silu_band(xb, g, cpg, mean, inv_std, weight, bias)
         out[:, :, r0:r1, :] = y.view(b, c, r1 - r0, w).to(x.dtype)
+        del xb, y
     return out
 
 
@@ -116,30 +146,76 @@ def _conv2d_banded(conv: nn.Conv2d, x: Tensor) -> Tensor:
     if (
         x.device.type != "cuda"
         or x.dim() != 4
-        or conv.kernel_size != (3, 3)
-        or conv.stride != (1, 1)
-        or conv.padding != (1, 1)
-        or conv.dilation != (1, 1)
-        or conv.groups != 1
-        or conv.padding_mode != "zeros"
-        or x.numel() * x.element_size() <= _BAND_MIN_INPUT_BYTES
+        or not _conv_band_compatible(conv)
+        or x.numel() * x.element_size() < _BAND_MIN_INPUT_BYTES
     ):
         return conv(x)
-    b, _, h, w = x.shape
-    band_h = max(64, min(h, _BAND_TARGET_PIXELS // w))
+    b, c, h, w = x.shape
+    band_h = _band_h_for_bytes(h, w, c, floor=64)
     if band_h >= h:
         return conv(x)
     out = None
+    is1x1 = conv.kernel_size == (1, 1)
     for r0 in range(0, h, band_h):
         r1 = min(h, r0 + band_h)
-        top = max(0, r0 - 1)
-        bot = min(h, r1 + 1)
-        xb = x[:, :, top:bot, :]
-        pad_y = (1 if r0 == 0 else 0, 1 if r1 == h else 0)
+        if is1x1:
+            xb = x[:, :, r0:r1, :]
+            pad_y = (0, 0)
+            conv_pad = (0, 0)
+        else:
+            top = max(0, r0 - 1)
+            bot = min(h, r1 + 1)
+            xb = x[:, :, top:bot, :]
+            pad_y = (1 if r0 == 0 else 0, 1 if r1 == h else 0)
+            conv_pad = (0, 1)
         if pad_y != (0, 0):
             xb = nn.functional.pad(xb, (0, 0, pad_y[0], pad_y[1]))
         y = nn.functional.conv2d(
             xb,
+            conv.weight,
+            conv.bias,
+            stride=conv.stride,
+            padding=conv_pad,
+            dilation=conv.dilation,
+            groups=conv.groups,
+        )
+        if out is None:
+            out = torch.empty((b, y.shape[1], h, w), dtype=y.dtype, device=x.device)
+        out[:, :, r0:r1, :] = y
+        del xb, y
+    return out
+
+
+def _group_norm_silu_conv(norm: nn.GroupNorm, conv: nn.Conv2d, x: Tensor) -> Tensor:
+    if (
+        x.device.type != "cuda"
+        or x.dim() != 4
+        or x.dtype not in (torch.float16, torch.bfloat16)
+        or not _conv_band_compatible(conv)
+        or x.numel() * x.element_size() < _BAND_MIN_INPUT_BYTES
+    ):
+        return _conv2d_banded(conv, _group_norm_silu(norm, x))
+    b, c, h, w = x.shape
+    conv_band_h = _band_h_for_bytes(h, w, c, floor=64)
+    if conv_band_h >= h:
+        return _conv2d_banded(conv, _group_norm_silu(norm, x))
+    norm_band_h = max(16, min(h, _NORM_BAND_TARGET_PIXELS // w))
+    g, cpg, mean, inv_std, weight, bias = _group_norm_stats(
+        norm, x, norm_band_h
+    )
+    out = None
+    for r0 in range(0, h, conv_band_h):
+        r1 = min(h, r0 + conv_band_h)
+        top = max(0, r0 - 1)
+        bot = min(h, r1 + 1)
+        xb = x[:, :, top:bot, :].to(torch.float32).contiguous()
+        y = _norm_silu_band(xb, g, cpg, mean, inv_std, weight, bias)
+        yb = y.view(b, c, bot - top, w).to(x.dtype)
+        pad_y = (1 if r0 == 0 else 0, 1 if r1 == h else 0)
+        if pad_y != (0, 0):
+            yb = nn.functional.pad(yb, (0, 0, pad_y[0], pad_y[1]))
+        yc = nn.functional.conv2d(
+            yb,
             conv.weight,
             conv.bias,
             stride=conv.stride,
@@ -148,22 +224,78 @@ def _conv2d_banded(conv: nn.Conv2d, x: Tensor) -> Tensor:
             groups=conv.groups,
         )
         if out is None:
-            out = torch.empty((b, y.shape[1], h, w), dtype=y.dtype, device=x.device)
-        out[:, :, r0:r1, :] = y
+            out = torch.empty((b, yc.shape[1], h, w), dtype=yc.dtype, device=x.device)
+        out[:, :, r0:r1, :] = yc
+        del xb, y, yb, yc
+    return out
+
+
+def _upsample_conv_banded(conv: nn.Conv2d, x: Tensor) -> Tensor:
+    if (
+        x.device.type != "cuda"
+        or x.dim() != 4
+        or x.dtype not in (torch.float16, torch.bfloat16)
+        or not _conv_band_compatible(conv)
+        or x.numel() * x.element_size() < _BAND_MIN_INPUT_BYTES
+    ):
+        y = nn.functional.interpolate(x, scale_factor=2.0, mode="nearest")
+        return _conv2d_banded(conv, y)
+    b, c, h, w = x.shape
+    oh, ow = 2 * h, 2 * w
+    band_h = _band_h_for_bytes(oh, ow, c, floor=64)
+    if band_h >= oh:
+        y = nn.functional.interpolate(x, scale_factor=2.0, mode="nearest")
+        return _conv2d_banded(conv, y)
+    out = None
+    for r0 in range(0, oh, band_h):
+        r1 = min(oh, r0 + band_h)
+        in_top = max(0, (r0 - 1) // 2)
+        in_bot = min(h, r1 // 2 + 1)
+        ub = nn.functional.interpolate(
+            x[:, :, in_top:in_bot, :], scale_factor=2.0, mode="nearest"
+        )
+        g_start = max(0, r0 - 1)
+        g_end = min(oh - 1, r1)
+        ub = ub[:, :, g_start - 2 * in_top : g_end - 2 * in_top + 1, :]
+        pad_y = (1 if r0 == 0 else 0, 1 if r1 == oh else 0)
+        if pad_y != (0, 0):
+            ub = nn.functional.pad(ub, (0, 0, pad_y[0], pad_y[1]))
+        yc = nn.functional.conv2d(
+            ub,
+            conv.weight,
+            conv.bias,
+            stride=conv.stride,
+            padding=(0, 1),
+            dilation=conv.dilation,
+            groups=conv.groups,
+        )
+        if out is None:
+            out = torch.empty((b, yc.shape[1], oh, ow), dtype=yc.dtype, device=x.device)
+        out[:, :, r0:r1, :] = yc
+        del ub, yc
     return out
 
 
 _ENCODE_FP32_ENV = "FLUX2_VAE_ENC_FP32"
+_DECODE_FP32_ENV = "FLUX2_VAE_DEC_FP32"
 
 
-def _encode_autocast(device):
+def _conv_autocast(device, env_name):
     if (
         device.type == "cuda"
-        and os.environ.get(_ENCODE_FP32_ENV, "").lower()
+        and os.environ.get(env_name, "").lower()
         not in ("1", "true", "yes", "on")
     ):
         return torch.autocast(device_type="cuda", dtype=torch.float16)
     return contextlib.nullcontext()
+
+
+def _encode_autocast(device):
+    return _conv_autocast(device, _ENCODE_FP32_ENV)
+
+
+def _decode_autocast(device):
+    return _conv_autocast(device, _DECODE_FP32_ENV)
 
 
 class AttnBlock(nn.Module):
@@ -224,14 +356,11 @@ class ResnetBlock(nn.Module):
 
     def forward(self, x):
         h = x
-        h = _group_norm_silu(self.norm1, h)
-        h = _conv2d_banded(self.conv1, h)
-
-        h = _group_norm_silu(self.norm2, h)
-        h = _conv2d_banded(self.conv2, h)
+        h = _group_norm_silu_conv(self.norm1, self.conv1, h)
+        h = _group_norm_silu_conv(self.norm2, self.conv2, h)
 
         if self.in_channels != self.out_channels:
-            x = self.nin_shortcut(x)
+            x = _conv2d_banded(self.nin_shortcut, x)
 
         if torch.is_grad_enabled():
             return x + h
@@ -261,9 +390,7 @@ class Upsample(nn.Module):
         )
 
     def forward(self, x: Tensor):
-        x = nn.functional.interpolate(x, scale_factor=2.0, mode="nearest")
-        x = self.conv(x)
-        return x
+        return _upsample_conv_banded(self.conv, x)
 
 
 class Encoder(nn.Module):
@@ -357,9 +484,7 @@ class Encoder(nn.Module):
             h = self.mid.attn_1(h)
             h = self.mid.block_2(h)
         # end
-        h = self.norm_out(h)
-        h = swish(h)
-        h = self.conv_out(h)
+        h = _group_norm_silu_conv(self.norm_out, self.conv_out, h)
         # deterministic encode consumes only the mean half of the KL moments
         h = nn.functional.conv2d(
             h,
@@ -471,9 +596,7 @@ class Decoder(nn.Module):
                     h = self.up[i_level].upsample(h)
 
         # end
-        h = self.norm_out(h)
-        h = swish(h)
-        h = self.conv_out(h)
+        h = _group_norm_silu_conv(self.norm_out, self.conv_out, h)
         return h
 
 
@@ -655,8 +778,9 @@ class AutoEncoder(nn.Module, OstrisModelMixin):
             pi=self.ps[0],
             pj=self.ps[1],
         )
-        dec = self.decoder(z)
-        return dec
+        with _decode_autocast(self.device):
+            dec = self.decoder(z)
+        return dec.float()
 
     # -- the vae does the vae work ------------------------------------------------
     # These are what phase 1 caches and what sampling decodes, so they belong to

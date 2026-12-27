@@ -209,6 +209,10 @@ def _encode(args):
     nonfinite = 0
     unexplained = 0
     total = len(manifest)
+    decode_wall = None
+    decode_peak = None
+    decode_base = None
+    decode_reserved = None
 
     if args.skip_roundtrip:
         fp32_ok = sum(
@@ -218,6 +222,17 @@ def _encode(args):
         )
         print("fixt roundtrip skipped", flush=True)
     else:
+        if args.decode_arm == "fp32":
+            os.environ["FLUX2_VAE_DEC_FP32"] = "1"
+        else:
+            os.environ.pop("FLUX2_VAE_DEC_FP32", None)
+        if cuda:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        decode_base = torch.cuda.memory_allocated() if cuda else 0
+        if cuda:
+            torch.cuda.reset_peak_memory_stats()
+        t_dec = time.perf_counter()
         with torch.no_grad():
             for i, ds in enumerate(datasets):
                 ds.dataset_config.load_image_when_caching_latents = True
@@ -294,12 +309,25 @@ def _encode(args):
                     )
                     del latent, dec, orig
                     flush(garbage_collect=False)
+        if cuda:
+            torch.cuda.synchronize()
+        decode_wall = time.perf_counter() - t_dec
+        decode_peak = torch.cuda.max_memory_allocated() if cuda else 0
+        decode_reserved = torch.cuda.max_memory_reserved() if cuda else 0
 
     print(f"fixt latent dtype float32: {fp32_ok}/{total}", flush=True)
     if dbs:
         print(f"fixt roundtrip dB min {min(dbs)}", flush=True)
     if not args.skip_roundtrip:
         print(f"fixt concat written: {concats}", flush=True)
+        print(
+            "fixt decode stats: "
+            f"wall_s={decode_wall:.3f} "
+            f"peak_alloc_mb={decode_peak / 2**20:.1f} "
+            f"peak_delta_mb={max(0, decode_peak - decode_base) / 2**20:.1f} "
+            f"peak_reserved_mb={decode_reserved / 2**20:.1f}",
+            flush=True,
+        )
     print(
         "fixt encode stats: "
         f"wall_s={wall_s:.3f} "
@@ -324,6 +352,20 @@ def _encode(args):
             max(0, peak_alloc - base_alloc) / 2**20, 1
         ),
         "encode_peak_reserved_mb": round(peak_reserved / 2**20, 1),
+        "decode_wall_s": round(decode_wall, 3) if decode_wall is not None else None,
+        "decode_peak_cuda_mb": (
+            round(decode_peak / 2**20, 1) if decode_peak is not None else None
+        ),
+        "decode_peak_delta_mb": (
+            round(max(0, decode_peak - decode_base) / 2**20, 1)
+            if decode_peak is not None
+            else None
+        ),
+        "decode_peak_reserved_mb": (
+            round(decode_reserved / 2**20, 1)
+            if decode_reserved is not None
+            else None
+        ),
         "roundtrip_db_min": min(dbs) if dbs else None,
         "fixt_nonfinite": nonfinite,
         "concats": concats,
@@ -507,6 +549,7 @@ def main():
     ap.add_argument("--mode", required=True, choices=("encode", "compare"))
     ap.add_argument("--artifacts", required=True)
     ap.add_argument("--arm", default="fp32")
+    ap.add_argument("--decode-arm", default="fp32", choices=("fp32", "fp16"))
     ap.add_argument("--run-a", default=None)
     ap.add_argument("--run-b", default=None)
     ap.add_argument("--skip-roundtrip", action="store_true")
